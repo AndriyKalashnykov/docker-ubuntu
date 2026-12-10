@@ -54,7 +54,12 @@ ENV DOTNET_ROOT="${MISE_DATA_DIR}/dotnet-root"
 # GLOBAL conf.d fragment so they resolve from any working directory. The base
 # config.toml wins on a conflict, so this file may only ADD tools.
 COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.config/mise/conf.d/dotnet.toml
-RUN mise trust /home/$USER_NAME/.config/mise/conf.d/dotnet.toml && mise install --yes && mise reshim
+# --jobs 1: mise's dotnet backend downloads ONE shared dotnet-install.sh; parallel
+# SDK installs raced on it in CI (2-vCPU runner: 11.0.101 failed "Permission denied"
+# 173 ms in while 10.0.405 used the same script fine). Not reproduced locally (32
+# cores, nor pinned to one CPU), so the race is inferred from the CI log; serial
+# installs are safe either way, and only the SDKs install in this layer.
+RUN mise trust /home/$USER_NAME/.config/mise/conf.d/dotnet.toml && mise install --yes --jobs 1 && mise reshim
 
 CMD ["/bin/bash"]
 ENTRYPOINT bash -c "source $HOME/scripts/entry.sh && $0 $@"

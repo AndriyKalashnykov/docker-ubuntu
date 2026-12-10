@@ -261,6 +261,15 @@ jobs:
           format: spdx-json
           artifact-name: sbom-base.spdx.json
 
+      # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java (~5.8 GB) is done by now.
+      # Removes every java tag (version, latest, sha-*); the base tag stays: go/Dockerfile builds FROM it.
+      - name: Free disk before go build
+        run: |
+          JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
+          docker image ls --format '{{.Repository}}:{{.Tag}}' "${JAVA}" | xargs -r docker rmi
+          docker image prune -f
+          df -h /
+
       # go: built, smoke-tested and secret-scanned on every run, never pushed
       # (local-only by policy). It runs after the base/java publish so a go-only
       # failure still turns the job red without blocking that publish.

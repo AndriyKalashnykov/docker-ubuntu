@@ -16,7 +16,10 @@ BASE_TOML="$repo/base/.mise.toml"
 JAVA_TOML="$repo/java/.mise.toml"
 # Paths inside the images (USER user, mise data dir ~/.local/share/mise).
 INSTALLS=/home/user/.local/share/mise/installs
-HELM_BIN="$INSTALLS/helm/$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["tools"]["helm"])' "$BASE_TOML")/linux-amd64/helm"
+HELM_VER="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["tools"]["helm"])' "$BASE_TOML")"
+[ -n "$HELM_VER" ] || { echo "ERROR (harness): no helm pin in $BASE_TOML" >&2; exit 2; }
+HELM_BIN="$INSTALLS/helm/$HELM_VER/linux-amd64/helm"
+HELM_RE="${HELM_VER//./\\.}"   # pin with dots escaped, for the reason EREs
 
 # Expected counts for case (e), derived from the manifests (not hardcoded).
 count() { python3 -c 'import sys, tomllib
@@ -72,7 +75,7 @@ expect() {
 
 echo "smoke-red: building throwaway images (prefix $tag_prefix)..."
 mkimg yq-missing     "$BASE_IMG" "rm -rf $INSTALLS/yq"
-mkimg helm-near-ver  "$BASE_IMG" "printf '#!/bin/sh\necho v4.3.30+g0000000\n' > $HELM_BIN && chmod +x $HELM_BIN"
+mkimg helm-near-ver  "$BASE_IMG" "printf '#!/bin/sh\necho v${HELM_VER}0+g0000000\n' > $HELM_BIN && chmod +x $HELM_BIN"
 mkimg helm-wrong-ver "$BASE_IMG" "printf '#!/bin/sh\necho v9.9.9+g0000000\n' > $HELM_BIN && chmod +x $HELM_BIN"
 mkimg unmapped-tool  "$BASE_IMG" "sed -i 's/^\\[settings\\]/terraform = \"1.9.0\"\\n\\n[settings]/' /home/user/.config/mise/config.toml && grep -q '^terraform = ' /home/user/.config/mise/config.toml"
 mkimg java-no-layer  "$JAVA_IMG" "rm -f /home/user/.mise.toml"
@@ -87,8 +90,8 @@ fi
 
 expect healthy-base     pass 'SMOKE RESULT: PASS'                  "$SMOKE" "$BASE_IMG" "$BASE_TOML"
 expect a-yq-missing     fail 'FAIL yq rc=[1-9][0-9]*'              "$SMOKE" "${tag_prefix}-yq-missing" "$BASE_TOML"
-expect b-helm-4.3.30    fail 'FAIL helm: want 4\.3\.3 in: v4\.3\.30' "$SMOKE" "${tag_prefix}-helm-near-ver" "$BASE_TOML"
-expect c-helm-9.9.9     fail 'FAIL helm: want 4\.3\.3 in: v9\.9\.9'  "$SMOKE" "${tag_prefix}-helm-wrong-ver" "$BASE_TOML"
+expect b-helm-near-ver  fail "FAIL helm: want ${HELM_RE} in: v${HELM_RE}0" "$SMOKE" "${tag_prefix}-helm-near-ver" "$BASE_TOML"
+expect c-helm-9.9.9     fail "FAIL helm: want ${HELM_RE} in: v9\\.9\\.9"  "$SMOKE" "${tag_prefix}-helm-wrong-ver" "$BASE_TOML"
 expect d-unmapped-tool  fail 'FAIL terraform: no smoke check mapped' "$SMOKE" "${tag_prefix}-unmapped-tool" "$BASE_TOML"
 expect e-java-no-layer  fail "checked=${N_BASE}<MIN_TOOLS=${N_JAVA}"             "$SMOKE" "${tag_prefix}-java-no-layer" "$BASE_TOML" "$JAVA_TOML"
 expect f-verdict-gone   fail 'last-line-not-SMOKE-PASS no-checked-line' "$tmp/scripts/smoke-image.sh" "$BASE_IMG" "$BASE_TOML"

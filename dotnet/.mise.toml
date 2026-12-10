@@ -1,0 +1,33 @@
+# Tool versions for the docker-ubuntu DOTNET image (FROM docker-ubuntu-base).
+# Installed as a GLOBAL fragment at ~/.config/mise/conf.d/dotnet.toml, alongside the
+# base image's config — full base toolset PLUS the .NET SDKs, from any working
+# directory. Add tools only: a tool also pinned in base/.mise.toml loses.
+# Pinned + Renovate-tracked by a regex manager (dotnet-version datasource), see below.
+#
+# The SUPPORTED .NET SDK major lines (newest first), installed side by side. mise's core
+# dotnet backend puts every version into ONE shared DOTNET_ROOT (the image
+# sets ENV DOTNET_ROOT=~/.local/share/mise/dotnet-root), so a single `dotnet`
+# muxer sees every SDK and, with
+# no global.json, selects the HIGHEST one: the default is the newest line.
+# A project picks an older SDK with a global.json (`dotnet new globaljson
+# --sdk-version <major>.0.100 --roll-forward latestFeature`), or targets an older
+# framework from the newest SDK. When adding or dropping a line, also update the
+# README's image hierarchy and "Select a .NET SDK" lines (they name the lines).
+# Keep the newest line first, one pin per major. `make check-dotnet-support` fails
+# when these majors differ from Microsoft's supported set (new GA line, EOL line).
+#
+# Renovate: its `mise` manager cannot track this pin (it has no dotnet datasource
+# and does not extract array values), so each version carries its own
+# `# renovate:` comment, read by a regex manager in renovate.json (dotnet-version
+# datasource). Majors are disabled there, so each line is bumped within its own
+# major; adding a new major and dropping the oldest is a manual change.
+#
+# Support status (releases-index.json, 2026-12-10): 11 = STS, active to
+# 2028-11-14; 10 = LTS, active to 2028-11-14. 9 (STS) went END OF LIFE on
+# 2026-11-10 and is deliberately NOT shipped: drop a line once it is EOL.
+
+[tools]
+dotnet = [
+  "11.0.101", # renovate: datasource=dotnet-version depName=dotnet-sdk
+  "10.0.405", # renovate: datasource=dotnet-version depName=dotnet-sdk
+]

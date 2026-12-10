@@ -2,9 +2,10 @@
 
 SHELL := /bin/bash
 
-# Only the base-image tag and the host-side lint images are pinned here. Java/Maven/Go
+# Only the base-image tag and the host-side lint images are pinned here. Java/Maven/Go/.NET
 # and every other in-image tool version are pinned in the per-image .mise.toml files
-# (base/.mise.toml, java/.mise.toml, go/.mise.toml) and managed by mise + Renovate.
+# (base/.mise.toml, java/.mise.toml, go/.mise.toml, dotnet/.mise.toml) and managed by
+# mise + Renovate.
 # renovate: datasource=docker depName=ubuntu versioning=ubuntu
 UBUNTU_VERSION := 26.04
 
@@ -40,12 +41,15 @@ REGISTRY_OWNER  := andriykalashnykov
 IMAGE      := docker-ubuntu-base
 IMAGE_JAVA := docker-ubuntu-java
 IMAGE_GO   := docker-ubuntu-go
+IMAGE_DOTNET := docker-ubuntu-dotnet
 
 IMAGE_NAME                   := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE):$(UBUNTU_VERSION)
 IMAGE_INLINE_CACHE_NAME      := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE)-cache:$(UBUNTU_VERSION)
 IMAGE_JAVA_NAME              := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_JAVA):$(UBUNTU_VERSION)
 IMAGE_JAVA_INLINE_CACHE_NAME := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_JAVA)-cache:$(UBUNTU_VERSION)
 IMAGE_GO_NAME                := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_GO):$(UBUNTU_VERSION)
+IMAGE_DOTNET_NAME              := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_DOTNET):$(UBUNTU_VERSION)
+IMAGE_DOTNET_INLINE_CACHE_NAME := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_DOTNET)-cache:$(UBUNTU_VERSION)
 
 export DOCKER_BUILDKIT=1
 
@@ -105,7 +109,7 @@ help:
 	@echo
 	@echo "Commands :"
 	@echo
-	@grep -E '[a-zA-Z\.\-]+:.*?@ .*$$' $(MAKEFILE_LIST)| tr -d '#' | awk 'BEGIN {FS = ":.*?@ "}; {printf "\033[32m%-23s\033[0m - %s\n", $$1, $$2}'
+	@grep -E '[a-zA-Z\.\-]+:.*?@ .*$$' $(MAKEFILE_LIST)| tr -d '#' | awk 'BEGIN {FS = ":.*?@ "}; {printf "\033[32m%-26s\033[0m - %s\n", $$1, $$2}'
 
 #check-env: @ Check that docker is installed
 check-env:
@@ -118,8 +122,8 @@ login: check-env
 	@[ -n "$$GITHUB_PAT" ] || { echo "ERROR: GITHUB_PAT (write:packages) is required to log in to $(IMAGE_REGISTRY)"; exit 1; }
 	@printf '%s' "$$GITHUB_PAT" | docker login $(IMAGE_REGISTRY) -u $(REGISTRY_OWNER) --password-stdin
 
-#lint: @ Lint Dockerfiles (hadolint) + verify shell scripts are executable
-lint: check-env lint-scripts-exec
+#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (offline)
+lint: check-env lint-scripts-exec check-dotnet-support-test check-image-wiring
 	@FILES="$$(git ls-files '*Dockerfile')"; \
 		N=$$(printf '%s\n' "$$FILES" | grep -c . || true); \
 		if [ "$$N" -eq 0 ]; then echo "ERROR: lint found no tracked Dockerfiles"; exit 1; fi; \
@@ -143,8 +147,8 @@ lint-scripts-exec:
 		fi; \
 		echo "lint-scripts-exec: checked $$N tracked script(s), all mode 100755"
 
-#ci: @ Run local CI checks (lints + renovate config + build and smoke base/java/go)
-ci: lint actionlint renovate-validate smoke-base smoke-java smoke-go
+#ci: @ Run local CI checks (lints + renovate config + build and smoke base/java/go/dotnet; not the online check-dotnet-support)
+ci: lint actionlint renovate-validate smoke-base smoke-java smoke-go smoke-dotnet
 
 #renovate-validate: @ Validate renovate.json against the Renovate schema (pinned image)
 renovate-validate: check-env
@@ -169,9 +173,25 @@ smoke-java: build-java
 smoke-go: build-go
 	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_GO_NAME) MANIFESTS="base/.mise.toml go/.mise.toml"
 
-#smoke-red: @ RED-prove the smoke check on throwaway broken images (needs base + java built)
+#smoke-dotnet: @ Same check for the dotnet image (base + every pinned .NET SDK + default = newest)
+smoke-dotnet: build-dotnet
+	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_DOTNET_NAME) MANIFESTS="base/.mise.toml dotnet/.mise.toml"
+
+#check-dotnet-support: @ Fail when the pinned .NET lines differ from Microsoft's supported set (MODE=--pr: new GA line only warns)
+check-dotnet-support:
+	@./scripts/check-dotnet-support.sh $(MODE)
+
+#check-image-wiring: @ Fail if an image dir (*/.mise.toml) lacks its smoke-DIR target (in ci), CI smoke step or images paths-filter entry (part of lint)
+check-image-wiring:
+	@./scripts/check-image-wiring.sh
+
+#check-dotnet-support-test: @ Offline fixture tests for check-dotnet-support (every pass/fail arm; part of lint)
+check-dotnet-support-test:
+	@./scripts/check-dotnet-support-test.sh
+
+#smoke-red: @ RED-prove the smoke check on throwaway broken images (needs base + java + dotnet built)
 smoke-red: check-env
-	@./scripts/smoke-red-test.sh $(IMAGE_NAME) $(IMAGE_JAVA_NAME)
+	@./scripts/smoke-red-test.sh $(IMAGE_NAME) $(IMAGE_JAVA_NAME) $(IMAGE_DOTNET_NAME)
 
 # --- Multi-arch (arm64): PREPARED but DISABLED — builds are amd64-only for now ---
 # The images are arm64-ready: no arch-specific assets remain (gcloud removed,
@@ -281,6 +301,52 @@ ifeq ($(shell test $(IMAGE_JAVA_CACHE_CNT) -gt 0; echo $$?),0)
 	docker rmi -f $(IMAGE_JAVA_CACHE_ID)
 endif
 
+#build-dotnet-inline-cache: @ Build remote cache for the dotnet dev image
+build-dotnet-inline-cache: check-env build-base
+	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) -t $(IMAGE_DOTNET_INLINE_CACHE_NAME) ./dotnet
+	@docker push $(IMAGE_DOTNET_INLINE_CACHE_NAME)
+
+#build-dotnet: @ Build dotnet dev image (supported .NET SDK lines, default = newest)
+build-dotnet: check-env build-base
+	@docker build --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) -t $(IMAGE_DOTNET_NAME) ./dotnet
+
+#run-dotnet: @ Run dotnet dev image
+run-dotnet: check-env
+	@docker run -it --rm $(IMAGE_DOTNET_NAME) bash
+
+#push-dotnet: @ Push dotnet dev image to a registry
+push-dotnet: login build-dotnet
+	@docker push $(IMAGE_DOTNET_NAME)
+
+IMAGE_DOTNET_CMD := docker images --filter=reference=$(IMAGE_DOTNET_NAME) --format "{{.ID}}" | awk '{print $$1}'
+IMAGE_DOTNET_ID  := $(shell $(IMAGE_DOTNET_CMD))
+IMAGE_DOTNET_CNT := $(shell $(IMAGE_DOTNET_CMD) | wc -l)
+
+IMAGE_DOTNET_CACHE_CMD := docker images --filter=reference=$(IMAGE_DOTNET_INLINE_CACHE_NAME) --format "{{.ID}}" | awk '{print $$1}'
+IMAGE_DOTNET_CACHE_ID  := $(shell $(IMAGE_DOTNET_CACHE_CMD))
+IMAGE_DOTNET_CACHE_CNT := $(shell $(IMAGE_DOTNET_CACHE_CMD) | wc -l)
+
+IMAGE_DOTNET_LAYER_CMD := docker images -q --filter label=$(IMAGE_DOTNET)
+IMAGE_DOTNET_LAYER_CNT := $(shell $(IMAGE_DOTNET_LAYER_CMD) | wc -l)
+
+#delete-dotnet: @ Delete dotnet dev image locally
+delete-dotnet: check-env
+
+ifeq ($(shell test $(IMAGE_DOTNET_CNT) -gt 0; echo $$?),0)
+# remove image
+	docker rmi -f $(IMAGE_DOTNET_ID)
+endif
+
+ifeq ($(shell test $(IMAGE_DOTNET_LAYER_CNT) -gt 0; echo $$?),0)
+# remove image layers
+	@docker rmi -f $$($(IMAGE_DOTNET_LAYER_CMD))
+endif
+
+ifeq ($(shell test $(IMAGE_DOTNET_CACHE_CNT) -gt 0; echo $$?),0)
+# remove image inline cache
+	docker rmi -f $(IMAGE_DOTNET_CACHE_ID)
+endif
+
 CNT_TAG_CMD     := docker images | grep '<none>' | awk '{print $$3}'
 CNT_TAG         := $(shell $(CNT_TAG_CMD) | wc -l)
 
@@ -332,14 +398,14 @@ ifeq ($(shell test $(IMAGE_GO_LAYER_CNT) -gt 0; echo $$?),0)
 	@docker rmi -f $$($(IMAGE_GO_LAYER_CMD))
 endif
 
-#build-all: @ Build base + go + java images
-build-all: check-env build-base build-go build-java
+#build-all: @ Build base + go + java + dotnet images
+build-all: check-env build-base build-go build-java build-dotnet
 
-#build-push-all: @ Build and push the publishable images (base + java; go is local-only)
-build-push-all: check-env build-base-inline-cache build-base push-base build-java-inline-cache build-java push-java
+#build-push-all: @ Build and push the publishable images (base + java + dotnet; go is local-only)
+build-push-all: check-env build-base-inline-cache build-base push-base build-java-inline-cache build-java push-java build-dotnet-inline-cache build-dotnet push-dotnet
 
 #cleanup: @ Cleanup docker images, containers, volumes, networks, build cache
-cleanup: delete-go delete-java delete-base
+cleanup: delete-go delete-dotnet delete-java delete-base
 
 ifeq ($(shell test $(CNT_TAG) -gt 0; echo $$?),0)
 # remove tagged <none>
@@ -363,8 +429,9 @@ endif
 
 	@docker builder prune -af
 
-.PHONY: help check-env login lint actionlint lint-scripts-exec ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-red \
+.PHONY: help check-env login lint actionlint lint-scripts-exec ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring \
 	build-base-inline-cache build-base run-base push-base delete-base \
 	build-java-inline-cache build-java run-java push-java delete-java \
 	build-go run-go push-go delete-go \
+	build-dotnet-inline-cache build-dotnet run-dotnet push-dotnet delete-dotnet \
 	build-all build-push-all cleanup

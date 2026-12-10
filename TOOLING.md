@@ -13,7 +13,7 @@ reproducible and dependency bumps are automated. There is one rule:
 | CLI dev tools (kubectl, helm, go, java, …) | **[mise](https://mise.jdx.dev)** | `base/.mise.toml`, `java/.mise.toml`, `go/.mise.toml` | Renovate `mise` manager |
 | Go dev CLIs (dlv, swag, goose, …) | mise **`go:` backend** | `go/.mise.toml` | Renovate |
 | Prebuilt single binaries (goreleaser, vivid) | mise **`aqua:` backend** | the `.mise.toml` files | Renovate |
-| s2i (not in the aqua registry) | mise **`github:` backend** (`exe = "s2i"`) | `base/.mise.toml` | Renovate |
+| s2i (not in the aqua registry) | mise **`github:` backend** (`version_prefix` only, no `exe`: mise ≥2026.10.14 fails installs on options a backend doesn't read, and `github:` never read `exe`) | `base/.mise.toml` | Renovate |
 | Base OS image | Docker `FROM` + `ARG UBUNTU_VERSION` | `Makefile` (`UBUNTU_VERSION`) + Dockerfile `ARG` | Renovate (`# renovate:` custom manager) |
 | mise itself | pinned installer | `base/Dockerfile` (`ARG MISE_VERSION`) | Renovate (`# renovate:`) |
 | OS packages (git, gnupg, postgresql, docker-engine…) | `apt-get` | the Dockerfiles | — (tracks the Ubuntu release) |

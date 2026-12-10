@@ -51,8 +51,11 @@ Key rules:
 - `entry.sh` runs `mise activate --shims` + `mise env` at container start, so tool env
   (`JAVA_HOME`, `GOROOT`, …) is set in interactive AND non-interactive shells.
 - Backends in use: core (kubectl, helm, go, java, …), `aqua:` (vivid, goreleaser),
-  `github:` (s2i — not in the aqua registry; needs `exe = "s2i"`), `go:`
-  (Go dev CLIs). Non-mise tools (apt packages, docker-engine) stay on apt / the official
+  `github:` (s2i — not in the aqua registry; only `version_prefix`, no `exe`:
+  mise ≥2026.10.14 fails installs on options a backend doesn't read, and
+  `github:` never read `exe`; the archive's `s2i` lands on PATH by default),
+  `go:` (Go dev CLIs).
+  Non-mise tools (apt packages, docker-engine) stay on apt / the official
   pinned installer — see TOOLING.md for the why.
 
 ## Secrets (runtime injection, not baked into the image)

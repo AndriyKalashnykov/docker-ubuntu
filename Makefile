@@ -2,20 +2,24 @@
 
 SHELL := /bin/bash
 
-# Base-image tag only. Java/Maven/Go and every other tool version are pinned in
-# the per-image .mise.toml files (base/.mise.toml, java/.mise.toml, go/.mise.toml)
-# and managed by mise + Renovate — NOT here.
+# Only the base-image tag and the host-side lint images are pinned here. Java/Maven/Go
+# and every other in-image tool version are pinned in the per-image .mise.toml files
+# (base/.mise.toml, java/.mise.toml, go/.mise.toml) and managed by mise + Renovate.
 # renovate: datasource=docker depName=ubuntu versioning=ubuntu
 UBUNTU_VERSION := 26.04
 
-# Lint/validate tools run as pinned container images, so `make lint`,
-# `make actionlint` and `make renovate-validate` use the same versions locally and in CI.
+# Lint/validate tools run as pinned container images (tag@digest; Renovate keeps
+# both current), so `make lint`, `make actionlint` and `make renovate-validate` use
+# the same versions locally and in CI. They are NOT pinned via mise: this repo's
+# .mise.toml files are image manifests installed INTO the images, so host lint
+# tools there would ship in every image. `docker run` keeps them out of the images
+# and needs no mise bootstrap in CI. All three run with --network none.
 # renovate: datasource=docker depName=hadolint/hadolint
-HADOLINT_VERSION := v2.16.1
+HADOLINT_VERSION := v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
 # renovate: datasource=docker depName=rhysd/actionlint
-ACTIONLINT_VERSION := 1.7.12
+ACTIONLINT_VERSION := 1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
 # renovate: datasource=docker depName=renovate/renovate
-RENOVATE_VERSION := 45.25.3
+RENOVATE_VERSION := 45.14.1@sha256:31c4c39e707401b3ae8ac0e895040f551bb986c142221de2c472f891a95ce7a7
 
 # Dev-container identity defaults — non-secret, operator-tunable. `?=` lets the
 # env / command line override them (e.g. `make USER_UID=1001 build-base`).
@@ -116,40 +120,58 @@ login: check-env
 
 #lint: @ Lint Dockerfiles (hadolint) + verify shell scripts are executable
 lint: check-env lint-scripts-exec
-	@docker run --rm -v "$(CURDIR)":/repo:ro -w /repo hadolint/hadolint:$(HADOLINT_VERSION) \
-		hadolint --config .hadolint.yaml base/Dockerfile java/Dockerfile go/Dockerfile
+	@FILES="$$(git ls-files '*Dockerfile')"; \
+		N=$$(printf '%s\n' "$$FILES" | grep -c . || true); \
+		if [ "$$N" -eq 0 ]; then echo "ERROR: lint found no tracked Dockerfiles"; exit 1; fi; \
+		echo "hadolint: checked $$N Dockerfile(s):" $$FILES; \
+		docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo hadolint/hadolint:$(HADOLINT_VERSION) \
+			hadolint --config .hadolint.yaml $$FILES
 
 #actionlint: @ Lint GitHub Actions workflows (actionlint + bundled shellcheck)
 actionlint: check-env
-	@docker run --rm -v "$(CURDIR)":/repo:ro -w /repo rhysd/actionlint:$(ACTIONLINT_VERSION) -color
+	@docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo rhysd/actionlint:$(ACTIONLINT_VERSION) -color
 
 #lint-scripts-exec: @ Fail if any committed shell script lacks the +x bit
 lint-scripts-exec:
-	@NONEXEC=$$(find base go scripts -name '*.sh' -not -executable -print); \
+	@LIST="$$(git ls-files -s -- '*.sh')"; \
+		N=$$(printf '%s\n' "$$LIST" | grep -c . || true); \
+		if [ "$$N" -eq 0 ]; then echo "ERROR: lint-scripts-exec found no tracked *.sh files"; exit 1; fi; \
+		NONEXEC="$$(printf '%s\n' "$$LIST" | awk '$$1 != "100755" {print $$4}')"; \
 		if [ -n "$$NONEXEC" ]; then \
-			echo "ERROR: shell scripts missing +x (run: chmod +x <file>):"; \
+			echo "ERROR: committed shell scripts without git mode 100755 (run: git update-index --chmod=+x <file>):"; \
 			echo "$$NONEXEC" | sed 's/^/  /'; exit 1; \
-		fi
+		fi; \
+		echo "lint-scripts-exec: checked $$N tracked script(s), all mode 100755"
 
 #ci: @ Run local CI checks (lints + renovate config + build and smoke base/java/go)
 ci: lint actionlint renovate-validate smoke-base smoke-java smoke-go
 
 #renovate-validate: @ Validate renovate.json against the Renovate schema (pinned image)
 renovate-validate: check-env
-	@docker run --rm -v "$(CURDIR)":/repo:ro -w /repo --entrypoint renovate-config-validator \
+	@docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo --entrypoint renovate-config-validator \
 		renovate/renovate:$(RENOVATE_VERSION) --strict
+
+#smoke-image: @ Smoke-test an already-built image (IMG=... MANIFESTS=...)
+smoke-image: check-env
+	@if [ -z "$(IMG)" ] || [ -z "$(MANIFESTS)" ]; then \
+		echo 'usage: make smoke-image IMG=<image> MANIFESTS="base/.mise.toml [java/.mise.toml]"'; exit 2; fi
+	@./scripts/smoke-image.sh "$(IMG)" $(MANIFESTS)
 
 #smoke-base: @ Run every base mise tool inside the built base image and check its pinned version
 smoke-base: build-base
-	@./scripts/smoke-image.sh $(IMAGE_NAME) base/.mise.toml
+	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_NAME) MANIFESTS="base/.mise.toml"
 
 #smoke-java: @ Same check for the java image (base + java tools)
 smoke-java: build-java
-	@./scripts/smoke-image.sh $(IMAGE_JAVA_NAME) base/.mise.toml java/.mise.toml
+	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_JAVA_NAME) MANIFESTS="base/.mise.toml java/.mise.toml"
 
 #smoke-go: @ Same check for the go image (base + go tools)
 smoke-go: build-go
-	@./scripts/smoke-image.sh $(IMAGE_GO_NAME) base/.mise.toml go/.mise.toml
+	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_GO_NAME) MANIFESTS="base/.mise.toml go/.mise.toml"
+
+#smoke-red: @ RED-prove the smoke check on throwaway broken images (needs base + java built)
+smoke-red: check-env
+	@./scripts/smoke-red-test.sh $(IMAGE_NAME) $(IMAGE_JAVA_NAME)
 
 # --- Multi-arch (arm64): PREPARED but DISABLED — builds are amd64-only for now ---
 # The images are arm64-ready: no arch-specific assets remain (gcloud removed,
@@ -341,7 +363,7 @@ endif
 
 	@docker builder prune -af
 
-.PHONY: help check-env login lint actionlint lint-scripts-exec ci renovate-validate smoke-base smoke-java smoke-go \
+.PHONY: help check-env login lint actionlint lint-scripts-exec ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-red \
 	build-base-inline-cache build-base run-base push-base delete-base \
 	build-java-inline-cache build-java run-java push-java delete-java \
 	build-go run-go push-go delete-go \

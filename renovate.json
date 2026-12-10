@@ -43,19 +43,33 @@
       "pinDigests": false
     },
     {
-      "description": "The Adoptium (java-version) and git-tags (goimports, no proxy @v/list) datasources return no releaseTimestamp, so timestamp-required + the mise group's 3-day hold marked every update pending forever: neither pin moved from 2026-05-30 to 2026-12-10. timestamp-optional lifts that, which also drops the 3-day hold (majors included) for these two deps.",
-      "matchDepNames": ["java", "go:golang.org/x/tools/cmd/goimports"],
+      "description": "The Adoptium (java-version) datasource returns no releaseTimestamp, so timestamp-required + the mise group's 3-day hold marked every java update pending forever (the pin did not move from 2026-05-30 to 2026-12-10). timestamp-optional lifts that, which also drops the 3-day hold (majors included) for java.",
+      "matchDepNames": ["java"],
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
     {
-      "description": "Keep java on the 25 LTS line in mise's installable form. Adoptium encodes 4-part hotfix builds (25.0.5.1+2) as +1000000NN (25.0.5+100000002.0.LTS), which mise cannot install and which would red the whole mise-tools group PR. Hotfix releases are therefore not Renovate-trackable here; pin one by hand only with a comment.",
+      "description": "Keep java on the 25 LTS line in mise's installable form. Adoptium encodes 4-part hotfix builds two ways, both uninstallable by mise (which knows them as e.g. temurin-25.0.4.1+1.0.LTS) and both able to red the whole mise-tools group PR: +1NN (25.0.4.1+1 as 25.0.4+101.0.LTS) and +1000000NN (25.0.5.1+2 as 25.0.5+100000002.0.LTS). GA build numbers for 25 stay at two digits (up to about +36), so the build part is limited to 1-2 digits. Hotfix releases are therefore not Renovate-trackable here; pin one by hand only with a comment.",
       "matchDepNames": ["java"],
-      "allowedVersions": "/^25\\.\\d+\\.\\d+\\+\\d{1,8}\\.0\\.LTS$/"
+      "allowedVersions": "/^25\\.\\d+\\.\\d+\\+\\d{1,2}\\.0\\.LTS$/"
     },
     {
-      "description": "The mise maven mapping resolves github-releases apache/maven, whose tags are maven-X.Y.Z; semver-coerced marks those unstable, so no new minor was ever proposed. Strip the prefix.",
+      "description": "java gets its own group, separate from the mise-tools group, so a bad JDK bump cannot block the other tools' PR.",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["java"],
+      "groupName": "java temurin"
+    },
+    {
+      "description": "Look maven up on Maven Central instead of the mise mapping's github-releases apache/maven. Tag maven-3.10.3 exists on GitHub but is not on Central/dlcdn, so mise cannot install it; the github-releases route could propose it and red the mise-tools group. Central lists only installable versions and carries release timestamps, so the group's 3-day hold keeps working.",
+      "matchManagers": ["mise"],
       "matchDepNames": ["maven"],
-      "extractVersion": "^maven-(?<version>.+)$"
+      "overrideDatasource": "maven",
+      "overridePackageName": "org.apache.maven:apache-maven"
+    },
+    {
+      "description": "goimports is a package inside the golang.org/x/tools module, which has no proxy @v/list of its own, so the go datasource fell back to git tags with no releaseTimestamp. Look up the module root on proxy.golang.org instead: it carries timestamps, so the group's 3-day hold applies.",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["go:golang.org/x/tools/cmd/goimports"],
+      "overridePackageName": "golang.org/x/tools"
     },
     {
       "description": "Hold mise itself (custom.regex ARG MISE_VERSION, not covered by the mise-manager rule) for the same 3-day buffer, so a fresh release's install script and assets settle first.",
@@ -71,25 +85,19 @@
       "description": "Throttle the renovate validator image (RENOVATE_VERSION in the Makefile): Renovate publishes several times a day, and this is a dev-only lint tool.",
       "matchDepNames": ["renovate/renovate"],
       "minimumReleaseAge": "7 days"
-    },
-    {
-      "description": "The custom.regex docker pins (ubuntu tag, hadolint/actionlint/renovate lint images in the Makefile) capture a tag, not a digest, so docker:pinDigests can never write a pin for them and its branch would error forever. The ubuntu FROM digest keeps updating through the UBUNTU_DIGEST manager's currentDigest.",
-      "matchManagers": ["custom.regex"],
-      "matchDatasources": ["docker"],
-      "pinDigests": false
     }
   ],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Version pins annotated with `# renovate:` in Dockerfiles and the Makefile",
+      "description": "Version pins annotated with `# renovate:` in Dockerfiles and the Makefile. A Makefile value may carry @sha256:<digest> (the lint images); Renovate then updates tag and digest together.",
       "managerFilePatterns": [
         "/(^|/)Dockerfile$/",
         "/(^|/)Makefile$/"
       ],
       "matchStrings": [
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+ARG \\w+=\"?(?<currentValue>[^\"\\s]+)\"?",
-        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+\\w+ := (?<currentValue>\\S+)"
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+\\w+ := (?<currentValue>[^@\\s]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
       ],
       "versioningTemplate": "{{#if versioning}}{{versioning}}{{else}}semver{{/if}}"
     },

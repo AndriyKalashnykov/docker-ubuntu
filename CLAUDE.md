@@ -17,6 +17,8 @@ make lint             # pinned hadolint image over base/java/go Dockerfiles (.ha
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
 make smoke-base|smoke-java|smoke-go  # build the image, run every mise tool in it, assert its pinned version
+make smoke-image IMG=... MANIFESTS="..."  # same check on an already-built image (no build; CI uses this)
+make smoke-red        # RED-prove the smoke check on throwaway broken images (needs base+java built)
 make ci               # Local CI: lint + actionlint + renovate-validate + smoke-base/java/go
 make login            # Log in to GHCR (needs GITHUB_PAT with write:packages)
 make build-base       # Build base; build-java/build-go depend on this
@@ -31,10 +33,15 @@ make cleanup          # Remove all images/layers/exited containers/dangling vols
 
 `make lint`/`make ci` are the local quality gates (there is no app source / test suite —
 validation of an image is "does it build, and does every pinned tool run at its pinned
-version" — `scripts/smoke-image.sh`; a new mise tool must get a check line in
-`scripts/smoke-in-image.sh` or the smoke fails). Lint tools run as pinned container
-images (`HADOLINT_VERSION`/`ACTIONLINT_VERSION`/`RENOVATE_VERSION` in the Makefile), so
-local and CI use the same versions. `make delete-*` / `make cleanup` find images
+version" — `scripts/smoke-image.sh`). The smoke runs the container offline
+(`--network none`, `MISE_NOT_FOUND_AUTO_INSTALL=false`, so a missing tool cannot be
+re-downloaded by its shim) and fails on a missing tool, a wrong version (whole-token
+match: 1.37.3 does not match 1.37.30), a tool with no check line in
+`scripts/smoke-in-image.sh` (a new mise tool must get one), fewer tools than the union
+of the manifests' `[tools]` keys, or a missing/garbled verdict. It needs Python 3.11+
+(`tomllib`) on the host. `make smoke-red` proves each of those failure modes. Lint tools
+run as pinned container images (`HADOLINT_VERSION`/`ACTIONLINT_VERSION`/`RENOVATE_VERSION`
+in the Makefile, tag@digest, `--network none`), so local and CI use the same versions. `make delete-*` / `make cleanup` find images
 by the `LABEL stage=<IMAGE_LABEL>` set in each Dockerfile, so the build-arg `IMAGE_LABEL`
 is load-bearing for cleanup, not cosmetic. The registry is forced to `ghcr.io` with `:=`
 (env-pollution-proof); override per-invocation with `make IMAGE_REGISTRY=...`.
@@ -47,8 +54,9 @@ is load-bearing for cleanup, not cosmetic. The registry is forced to `ghcr.io` w
 `# renovate:` annotations. **[TOOLING.md](./TOOLING.md)** is the authoritative strategy doc.
 Key rules:
 
-- A tool version lives in exactly one place (its `.mise.toml` line, or a `# renovate:`
-  ARG). Never `latest`, never fetched-at-build-time.
+- A tool version lives in exactly one place (its `.mise.toml` line, or a `# renovate:`-
+  annotated pin: a Dockerfile `ARG`, a Makefile `:=` var, or a workflow `env:` value).
+  Never `latest`, never fetched-at-build-time (sole exception: Docker engine, below).
 - Validate a manifest before building: `cd <img> && mise ls --current` resolves every
   tool identifier; `mise install` in an isolated `MISE_DATA_DIR` proves versions install.
 - mise configs MERGE: `base/.mise.toml` installs as the mise GLOBAL config
@@ -95,7 +103,7 @@ Three independent build contexts, one per image, layered by `FROM`:
 ubuntu:26.04 (UBUNTU_VERSION)
   └─ base/   → docker-ubuntu-base   (apt dev tools, Docker-in-Docker, mise + base toolchain)
        ├─ java/ → docker-ubuntu-java (Java 25 LTS / Maven / Gradle via mise)
-       └─ go/   → docker-ubuntu-go   (Go 1.26 toolchain & CLIs via mise, kubebuilder, GPG, PostgreSQL)
+       └─ go/   → docker-ubuntu-go   (Go toolchain & CLIs via mise, pinned in go/.mise.toml, kubebuilder, GPG, PostgreSQL)
 ```
 
 Each `<context>/` directory holds: a `Dockerfile`, a pinned `.mise.toml`, and a small
@@ -114,29 +122,49 @@ image. The old `install-*.sh` tool-fetch scripts were removed when mise took ove
   `FROM ghcr.io/andriykalashnykov/docker-ubuntu-base:$UBUNTU_VERSION`. The Makefile's
   `build-java`/`build-go` depend on `build-base` to produce that tag locally; otherwise
   they pull the published base from GHCR.
-- **Version pins**: only `UBUNTU_VERSION` (Makefile, passed `--build-arg`) and
-  `MISE_VERSION` (base Dockerfile `ARG`) live outside mise. Java/Maven/Go and every other
-  tool version live in the `.mise.toml` files — do NOT add language version vars back to
-  the Makefile.
+- **Version pins**: only these live outside mise, each `# renovate:`-annotated:
+  `UBUNTU_VERSION` (Makefile, passed `--build-arg`), `MISE_VERSION` (base Dockerfile
+  `ARG`), the host-side lint images `HADOLINT_VERSION`/`ACTIONLINT_VERSION`/
+  `RENOVATE_VERSION` (Makefile, tag@digest), and the CI Trivy CLI `TRIVY_CLI_VERSION`
+  (`main.yml` `env:`). The lint tools are not in mise because the `.mise.toml` files are
+  image manifests installed INTO the images. Java/Maven/Go and every other in-image tool
+  version live in the `.mise.toml` files — do NOT add language version vars back to the
+  Makefile.
 - **Reproducible caching**: pinned tools make builds reproducible, so the old `random.org`
   cache-busting `ADD`s were removed; `build-*-inline-cache` targets push a `-cache` tag.
 
 ### CI
 
 `.github/workflows/main.yml` (`name: CI`) builds, smoke-tests, scans, signs and
-**publishes base + java to GHCR**; go is built and smoke-tested but never pushed. Jobs:
-`changes` (dorny/paths-filter: `images` = base/java/go/scripts/Makefile/.hadolint.yaml/main.yml,
-`config` = renovate.json/Makefile/workflows; docs-only changes skip everything) →
-`static-check` (`make lint` + Trivy fs) and `config-check` (`make actionlint` +
-`make renovate-validate`) → `build` (build base+java+go → smoke → Trivy image scan →
-GHCR login → tag-gated push → cosign keyless signing by digest → SBOM (base)) → `ci-pass`
-aggregator (the single required check). The GHCR login comes after the scans so the
-scanner never runs with registry credentials on disk. Trivy's CLI is pinned by
-`TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker layer cache on purpose: apt and
-get.docker.com are unpinned, so a replayed layer would ship stale packages behind a green
-scan. Push happens on `push`/tag events only (PRs build+scan but don't push/sign).
-`cleanup-runs.yml` prunes old runs via `gh`. Renovate (`renovate.json`) updates the Ubuntu
-tag (+ its pinned digest), Action SHAs, the mise ARG, and every mise-pinned tool.
+**publishes base + java to GHCR**; go is built, smoke-tested and secret-scanned but never
+pushed. Jobs: `changes` (dorny/paths-filter: `images` =
+base/java/go/scripts/Makefile/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml,
+`config` = renovate.json/Makefile/workflows; changes outside these paths (docs, LICENSE,
+…) skip every image/config gate; the secret scan always runs) → `static-check`
+(`make lint` + Trivy fs vuln scan), `secrets` (Trivy fs secret scan of the whole tree,
+all severities, NO path filter; `trivy.yaml` → `trivy-secret.yaml` disables Trivy's
+builtin `markdown` allow rule so *.md files are scanned too) and `config-check`
+(`make actionlint` + `make renovate-validate`) → `build` (build base+java → smoke →
+Trivy image scans → GHCR login → tag-gated push → cosign keyless signing by digest → SBOM
+(base) → build go → smoke go → Trivy secret scan of go → disk usage) → `ci-pass`
+aggregator (the single required check). go runs after the base/java publish so a go-only
+failure turns the job red without blocking that publish. The GHCR login comes after the
+base/java scans so those scanners never run with registry credentials on disk; the job
+token (packages: write, id-token: write) is still in-process for the whole job (see the
+backlog). `trivy-secret.yaml` also holds the image-only false-positive allows (Maven's
+stock settings.xml, Go stdlib test keys, the Go module cache, the ssl-cert snakeoil
+key). Trivy's CLI is pinned by `TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker
+layer cache on purpose: apt and get.docker.com are unpinned, so a replayed layer would
+ship stale packages behind a green scan. Push happens on `push`/tag events only (PRs
+build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. Renovate
+(`renovate.json`) updates the Ubuntu tag (+ its pinned digest), Action SHAs, the mise
+ARG, every mise-pinned tool, the Makefile lint images (tag + digest) and the CI Trivy
+CLI (`TRIVY_CLI_VERSION`). java has its own Renovate group (`java temurin`), separate
+from the `mise tools` group.
+
+`platformAutomerge: false` is deliberate: main requires ci-pass; do not flip it. No
+`vulnerabilityAlerts` block: Dependabot alerts are off by owner decision. GitHub secret
+scanning + push protection are enabled on the repo.
 
 ## Skills
 
@@ -165,8 +193,13 @@ agent's prompt.
   linux/amd64,linux/arm64 --push` (Makefile + CI) with multi-arch cosign/SBOM and a
   QEMU/native-arm-runner choice.
 - **Publish go from CI** — now *unblocked* (the go image is credential-free; see "Secrets"
-  above). Still local-only by policy; enabling CI publish would only require adding go to
-  the build/push jobs — no secret-surface decision remains.
+  above). Still local-only by policy; CI already builds, smoke-tests and secret-scans go,
+  so enabling CI publish would only require adding go to the push/sign steps — no
+  secret-surface decision remains.
+- **Split publish into its own job** — the `build` job currently holds `packages: write`
+  + `id-token: write` for every step, including the Trivy scans and the go build. Move
+  push/sign/SBOM to a `publish` job (needs: build; images handed over by digest or
+  artifact) that alone gets those permissions; `build` gets `contents: read`.
 - **java image SBOM** — `main.yml` generates `sbom-base.spdx.json` for the base image only;
   the **java** image is published + cosign-signed identically but gets **no SBOM**. Close
   the asymmetry by mirroring the `Generate SBOM (base)` step for the java image ref. This

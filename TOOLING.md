@@ -4,7 +4,8 @@ This repo pins **every** tool it installs into the images, so builds are
 reproducible and dependency bumps are automated. There is one rule:
 
 > **A tool version lives in exactly one place, and that place is automatically
-> tracked by Renovate.** Never `latest`, never fetched-at-build-time.
+> tracked by Renovate.** Never `latest`, never fetched-at-build-time (sole
+> exception: Docker engine, see below).
 
 ## Strategy at a glance
 
@@ -18,7 +19,7 @@ reproducible and dependency bumps are automated. There is one rule:
 | mise itself | pinned installer | `base/Dockerfile` (`ARG MISE_VERSION`) | Renovate (`# renovate:`) |
 | OS packages (git, gnupg, postgresql…) | `apt-get` | the Dockerfiles | — (tracks the Ubuntu release) |
 | Docker engine (docker-ce, containerd, plugins) | `get.docker.com` script, UNPINNED | `base/Dockerfile` | — (latest from download.docker.com at build time) |
-| Lint tools (hadolint, actionlint, renovate validator) | pinned container images | `Makefile` (`*_VERSION`) | Renovate (`# renovate:`) |
+| Lint tools (hadolint, actionlint, renovate validator) | pinned container images (tag@digest, run with `--network none`); not mise, because the `.mise.toml` files are image manifests installed INTO the images | `Makefile` (`*_VERSION`) | Renovate (`# renovate:`, tag + digest) |
 | Trivy CLI used in CI | trivy-action `version:` | `main.yml` (`TRIVY_CLI_VERSION`) | Renovate (`customManagers:githubActionsVersions`, 7-day hold) |
 
 ## Why mise for "everything possible"
@@ -68,7 +69,12 @@ tool is on `PATH` with its environment (`JAVA_HOME`, `GOROOT`, …) set.
 - `make renovate-validate` — validates `renovate.json` against the schema.
 - `mise ls --current` (run inside `base/`, `java/`, or `go/`) — confirms the
   manifest parses and all tool identifiers resolve.
-- `make lint` — pinned hadolint image over all three Dockerfiles (+ script +x check).
+- `make lint` — pinned hadolint image over every tracked Dockerfile (+ the
+  committed-mode +x check on every tracked `*.sh`).
 - `make actionlint` — pinned actionlint image over the workflows.
 - `make smoke-base` / `smoke-java` / `smoke-go` — build the image, then run every
-  mise tool inside it and assert its pinned version (`scripts/smoke-image.sh`).
+  mise tool inside it, offline, and assert its pinned version
+  (`scripts/smoke-image.sh`, needs Python 3.11+). A missing, wrong-version or
+  unmapped tool fails, as does a tool count below the manifests' `[tools]` union.
+  `make smoke-image IMG=... MANIFESTS=...` runs the same check without building;
+  `make smoke-red` proves each failure mode on throwaway broken images.

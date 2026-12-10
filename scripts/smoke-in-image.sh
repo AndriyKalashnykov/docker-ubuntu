@@ -1,9 +1,12 @@
+#!/usr/bin/env bash
 # Runs INSIDE the image (fed on stdin by smoke-image.sh). For every tool in
 # `mise ls --current`, run its mapped check and assert the pinned version.
-#   "cmd ..."   run it; rc must be 0 and the output must contain the version
+#   "cmd ..."   run it; rc must be 0 and the output must contain the version as a
+#               whole token: 1.37.3 matches neither 1.37.30, 11.37.3 nor 1.37.3.1
 #   "path:BIN"  for tools with no version flag (go: installs): `mise which BIN`
 #               must resolve under that tool's pinned install dir and be executable
 set -uo pipefail
+: "${MIN_TOOLS:?MIN_TOOLS must be set}"
 declare -A CMD=(
   [aqua:sharkdp/vivid]="vivid --version"
   [conftest]="conftest --version"
@@ -51,9 +54,12 @@ while IFS=$'\x1f' read -r tool ver; do
     continue
   fi
   out="$(timeout 60 bash -c "$c" </dev/null 2>&1)"; rc=$?
+  esc="$(printf '%s' "$want" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
+  # A sentence-final "1.37.3." still matches (\.?$); "1.37.3.1" does not.
+  re="(^|[^0-9.])v?${esc}([^0-9.]|\.[^0-9]|\.?$)"
   if [ $rc -ne 0 ]; then echo "FAIL $tool rc=$rc: ${out:0:200}"; bad=$((bad+1))
-  elif ! grep -qF -- "$want" <<< "$out"; then echo "FAIL $tool: want $want in: ${out:0:200}"; bad=$((bad+1))
+  elif ! grep -qE -- "$re" <<< "$out"; then echo "FAIL $tool: want $want in: ${out:0:200}"; bad=$((bad+1))
   else echo "ok   $tool $want"; fi
 done < <(mise ls --current --json | jq -r 'to_entries[] | .key + "\u001f" + .value[0].version')
-echo "checked=$n bad=$bad min=${MIN_TOOLS:-1}"
-if [ "$n" -ge "${MIN_TOOLS:-1}" ] && [ "$bad" -eq 0 ]; then echo "SMOKE-PASS"; else echo "SMOKE-FAIL"; exit 1; fi
+echo "checked=$n bad=$bad min=$MIN_TOOLS"
+if [ "$n" -ge "$MIN_TOOLS" ] && [ "$bad" -eq 0 ]; then echo "SMOKE-PASS"; else echo "SMOKE-FAIL"; exit 1; fi

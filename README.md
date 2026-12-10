@@ -11,7 +11,8 @@ kustomize, k9s, kind, flux, conftest, opa, Docker-in-Docker, …); the **java**
 and **go** variants build on it with their respective language stacks. Every
 tool version is pinned and reproducible via **mise** — see [TOOLING.md](./TOOLING.md).
 
-Images are hadolint-linted, Trivy-scanned (filesystem + image), cosign
+Images are hadolint-linted, smoke-tested (every pinned tool runs at its pinned
+version), Trivy-scanned (filesystem + image), cosign
 keyless-signed with SBOM attestation, and published to GHCR through a
 Renovate-managed GitHub Actions pipeline.
 
@@ -25,9 +26,13 @@ help                    - List available tasks on this project
 check-env               - Check that docker is installed
 login                   - Log in to GHCR (uses GITHUB_PAT with write:packages)
 lint                    - Lint Dockerfiles (hadolint) + verify shell scripts are executable
+actionlint              - Lint GitHub Actions workflows (actionlint + bundled shellcheck)
 lint-scripts-exec       - Fail if any committed shell script lacks the +x bit
-ci                      - Run local CI checks (Dockerfile lint + build the base image)
-renovate-validate       - Validate renovate.json against the Renovate schema
+ci                      - Run local CI checks (lints + renovate config + build and smoke base/java/go)
+renovate-validate       - Validate renovate.json against the Renovate schema (pinned image)
+smoke-base              - Run every base mise tool inside the built base image and check its pinned version
+smoke-java              - Same check for the java image (base + java tools)
+smoke-go                - Same check for the go image (base + go tools)
 build-base-inline-cache - Build remote cache for the base image
 build-base              - Build base image
 run-base                - Run base image
@@ -185,12 +190,14 @@ Run `make help` for the authoritative list.
 | `help` | List available targets |
 | `check-env` | Check required env vars and installed tools |
 | `login` | Log in to GHCR (GITHUB_PAT via `--password-stdin`) |
-| `lint` | Lint all Dockerfiles with hadolint |
-| `ci` | Run local CI checks (lint + build-base) |
-| `renovate-validate` | Validate `renovate.json` against the Renovate schema |
+| `lint` | Lint all Dockerfiles with a pinned hadolint image (+ script +x check) |
+| `actionlint` | Lint the GitHub Actions workflows with a pinned actionlint image |
+| `ci` | Run local CI checks (lint + actionlint + renovate-validate + smoke-base/java/go) |
+| `renovate-validate` | Validate `renovate.json` with a pinned Renovate image |
+| `smoke-base` / `smoke-java` / `smoke-go` | Build the image and check every pinned tool runs at its pinned version |
 | `build-base` / `run-base` / `push-base` / `delete-base` | Base image lifecycle |
 | `build-java` / `run-java` / `push-java` / `delete-java` | Java image lifecycle |
-| `build-go` / `run-go` / `delete-go` | Go image lifecycle (built locally only) |
+| `build-go` / `run-go` / `delete-go` | Go image lifecycle (CI builds and smoke-tests it, never pushes) |
 | `push-go` | Push go image — **blocked unless `ALLOW_GO_PUSH=1`** (local-only by policy; the image is credential-free) |
 | `build-base-inline-cache` / `build-java-inline-cache` | Build & push the registry inline cache |
 | `build-all` | Build base + go + java |
@@ -209,13 +216,15 @@ Run `make help` for the authoritative list.
 
 ## CI/CD
 
-- **`CI`** ([`main.yml`](./.github/workflows/main.yml)) — builds, scans, signs and
-  publishes the **base + java** images to GHCR. Pipeline: `changes`
-  (paths-filter) → `static-check` (hadolint + Trivy filesystem scan) → `build`
-  (build → Trivy image scan → tag-gated push (`:26.04` + `:latest` + `:sha-…`) →
-  cosign keyless signing by digest → SBOM generation) → `ci-pass` (single required
-  status check). PRs build and scan but do not push/sign. The **go** image is
-  built locally only (a personal dev container; local-only by policy).
+- **`CI`** ([`main.yml`](./.github/workflows/main.yml)) — builds, smoke-tests,
+  scans, signs and publishes the **base + java** images to GHCR. Pipeline:
+  `changes` (paths-filter; docs-only changes skip everything) → `static-check`
+  (`make lint` + Trivy filesystem scan) and `config-check` (`make actionlint` +
+  `make renovate-validate`) → `build` (build base + java + go → smoke test →
+  Trivy image scan → tag-gated push (`:26.04` + `:latest` + `:sha-…`) → cosign
+  keyless signing by digest → SBOM generation) → `ci-pass` (single required
+  status check). PRs build, smoke and scan but do not push/sign. The **go** image
+  is built and smoke-tested in CI but never pushed (local-only by policy).
 - **Cleanup runs** ([`cleanup-runs.yml`](./.github/workflows/cleanup-runs.yml))
   — weekly prune of old workflow runs via the `gh` CLI.
 

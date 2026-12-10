@@ -8,6 +8,15 @@ SHELL := /bin/bash
 # renovate: datasource=docker depName=ubuntu versioning=ubuntu
 UBUNTU_VERSION := 26.04
 
+# Lint/validate tools run as pinned container images, so `make lint`,
+# `make actionlint` and `make renovate-validate` use the same versions locally and in CI.
+# renovate: datasource=docker depName=hadolint/hadolint
+HADOLINT_VERSION := v2.16.1
+# renovate: datasource=docker depName=rhysd/actionlint
+ACTIONLINT_VERSION := 1.7.12
+# renovate: datasource=docker depName=renovate/renovate
+RENOVATE_VERSION := 45.25.3
+
 # Dev-container identity defaults — non-secret, operator-tunable. `?=` lets the
 # env / command line override them (e.g. `make USER_UID=1001 build-base`).
 ROOT_PWD  ?= Docker!
@@ -106,24 +115,41 @@ login: check-env
 	@printf '%s' "$$GITHUB_PAT" | docker login $(IMAGE_REGISTRY) -u $(REGISTRY_OWNER) --password-stdin
 
 #lint: @ Lint Dockerfiles (hadolint) + verify shell scripts are executable
-lint: lint-scripts-exec
-	@command -v hadolint >/dev/null 2>&1 || { echo "ERROR: hadolint not found. See: https://github.com/hadolint/hadolint"; exit 1; }
-	@hadolint base/Dockerfile java/Dockerfile go/Dockerfile
+lint: check-env lint-scripts-exec
+	@docker run --rm -v "$(CURDIR)":/repo:ro -w /repo hadolint/hadolint:$(HADOLINT_VERSION) \
+		hadolint --config .hadolint.yaml base/Dockerfile java/Dockerfile go/Dockerfile
+
+#actionlint: @ Lint GitHub Actions workflows (actionlint + bundled shellcheck)
+actionlint: check-env
+	@docker run --rm -v "$(CURDIR)":/repo:ro -w /repo rhysd/actionlint:$(ACTIONLINT_VERSION) -color
 
 #lint-scripts-exec: @ Fail if any committed shell script lacks the +x bit
 lint-scripts-exec:
-	@NONEXEC=$$(find base go -name '*.sh' -not -executable -print); \
+	@NONEXEC=$$(find base go scripts -name '*.sh' -not -executable -print); \
 		if [ -n "$$NONEXEC" ]; then \
 			echo "ERROR: shell scripts missing +x (run: chmod +x <file>):"; \
 			echo "$$NONEXEC" | sed 's/^/  /'; exit 1; \
 		fi
 
-#ci: @ Run local CI checks (Dockerfile lint + build the base image)
-ci: lint build-base
+#ci: @ Run local CI checks (lints + renovate config + build and smoke base/java/go)
+ci: lint actionlint renovate-validate smoke-base smoke-java smoke-go
 
-#renovate-validate: @ Validate renovate.json against the Renovate schema
-renovate-validate:
-	@npx --yes --package renovate -- renovate-config-validator
+#renovate-validate: @ Validate renovate.json against the Renovate schema (pinned image)
+renovate-validate: check-env
+	@docker run --rm -v "$(CURDIR)":/repo:ro -w /repo --entrypoint renovate-config-validator \
+		renovate/renovate:$(RENOVATE_VERSION) --strict
+
+#smoke-base: @ Run every base mise tool inside the built base image and check its pinned version
+smoke-base: build-base
+	@./scripts/smoke-image.sh $(IMAGE_NAME) base/.mise.toml
+
+#smoke-java: @ Same check for the java image (base + java tools)
+smoke-java: build-java
+	@./scripts/smoke-image.sh $(IMAGE_JAVA_NAME) base/.mise.toml java/.mise.toml
+
+#smoke-go: @ Same check for the go image (base + go tools)
+smoke-go: build-go
+	@./scripts/smoke-image.sh $(IMAGE_GO_NAME) base/.mise.toml go/.mise.toml
 
 # --- Multi-arch (arm64): PREPARED but DISABLED — builds are amd64-only for now ---
 # The images are arm64-ready: no arch-specific assets remain (gcloud removed,
@@ -315,7 +341,7 @@ endif
 
 	@docker builder prune -af
 
-.PHONY: help check-env login lint lint-scripts-exec ci renovate-validate \
+.PHONY: help check-env login lint actionlint lint-scripts-exec ci renovate-validate smoke-base smoke-java smoke-go \
 	build-base-inline-cache build-base run-base push-base delete-base \
 	build-java-inline-cache build-java run-java push-java delete-java \
 	build-go run-go push-go delete-go \

@@ -2,7 +2,8 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:best-practices",
-    ":semanticCommitType(chore)"
+    ":semanticCommitType(chore)",
+    "customManagers:githubActionsVersions"
   ],
   "enabledManagers": ["mise", "github-actions", "custom.regex"],
   "labels": ["dependencies"],
@@ -60,6 +61,22 @@
       "description": "Hold mise itself (custom.regex ARG MISE_VERSION, not covered by the mise-manager rule) for the same 3-day buffer, so a fresh release's install script and assets settle first.",
       "matchDepNames": ["jdx/mise"],
       "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "Supply-chain buffer for the Trivy CLI (TRIVY_CLI_VERSION in main.yml, via customManagers:githubActionsVersions). It runs inside the publishing job, and a malicious Trivy release shipped in March 2026 (GHSA-69fq-xp46-6x23); 7 days lets a bad release be pulled before automerge takes it.",
+      "matchDepNames": ["aquasecurity/trivy"],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "Throttle the renovate validator image (RENOVATE_VERSION in the Makefile): Renovate publishes several times a day, and this is a dev-only lint tool.",
+      "matchDepNames": ["renovate/renovate"],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "The custom.regex docker pins (ubuntu tag, hadolint/actionlint/renovate lint images in the Makefile) capture a tag, not a digest, so docker:pinDigests can never write a pin for them and its branch would error forever. The ubuntu FROM digest keeps updating through the UBUNTU_DIGEST manager's currentDigest.",
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["docker"],
+      "pinDigests": false
     }
   ],
   "customManagers": [

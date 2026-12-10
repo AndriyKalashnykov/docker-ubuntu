@@ -4,8 +4,9 @@
 # at image build time. Bump a version HERE, never in a shell script.
 #
 # This file is installed as the mise GLOBAL config (~/.config/mise/config.toml)
-# so every downstream image (java, go) inherits these tools and merges its own
-# ~/.mise.toml on top.
+# so every downstream image (java, go) inherits these tools. A variant ADDS its own
+# tools via ~/.config/mise/conf.d/<img>.toml; on a conflict THIS file wins, so a
+# variant cannot re-pin a tool listed here (the smoke check refuses the overlap).
 
 [tools]
 # Kubernetes / cluster tooling

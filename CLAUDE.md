@@ -33,12 +33,12 @@ make cleanup          # Remove all images/layers/exited containers/dangling vols
 
 `make lint`/`make ci` are the local quality gates (there is no app source / test suite —
 validation of an image is "does it build, and does every pinned tool run at its pinned
-version" — `scripts/smoke-image.sh`). The smoke runs the container offline
-(`--network none`, `MISE_NOT_FOUND_AUTO_INSTALL=false`, so a missing tool cannot be
+version" — `scripts/smoke-image.sh`). The smoke runs the container offline twice, from `/tmp`
+(outside `$HOME`) and from the image WORKDIR (`$HOME`), and both must pass (`--network none`, `MISE_NOT_FOUND_AUTO_INSTALL=false`, so a missing tool cannot be
 re-downloaded by its shim) and fails on a missing tool, a wrong version (whole-token
 match: 1.37.3 does not match 1.37.30), a tool with no check line in
 `scripts/smoke-in-image.sh` (a new mise tool must get one), fewer tools than the union
-of the manifests' `[tools]` keys, or a missing/garbled verdict. It needs Python 3.11+
+of the manifests' `[tools]` keys, a tool pinned in two manifests, an empty version, or a missing/garbled verdict. It needs Python 3.11+
 (`tomllib`) on the host. `make smoke-red` proves each of those failure modes. Lint tools
 run as pinned container images (`HADOLINT_VERSION`/`ACTIONLINT_VERSION`/`RENOVATE_VERSION`
 in the Makefile, tag@digest, `--network none`), so local and CI use the same versions. `make delete-*` / `make cleanup` find images
@@ -60,8 +60,12 @@ Key rules:
 - Validate a manifest before building: `cd <img> && mise ls --current` resolves every
   tool identifier; `mise install` in an isolated `MISE_DATA_DIR` proves versions install.
 - mise configs MERGE: `base/.mise.toml` installs as the mise GLOBAL config
-  (`~/.config/mise/config.toml`); java/go add a LOCAL `~/.mise.toml` on top, so each
-  variant inherits the full base toolset.
+  (`~/.config/mise/config.toml`); java/go add a GLOBAL fragment
+  `~/.config/mise/conf.d/<img>.toml`, so each variant inherits the full base toolset.
+  On a conflict the base `config.toml` WINS over `conf.d`, so a variant may only ADD
+  tools; `scripts/smoke-image.sh` refuses a tool pinned in two manifests. Never a local `~/.mise.toml`: mise reads that only when the cwd is under
+  `$HOME`, so `docker run -w /workspace` lost the variant's toolchain (the smoke runs
+  from `/tmp` to catch it).
 - `entry.sh` runs `mise activate --shims` + `mise env` at container start, so tool env
   (`JAVA_HOME`, `GOROOT`, …) is set in interactive AND non-interactive shells.
 - Backends in use: core (kubectl, helm, go, java, …), `aqua:` (vivid, goreleaser),
@@ -145,7 +149,7 @@ base/java/go/scripts/Makefile/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secr
 all severities, NO path filter; `trivy.yaml` → `trivy-secret.yaml` disables Trivy's
 builtin `markdown` allow rule so *.md files are scanned too) and `config-check`
 (`make actionlint` + `make renovate-validate`) → `build` (build base+java → smoke →
-Trivy image scans → GHCR login → tag-gated push → cosign keyless signing by digest → SBOM
+Trivy image scans → GHCR login → push (every non-PR event: main pushes and tags) → cosign keyless signing by digest → SBOM
 (base) → build go → smoke go → Trivy secret scan of go → disk usage) → `ci-pass`
 aggregator (the single required check). go runs after the base/java publish so a go-only
 failure turns the job red without blocking that publish. The GHCR login comes after the
@@ -204,6 +208,11 @@ agent's prompt.
   the **java** image is published + cosign-signed identically but gets **no SBOM**. Close
   the asymmetry by mirroring the `Generate SBOM (base)` step for the java image ref. This
   is an image-hardening change — apply via `/ship-it harden`, not the default pipeline.
+- **Scope `make delete-*` layer cleanup to this repo's own builds** — the `--filter
+  label=$(IMAGE)` there filters on a label KEY that never exists, so the "remove image
+  layers" step matches nothing. `label=stage=…` is NOT a safe fix: the label is
+  inherited, so it would also force-delete untagged images a user built FROM base
+  (measured). Record the built image id (`docker build --iidfile`) and remove only that.
 - **go shell-form `ENTRYPOINT`** (`bash -c "… $0 $@"`, DL3025-ignored) mangles complex
   multi-word `docker run … <cmd>` invocations; `make run-go` (bare `bash`) is unaffected.
   Latent ergonomics wart, not a bug.

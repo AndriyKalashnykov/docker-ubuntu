@@ -34,9 +34,12 @@ RUN git config --global user.name $USER_NAME \
     && chmod 644 /home/$USER_NAME/.ssh/config /home/$USER_NAME/.ssh/known_hosts
 
 # JVM stack (java/maven/gradle) via mise — replaces SDKMAN.
-# Merges on top of the base image's global mise config (full base toolset inherited).
-COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.mise.toml
-RUN mise trust /home/$USER_NAME/.mise.toml && mise install --yes && mise reshim
+# Installed as a GLOBAL config fragment (~/.config/mise/conf.d/), merged with the base
+# image's global config, so the tools resolve from ANY working directory. A LOCAL
+# ~/.mise.toml is only read when the cwd is under $HOME, so `docker run -w /workspace`
+# would find no java toolchain (scripts/smoke-image.sh runs from /tmp to catch that).
+COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.config/mise/conf.d/java.toml
+RUN mise trust /home/$USER_NAME/.config/mise/conf.d/java.toml && mise install --yes && mise reshim
 
 CMD ["/bin/bash"]
 ENTRYPOINT bash -c "source $HOME/scripts/entry.sh && $0 $@"

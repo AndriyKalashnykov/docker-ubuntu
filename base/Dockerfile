@@ -86,7 +86,7 @@ WORKDIR /home/$USER_NAME
 
 # --- Tool management via mise -------------------------------------------------
 # Tools are installed for the non-root user; the layer persists into the java/go
-# images (which add their own ~/.mise.toml on top of this global config).
+# images (which ADD tools via ~/.config/mise/conf.d/<img>.toml; this config wins on a conflict).
 ENV MISE_DATA_DIR="/home/$USER_NAME/.local/share/mise"
 ENV PATH="/home/$USER_NAME/.local/bin:/home/$USER_NAME/.local/share/mise/shims:$PATH"
 RUN curl -fsSL https://mise.run | MISE_VERSION=$MISE_VERSION sh

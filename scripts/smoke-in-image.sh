@@ -43,6 +43,11 @@ while IFS=$'\x1f' read -r tool ver; do
   n=$((n+1))
   c="${CMD[$tool]:-}"
   want="${ver%%+*}"; want="${want#temurin-}"
+  # An empty version (as listed, or after stripping +build / temurin-) would make the
+  # whole-token regex below match ANY output.
+  if [ -z "$want" ]; then
+    echo "FAIL $tool: empty version from mise ls ('$ver')"; bad=$((bad+1)); continue
+  fi
   if [ -z "$c" ]; then
     echo "FAIL $tool: no smoke check mapped (add it to scripts/smoke-in-image.sh)"; bad=$((bad+1)); continue
   fi

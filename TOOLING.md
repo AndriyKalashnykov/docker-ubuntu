@@ -46,9 +46,17 @@ files for the authoritative list.
 base/.mise.toml  → installed as the mise GLOBAL config (~/.config/mise/config.toml)
                    k8s + devops toolset every image inherits
    │
-   ├─ java/.mise.toml → ~/.mise.toml (LOCAL, merges on top) → + java/maven/gradle
-   └─ go/.mise.toml   → ~/.mise.toml (LOCAL, merges on top) → + go + go CLIs + kubebuilder + goreleaser
+   ├─ java/.mise.toml → ~/.config/mise/conf.d/java.toml (GLOBAL fragment, adds tools) → + java/maven/gradle
+   └─ go/.mise.toml   → ~/.config/mise/conf.d/go.toml   (GLOBAL fragment, adds tools) → + go + go CLIs + kubebuilder + goreleaser
 ```
+
+The variant pins are a GLOBAL `conf.d` fragment, not a local `~/.mise.toml`: mise
+reads a local config only when the working directory is under it, so with
+`~/.mise.toml` a `docker run -w /workspace …` saw the base tools but no
+java/go toolchain. The smoke check runs from `/tmp` so that layout fails it.
+On a conflict the base `config.toml` wins over any `conf.d` fragment, so a variant
+may only ADD tools, never re-pin a base one: the smoke refuses a tool pinned in two
+manifests.
 
 At container start, `scripts/entry.sh` runs `mise activate`, so every pinned
 tool is on `PATH` with its environment (`JAVA_HOME`, `GOROOT`, …) set.
@@ -73,8 +81,8 @@ tool is on `PATH` with its environment (`JAVA_HOME`, `GOROOT`, …) set.
   committed-mode +x check on every tracked `*.sh`).
 - `make actionlint` — pinned actionlint image over the workflows.
 - `make smoke-base` / `smoke-java` / `smoke-go` — build the image, then run every
-  mise tool inside it, offline, and assert its pinned version
-  (`scripts/smoke-image.sh`, needs Python 3.11+). A missing, wrong-version or
+  mise tool inside it, offline, from both `/tmp` and `$HOME`, and assert its
+  pinned version (`scripts/smoke-image.sh`, needs Python 3.11+). A missing, wrong-version or
   unmapped tool fails, as does a tool count below the manifests' `[tools]` union.
   `make smoke-image IMG=... MANIFESTS=...` runs the same check without building;
   `make smoke-red` proves each failure mode on throwaway broken images.

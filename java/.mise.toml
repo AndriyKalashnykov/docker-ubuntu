@@ -1,6 +1,7 @@
 # Tool versions for the docker-ubuntu JAVA image (FROM docker-ubuntu-base).
-# Installed as a LOCAL config at ~/.mise.toml, merged on top of the base image's
-# global mise config — so this image has the full base toolset PLUS the JVM stack.
+# Installed as a GLOBAL fragment at ~/.config/mise/conf.d/java.toml, alongside the base
+# image's config — so this image has the full base toolset PLUS the JVM stack, from any
+# working directory. Add tools only: a tool also pinned in base/.mise.toml loses.
 # Pinned + Renovate-tracked (`mise` manager). Replaces the old SDKMAN install.
 
 [tools]

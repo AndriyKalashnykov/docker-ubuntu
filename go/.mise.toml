@@ -1,6 +1,7 @@
 # Tool versions for the docker-ubuntu GO image (FROM docker-ubuntu-base).
-# Installed as a LOCAL config at ~/.mise.toml, merged on top of the base image's
-# global mise config — full base toolset PLUS the Go stack and CLIs.
+# Installed as a GLOBAL fragment at ~/.config/mise/conf.d/go.toml, alongside the base
+# image's config — full base toolset PLUS the Go stack and CLIs, from any working
+# directory. Add tools only: a tool also pinned in base/.mise.toml loses.
 # Pinned + Renovate-tracked (`mise` manager + Renovate's gomod/go-backend support).
 # Replaces install-go-toolchain.sh and its `go install ...@latest` calls.
 

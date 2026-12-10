@@ -243,7 +243,7 @@ Run `make help` for the authoritative list.
   `static-check` (`make lint` + Trivy filesystem vuln scan), `secrets` (Trivy
   secret scan of the whole tree, markdown included, on every push and PR) and
   `config-check` (`make actionlint` + `make renovate-validate`) → `build` (build
-  base + java → offline smoke test → Trivy image scan → tag-gated push (`:26.04` +
+  base + java → offline smoke test → Trivy image scan → push on every non-PR event (`:26.04` +
   `:latest` + `:sha-…`) → cosign keyless signing by digest → SBOM generation →
   build, smoke-test and secret-scan go) → `ci-pass` (single required status
   check). PRs build, smoke and scan but do not push/sign. The **go** image is

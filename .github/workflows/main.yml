@@ -1,5 +1,6 @@
-# Builds, scans, signs and publishes the docker-ubuntu base + java images to GHCR.
-# The go image is built locally only (it needs operator GPG/PAT secrets).
+# Builds, smoke-tests, scans, signs and publishes the docker-ubuntu base + java
+# images to GHCR. The go image is built and smoke-tested here too (it is
+# credential-free) but never pushed: it stays local-only by policy.
 
 name: CI
 
@@ -16,6 +17,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Trivy CLI used by every trivy-action step (the action's own default lags).
+  # Held 7 days by renovate.json before a bump opens (supply-chain buffer).
+  # renovate: datasource=github-releases depName=aquasecurity/trivy
+  TRIVY_CLI_VERSION: v0.77.0
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -27,6 +34,7 @@ jobs:
       # returns images=false and static-check/build would skip — a silent no-op
       # release. Force images=true on tag refs so the publish path always runs.
       images: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.images }}
+      config: ${{ steps.filter.outputs.config }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -39,8 +47,18 @@ jobs:
             images:
               - 'base/**'
               - 'java/**'
+              - 'go/**'
+              - 'scripts/**'
+              - 'Makefile'
               - '.hadolint.yaml'
+              - '.trivyignore*'
+              - 'trivy.y*ml'
+              - 'trivy-secret.y*ml'
               - '.github/workflows/main.yml'
+            config:
+              - 'renovate.json'
+              - 'Makefile'
+              - '.github/workflows/**'
 
   static-check:
     needs: changes
@@ -54,19 +72,63 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Lint Dockerfiles (hadolint)
-        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          recursive: true
-          config: .hadolint.yaml
+      # Same pinned hadolint image as local `make lint` (HADOLINT_VERSION in the Makefile).
+      - name: Lint Dockerfiles + script exec bits
+        run: make lint
+      # Vulnerability scan of the repo tree. Secret scanning is the separate,
+      # unfiltered `secrets` job below, so it is not repeated here.
       - name: Trivy filesystem scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
           scan-type: fs
           scan-ref: .
+          scanners: vuln
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: '1'
+
+  # Repo-wide secret scan. No path filter: it runs on every push and PR, so a
+  # docs-only change (which skips every image/config gate) is still scanned.
+  # trivy-secret.yaml disables Trivy's builtin `markdown` allow rule, so *.md
+  # files are scanned too. All severities, fail on any finding.
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Trivy secret scan (repo tree, incl. markdown)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: '1'
+
+  config-check:
+    needs: changes
+    if: |
+      !failure() && !cancelled() &&
+      needs.changes.outputs.config == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Lint workflows (actionlint)
+        run: make actionlint
+      - name: Validate renovate.json
+        run: make renovate-validate
 
   build:
     needs: [changes, static-check]
@@ -94,17 +156,13 @@ jobs:
         env:
           OWNER: ${{ github.repository_owner }}
 
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Build base then java with plain `docker build` (BuildKit). java's
+      # Build base, then java, with plain `docker build` (BuildKit). java's
       # `FROM ghcr.io/.../docker-ubuntu-base:$UBUNTU_VERSION` resolves the just-built
       # base from the local image store — no registry pull, so PRs build without auth.
+      # No layer cache on purpose: apt and get.docker.com are unpinned, and a replayed
+      # layer would ship stale packages behind a green Trivy scan.
+      # go is built only AFTER base/java are scanned, pushed and signed (see below),
+      # so a go-only failure cannot block the base/java publish.
       - name: Build base + java images
         run: |
           BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
@@ -116,9 +174,21 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
 
+      # A green build only proves `mise install` exited 0; run every pinned tool
+      # inside each image (offline, no auto-install) and check it reports its pinned
+      # version. Fails on a missing, wrong-version or unmapped tool.
+      - name: Smoke-test tools in base + java
+        run: |
+          make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml"
+          make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml java/.mise.toml"
+
       - name: Trivy image scan (base)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          # Secret-scanner rules (image-only false-positive allows) live in trivy-secret.yaml.
+          trivy-config: trivy.yaml
           # Gate on OS-package CVEs (apt-controlled) + secret scanning. Pinned-latest
           # third-party CLI tool binaries carry upstream transitive Go-dep CVEs that
           # aren't fixable at build time, so vuln scanning is scoped to `os`.
@@ -132,12 +202,28 @@ jobs:
       - name: Trivy image scan (java)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
           image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-java:${{ env.UBUNTU_VERSION }}
           vuln-type: os
           scanners: vuln,secret
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: '1'
+
+      # Logged in only after the base/java scans, so those scanners never run with
+      # registry credentials on disk. This does NOT isolate the scanners from the
+      # credential: the job token (packages: write, id-token: write) is in-process
+      # for the whole job, including the go scan below. Splitting push/sign/SBOM into
+      # a separate `publish` job is a tracked follow-up (CLAUDE.md backlog).
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push images (tag + latest + sha)
         if: github.event_name != 'pull_request'
@@ -175,16 +261,52 @@ jobs:
           format: spdx-json
           artifact-name: sbom-base.spdx.json
 
+      # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java (~5.8 GB) is done by now.
+      # Removes every java tag (version, latest, sha-*); the base tag stays: go/Dockerfile builds FROM it.
+      - name: Free disk before go build
+        run: |
+          JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
+          docker image ls --format '{{.Repository}}:{{.Tag}}' "${JAVA}" | xargs -r docker rmi
+          docker image prune -f
+          df -h /
+
+      # go: built, smoke-tested and secret-scanned on every run, never pushed
+      # (local-only by policy). It runs after the base/java publish so a go-only
+      # failure still turns the job red without blocking that publish.
+      - name: Build go image
+        run: |
+          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" ./go
+
+      - name: Smoke-test tools in go
+        run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml go/.mise.toml"
+
+      - name: Trivy image scan (go, secrets)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-go:${{ env.UBUNTU_VERSION }}
+          scanners: secret
+          exit-code: '1'
+
+      - name: Disk usage
+        if: always()
+        run: |
+          df -h /
+          docker system df
+
   ci-pass:
     # Single required status check for branch protection / rulesets.
     if: always()
-    needs: [changes, static-check, build]
+    needs: [changes, static-check, secrets, config-check, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Verify required jobs passed
         run: |
-          results='${{ needs.changes.result }} ${{ needs.static-check.result }} ${{ needs.build.result }}'
+          results='${{ needs.changes.result }} ${{ needs.static-check.result }} ${{ needs.secrets.result }} ${{ needs.config-check.result }} ${{ needs.build.result }}'
           echo "results: $results"
           for r in $results; do
             if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then

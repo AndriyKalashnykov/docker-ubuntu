@@ -4,7 +4,8 @@ This repo pins **every** tool it installs into the images, so builds are
 reproducible and dependency bumps are automated. There is one rule:
 
 > **A tool version lives in exactly one place, and that place is automatically
-> tracked by Renovate.** Never `latest`, never fetched-at-build-time.
+> tracked by Renovate.** Never `latest`, never fetched-at-build-time (sole
+> exception: Docker engine, see below).
 
 ## Strategy at a glance
 
@@ -16,7 +17,10 @@ reproducible and dependency bumps are automated. There is one rule:
 | s2i (not in the aqua registry) | mise **`github:` backend** (`version_prefix` only, no `exe`: mise ≥2026.10.14 fails installs on options a backend doesn't read, and `github:` never read `exe`) | `base/.mise.toml` | Renovate |
 | Base OS image | Docker `FROM` + `ARG UBUNTU_VERSION` | `Makefile` (`UBUNTU_VERSION`) + Dockerfile `ARG` | Renovate (`# renovate:` custom manager) |
 | mise itself | pinned installer | `base/Dockerfile` (`ARG MISE_VERSION`) | Renovate (`# renovate:`) |
-| OS packages (git, gnupg, postgresql, docker-engine…) | `apt-get` | the Dockerfiles | — (tracks the Ubuntu release) |
+| OS packages (git, gnupg, postgresql…) | `apt-get` | the Dockerfiles | — (tracks the Ubuntu release) |
+| Docker engine (docker-ce, containerd, plugins) | `get.docker.com` script, UNPINNED | `base/Dockerfile` | — (latest from download.docker.com at build time) |
+| Lint tools (hadolint, actionlint, renovate validator) | pinned container images (tag@digest, run with `--network none`); not mise, because the `.mise.toml` files are image manifests installed INTO the images | `Makefile` (`*_VERSION`) | Renovate (`# renovate:`, tag + digest) |
+| Trivy CLI used in CI | trivy-action `version:` | `main.yml` (`TRIVY_CLI_VERSION`) | Renovate (`customManagers:githubActionsVersions`, 7-day hold) |
 
 ## Why mise for "everything possible"
 
@@ -34,7 +38,7 @@ files for the authoritative list.
 | Tool | Why it stays off mise | How it's still pinned |
 |------|-----------------------|-----------------------|
 | `git`, `gnupg`, `postgresql`, build tools | OS packages — belong to apt, not a version manager | Tracks the pinned Ubuntu release |
-| Docker engine (Docker-in-Docker) | Installed via the official `get.docker.com` convenience script in the base image | Tied to the Docker channel; bump by re-building |
+| Docker engine (Docker-in-Docker) | Installed via the official `get.docker.com` convenience script in the base image | **Not pinned.** Each build takes the newest docker-ce from download.docker.com. The script's `VERSION` pin covers only docker-ce/cli/rootless-extras (containerd and the plugins still float) and matches by an unanchored grep, so a pin would be partial and could silently downgrade; CI builds without a layer cache, so every CI build gets current Docker |
 
 ## The image layering & mise config merge
 
@@ -65,4 +69,12 @@ tool is on `PATH` with its environment (`JAVA_HOME`, `GOROOT`, …) set.
 - `make renovate-validate` — validates `renovate.json` against the schema.
 - `mise ls --current` (run inside `base/`, `java/`, or `go/`) — confirms the
   manifest parses and all tool identifiers resolve.
-- `make lint` — hadolint over all three Dockerfiles.
+- `make lint` — pinned hadolint image over every tracked Dockerfile (+ the
+  committed-mode +x check on every tracked `*.sh`).
+- `make actionlint` — pinned actionlint image over the workflows.
+- `make smoke-base` / `smoke-java` / `smoke-go` — build the image, then run every
+  mise tool inside it, offline, and assert its pinned version
+  (`scripts/smoke-image.sh`, needs Python 3.11+). A missing, wrong-version or
+  unmapped tool fails, as does a tool count below the manifests' `[tools]` union.
+  `make smoke-image IMG=... MANIFESTS=...` runs the same check without building;
+  `make smoke-red` proves each failure mode on throwaway broken images.

@@ -11,8 +11,10 @@ kustomize, k9s, kind, flux, conftest, opa, Docker-in-Docker, …); the **java**
 and **go** variants build on it with their respective language stacks. Every
 tool version is pinned and reproducible via **mise** — see [TOOLING.md](./TOOLING.md).
 
-Images are hadolint-linted, Trivy-scanned (filesystem + image), cosign
-keyless-signed with SBOM attestation, and published to GHCR through a
+Images are hadolint-linted, smoke-tested offline (every pinned tool runs at its
+pinned version; a missing, wrong-version or unmapped tool fails the check),
+Trivy-scanned (filesystem + image, plus a secret scan of the whole repo), cosign
+keyless-signed (base also gets an SBOM artifact), and published to GHCR through a
 Renovate-managed GitHub Actions pipeline.
 
 ```text
@@ -25,9 +27,15 @@ help                    - List available tasks on this project
 check-env               - Check that docker is installed
 login                   - Log in to GHCR (uses GITHUB_PAT with write:packages)
 lint                    - Lint Dockerfiles (hadolint) + verify shell scripts are executable
+actionlint              - Lint GitHub Actions workflows (actionlint + bundled shellcheck)
 lint-scripts-exec       - Fail if any committed shell script lacks the +x bit
-ci                      - Run local CI checks (Dockerfile lint + build the base image)
-renovate-validate       - Validate renovate.json against the Renovate schema
+ci                      - Run local CI checks (lints + renovate config + build and smoke base/java/go)
+renovate-validate       - Validate renovate.json against the Renovate schema (pinned image)
+smoke-image             - Smoke-test an already-built image (IMG=... MANIFESTS=...)
+smoke-base              - Run every base mise tool inside the built base image and check its pinned version
+smoke-java              - Same check for the java image (base + java tools)
+smoke-go                - Same check for the go image (base + go tools)
+smoke-red               - RED-prove the smoke check on throwaway broken images (needs base + java built)
 build-base-inline-cache - Build remote cache for the base image
 build-base              - Build base image
 run-base                - Run base image
@@ -65,7 +73,9 @@ so `make build-java` / `make build-go` depend on `make build-base`.
 All CLI tools are managed by **[mise](https://mise.jdx.dev)** and pinned in
 per-image `.mise.toml` files (`base/.mise.toml`, `java/.mise.toml`,
 `go/.mise.toml`); the base OS (tag + digest) and mise itself are pinned via
-Dockerfile `ARG`s. Everything is kept current automatically by Renovate.
+Dockerfile `ARG`s, the host-side lint images (hadolint, actionlint, renovate) as
+tag@digest in the Makefile, and the CI Trivy CLI as `TRIVY_CLI_VERSION` in
+`main.yml`. Everything is kept current automatically by Renovate.
 The full strategy and the list of what is/ isn't mise-managed is documented in
 **[TOOLING.md](./TOOLING.md)**.
 
@@ -75,6 +85,7 @@ The full strategy and the list of what is/ isn't mise-managed is documented in
 |-------------|-------|
 | [Docker](https://docs.docker.com/get-docker/) with BuildKit | `DOCKER_BUILDKIT=1` |
 | GNU Make | drives all build/run/push targets |
+| Python 3.11+ (`tomllib`) | read by `scripts/smoke-image.sh` to count the manifests' tools (`smoke-*` targets) |
 | `GITHUB_PAT` (write:packages) | only for `make login` / `push-*` to GHCR |
 
 **All three images build with no host secrets** — the filesystem is credential-free.
@@ -160,7 +171,7 @@ docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
 docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-java:26.04 gradle build
 
-# Go (image ships Go 1.26 + dlv, goreleaser, swag, goose, …) — build go locally first
+# Go (image ships the pinned Go toolchain + dlv, goreleaser, swag, goose, …) — build go locally first
 make build-go
 docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-go:26.04 go build ./...
@@ -172,9 +183,9 @@ docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-java:26.04 bash
 ```
 
-> The **go** image is built locally only (`make build-go`) — a personal dev container
-> that is local-only by policy (the image itself is credential-free; SSH/GPG/PAT are
-> injected at run time), so build it before running it.
+> The **go** image is built and smoke-tested in CI but never published; build it
+> locally with `make build-go` before running it (it is local-only by policy; the
+> image itself is credential-free and SSH/GPG/PAT are injected at run time).
 
 ## Make targets
 
@@ -182,20 +193,36 @@ Run `make help` for the authoritative list.
 
 | Target | Description |
 |--------|-------------|
-| `help` | List available targets |
-| `check-env` | Check required env vars and installed tools |
-| `login` | Log in to GHCR (GITHUB_PAT via `--password-stdin`) |
-| `lint` | Lint all Dockerfiles with hadolint |
-| `ci` | Run local CI checks (lint + build-base) |
-| `renovate-validate` | Validate `renovate.json` against the Renovate schema |
-| `build-base` / `run-base` / `push-base` / `delete-base` | Base image lifecycle |
-| `build-java` / `run-java` / `push-java` / `delete-java` | Java image lifecycle |
-| `build-go` / `run-go` / `delete-go` | Go image lifecycle (built locally only) |
-| `push-go` | Push go image — **blocked unless `ALLOW_GO_PUSH=1`** (local-only by policy; the image is credential-free) |
-| `build-base-inline-cache` / `build-java-inline-cache` | Build & push the registry inline cache |
-| `build-all` | Build base + go + java |
-| `build-push-all` | Build & push the **publishable** images (base + java; go excluded) |
-| `cleanup` | Remove all images/layers/containers/volumes and prune build cache |
+| `help` | List available tasks on this project |
+| `check-env` | Check that docker is installed |
+| `login` | Log in to GHCR (uses GITHUB_PAT with write:packages) |
+| `lint` | Lint Dockerfiles (hadolint) + verify shell scripts are executable |
+| `actionlint` | Lint GitHub Actions workflows (actionlint + bundled shellcheck) |
+| `lint-scripts-exec` | Fail if any committed shell script lacks the +x bit |
+| `ci` | Run local CI checks (lints + renovate config + build and smoke base/java/go) |
+| `renovate-validate` | Validate renovate.json against the Renovate schema (pinned image) |
+| `smoke-image` | Smoke-test an already-built image (IMG=... MANIFESTS=...) |
+| `smoke-base` | Run every base mise tool inside the built base image and check its pinned version |
+| `smoke-java` | Same check for the java image (base + java tools) |
+| `smoke-go` | Same check for the go image (base + go tools) |
+| `smoke-red` | RED-prove the smoke check on throwaway broken images (needs base + java built) |
+| `build-base-inline-cache` | Build remote cache for the base image |
+| `build-base` | Build base image |
+| `run-base` | Run base image |
+| `push-base` | Push base image to a registry |
+| `delete-base` | Delete base image locally |
+| `build-java-inline-cache` | Build remote cache for the java dev image |
+| `build-java` | Build java dev image |
+| `run-java` | Run java dev image |
+| `push-java` | Push java dev image to a registry |
+| `delete-java` | Delete java dev image locally |
+| `build-go` | Build go dev image (no secrets — image is credential-free) |
+| `run-go` | Run go dev image (DooD socket + runtime-injected SSH/GPG/PAT creds) |
+| `push-go` | Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1) |
+| `delete-go` | Delete go dev image locally |
+| `build-all` | Build base + go + java images |
+| `build-push-all` | Build and push the publishable images (base + java; go is local-only) |
+| `cleanup` | Cleanup docker images, containers, volumes, networks, build cache |
 
 ## Environment variables
 
@@ -209,18 +236,25 @@ Run `make help` for the authoritative list.
 
 ## CI/CD
 
-- **`CI`** ([`main.yml`](./.github/workflows/main.yml)) — builds, scans, signs and
-  publishes the **base + java** images to GHCR. Pipeline: `changes`
-  (paths-filter) → `static-check` (hadolint + Trivy filesystem scan) → `build`
-  (build → Trivy image scan → tag-gated push (`:26.04` + `:latest` + `:sha-…`) →
-  cosign keyless signing by digest → SBOM generation) → `ci-pass` (single required
-  status check). PRs build and scan but do not push/sign. The **go** image is
-  built locally only (a personal dev container; local-only by policy).
+- **`CI`** ([`main.yml`](./.github/workflows/main.yml)) — builds, smoke-tests,
+  scans, signs and publishes the **base + java** images to GHCR. Pipeline:
+  `changes` (paths-filter; changes outside the image/config paths — docs,
+  LICENSE, … — skip every image/config gate; the secret scan always runs) →
+  `static-check` (`make lint` + Trivy filesystem vuln scan), `secrets` (Trivy
+  secret scan of the whole tree, markdown included, on every push and PR) and
+  `config-check` (`make actionlint` + `make renovate-validate`) → `build` (build
+  base + java → offline smoke test → Trivy image scan → tag-gated push (`:26.04` +
+  `:latest` + `:sha-…`) → cosign keyless signing by digest → SBOM generation →
+  build, smoke-test and secret-scan go) → `ci-pass` (single required status
+  check). PRs build, smoke and scan but do not push/sign. The **go** image is
+  built and smoke-tested in CI but never published (local-only by policy); it runs
+  after the base/java publish so a go-only failure cannot block it.
 - **Cleanup runs** ([`cleanup-runs.yml`](./.github/workflows/cleanup-runs.yml))
   — weekly prune of old workflow runs via the `gh` CLI.
 
 Dependency updates are handled by **Renovate** (`renovate.json`): the Ubuntu base
-tag (+ pinned digest), GitHub Action SHAs, the mise `ARG`, and every mise-pinned tool.
+tag (+ pinned digest), GitHub Action SHAs, the mise `ARG`, every mise-pinned tool,
+the Makefile lint images (tag + digest) and the CI Trivy CLI (`TRIVY_CLI_VERSION`).
 
 ### Verify a published image signature
 

@@ -2,24 +2,24 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:best-practices",
-    ":semanticCommitType(chore)"
+    ":semanticCommitType(chore)",
+    "customManagers:githubActionsVersions"
   ],
   "enabledManagers": ["mise", "github-actions", "custom.regex"],
   "labels": ["dependencies"],
   "commitMessagePrefix": "chore(all): ",
   "commitMessageAction": "update",
+  "description": [
+    "platformAutomerge is deliberately false: Renovate then merges only on its own run, after the branch's check rollup is all green, instead of arming GitHub native auto-merge the moment the PR opens. The main ruleset requires ci-pass and remains the real gate.",
+    "No vulnerabilityAlerts block: Dependabot alerts are off by owner choice (Renovate-only repo), so the block would be inert. The CVE gate is the Trivy fs + image scans in CI."
+  ],
   "automerge": true,
-  "platformAutomerge": true,
+  "platformAutomerge": false,
   "automergeType": "pr",
   "automergeStrategy": "squash",
   "ignoreTests": false,
   "prConcurrentLimit": 50,
   "prHourlyLimit": 0,
-  "vulnerabilityAlerts": {
-    "labels": ["security"],
-    "automerge": true,
-    "minimumReleaseAge": "0 days"
-  },
   "packageRules": [
     {
       "description": "Group GitHub Actions digest bumps into a single PR",
@@ -41,19 +41,63 @@
       "description": "ubuntu is tracked as a TAG/version string (the published image tag + UBUNTU_VERSION build ARGs in Makefile/java/go Dockerfiles), NOT a pullable image ref, so digest-pinning does not apply. config:best-practices pulls in docker:pinDigests (global pinDigests=true), which kept erroring the `Pin dependencies` branch trying to append @sha256 to `docker-ubuntu-base:26.04` (a tag that cannot carry a digest). The base image's own FROM digest is managed separately by the UBUNTU_DIGEST customManager, so disabling pin here is safe.",
       "matchDepNames": ["ubuntu"],
       "pinDigests": false
+    },
+    {
+      "description": "The Adoptium (java-version) datasource returns no releaseTimestamp, so timestamp-required + the mise group's 3-day hold marked every java update pending forever (the pin did not move from 2026-05-30 to 2026-12-10). timestamp-optional lifts that, which also drops the 3-day hold (majors included) for java.",
+      "matchDepNames": ["java"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": "Keep java on the 25 LTS line in mise's installable form. Adoptium encodes 4-part hotfix builds two ways, both uninstallable by mise (which knows them as e.g. temurin-25.0.4.1+1.0.LTS) and both able to red the whole mise-tools group PR: +1NN (25.0.4.1+1 as 25.0.4+101.0.LTS) and +1000000NN (25.0.5.1+2 as 25.0.5+100000002.0.LTS). GA build numbers for 25 stay at two digits (up to about +36), so the build part is limited to 1-2 digits. Hotfix releases are therefore not Renovate-trackable here; pin one by hand only with a comment.",
+      "matchDepNames": ["java"],
+      "allowedVersions": "/^25\\.\\d+\\.\\d+\\+\\d{1,2}\\.0\\.LTS$/"
+    },
+    {
+      "description": "java gets its own group, separate from the mise-tools group, so a bad JDK bump cannot block the other tools' PR.",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["java"],
+      "groupName": "java temurin"
+    },
+    {
+      "description": "Look maven up on Maven Central instead of the mise mapping's github-releases apache/maven. Tag maven-3.10.3 exists on GitHub but is not on Central/dlcdn, so mise cannot install it; the github-releases route could propose it and red the mise-tools group. Central lists only installable versions and carries release timestamps, so the group's 3-day hold keeps working.",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["maven"],
+      "overrideDatasource": "maven",
+      "overridePackageName": "org.apache.maven:apache-maven"
+    },
+    {
+      "description": "goimports is a package inside the golang.org/x/tools module, which has no proxy @v/list of its own, so the go datasource fell back to git tags with no releaseTimestamp. Look up the module root on proxy.golang.org instead: it carries timestamps, so the group's 3-day hold applies.",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["go:golang.org/x/tools/cmd/goimports"],
+      "overridePackageName": "golang.org/x/tools"
+    },
+    {
+      "description": "Hold mise itself (custom.regex ARG MISE_VERSION, not covered by the mise-manager rule) for the same 3-day buffer, so a fresh release's install script and assets settle first.",
+      "matchDepNames": ["jdx/mise"],
+      "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "Supply-chain buffer for the Trivy CLI (TRIVY_CLI_VERSION in main.yml, via customManagers:githubActionsVersions). It runs inside the publishing job, and a malicious Trivy release shipped in March 2026 (GHSA-69fq-xp46-6x23); 7 days lets a bad release be pulled before automerge takes it.",
+      "matchDepNames": ["aquasecurity/trivy"],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "Throttle the renovate validator image (RENOVATE_VERSION in the Makefile): Renovate publishes several times a day, and this is a dev-only lint tool.",
+      "matchDepNames": ["renovate/renovate"],
+      "minimumReleaseAge": "7 days"
     }
   ],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Version pins annotated with `# renovate:` in Dockerfiles and the Makefile",
+      "description": "Version pins annotated with `# renovate:` in Dockerfiles and the Makefile. A Makefile value may carry @sha256:<digest> (the lint images); Renovate then updates tag and digest together.",
       "managerFilePatterns": [
         "/(^|/)Dockerfile$/",
         "/(^|/)Makefile$/"
       ],
       "matchStrings": [
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+ARG \\w+=\"?(?<currentValue>[^\"\\s]+)\"?",
-        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+\\w+ := (?<currentValue>\\S+)"
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+\\w+ := (?<currentValue>[^@\\s]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
       ],
       "versioningTemplate": "{{#if versioning}}{{versioning}}{{else}}semver{{/if}}"
     },

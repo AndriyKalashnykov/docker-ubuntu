@@ -1,0 +1,5 @@
+# Trivy config passed to every trivy-action step in main.yml (`trivy-config: trivy.yaml`).
+# Trivy also auto-loads ./trivy.yaml when run from the repo root (measured, v0.77.0),
+# but the workflow passes it explicitly rather than rely on that.
+secret:
+  config: trivy-secret.yaml

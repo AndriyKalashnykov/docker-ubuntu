@@ -2,10 +2,11 @@
 #
 # These are interactive *development-environment* containers (not minimal
 # production images), so several default hadolint rules are deliberately
-# inapplicable. Errors block `make lint`; warnings/info stay advisory and
-# still print. Each ignore below is an intentional design decision, not a
-# silenced real defect.
-failure-threshold: error
+# inapplicable. Any finding at info level or above fails `make lint` (local and
+# CI run the same pinned image). That keeps the strictness CI had while it used
+# hadolint-action, whose default threshold was `info`. Each ignore below is an
+# intentional design decision, not a silenced real defect.
+failure-threshold: info
 
 ignored:
   # The images intentionally run as a non-root user with passwordless sudo so

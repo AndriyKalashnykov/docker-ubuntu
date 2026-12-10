@@ -59,6 +59,10 @@ jobs:
               - 'dotnet/**'
               - 'scripts/**'
               - 'Makefile'
+              # check-env (in make lint) refuses secrets here; a PR touching only these
+              # must still run static-check.
+              - '.env.example'
+              - '.gitignore'
               - '.hadolint.yaml'
               - '.trivyignore*'
               - 'trivy.y*ml'
@@ -187,6 +191,7 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             -t "${BASE}:${UBUNTU_VERSION}" ./base
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${BASE}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
 
@@ -296,6 +301,7 @@ jobs:
       - name: Build dotnet image
         run: |
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
 
@@ -350,6 +356,7 @@ jobs:
       - name: Build go image
         run: |
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" ./go
 
       - name: Smoke-test tools in go

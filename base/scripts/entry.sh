@@ -1,22 +1,32 @@
 #!/bin/bash
 #
-# Container entrypoint hook (sourced by the image ENTRYPOINT before the command).
-# Activates mise so every pinned tool is on PATH with its environment set
-# (JAVA_HOME, GOROOT, etc.) for non-interactive and interactive shells alike.
+# Container entrypoint hook, SOURCED by the image ENTRYPOINT before the command
+# (every image inherits it from base). It must leave no state behind in the
+# user's shell except the intended env: no umask change, no cwd change, no stray
+# variables, no output on stdout (stdout belongs to the user's command).
+#
+# 1) mise: tools on PATH with their env (JAVA_HOME, GOROOT, ...) in every shell.
+# 2) Runtime identity and credentials, by scripts/setup-credentials.sh (see its
+#    header for every input). Nothing is baked into any image; secrets and keys
+#    live under /dev/shm/docker-ubuntu (tmpfs, 0700).
 
 if command -v mise >/dev/null 2>&1; then
     eval "$(mise activate bash --shims)"
-    # Export each active tool's env (JAVA_HOME, GOROOT, …) so they are set in
-    # non-interactive shells too, not only interactive ones (which get them via
-    # `mise activate` in ~/.bashrc).
     eval "$(mise env -s bash 2>/dev/null)"
 fi
 
-# Generate a per-container SSH key on first run if none is present/mounted.
-# No key is baked into the image (see base/Dockerfile).
-if [ ! -f "$HOME/.ssh/id_rsa" ]; then
-    mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-    ssh-keygen -q -t rsa -b 4096 -N '' -C "${USER_EMAIL:-user@localhost}" -f "$HOME/.ssh/id_rsa" 2>/dev/null || true
+# By absolute path (as the ENTRYPOINT finds this file), so `-e HOME=...` cannot skip it.
+if [ -n "${DEV_USER:-}" ] && [ -x "/home/$DEV_USER/scripts/setup-credentials.sh" ]; then
+    # A child process, so nothing it sets (umask, variables) leaks into this shell;
+    # its messages go to stderr.
+    "/home/$DEV_USER/scripts/setup-credentials.sh" 1>&2 || echo "entry.sh: credential setup reported a problem (see above)" >&2
 fi
-
-lsb_release -a 2>/dev/null || true
+# GNUPGHOME only once setup created it (it is not an image ENV: a container that
+# skips this hook, e.g. `-u 0` or `--entrypoint`, would point gpg at a missing dir).
+if [ -d /dev/shm/docker-ubuntu/gnupg ] && [ -O /dev/shm/docker-ubuntu/gnupg ]; then
+    export GNUPGHOME=/dev/shm/docker-ubuntu/gnupg
+fi
+# `go install` results (GOBIN, an image ENV in the go image) ahead of the mise shims
+# that `mise activate --shims` just put first, as they are without this hook.
+if [ -n "${GOBIN:-}" ]; then PATH="$GOBIN:$PATH"; fi
+true

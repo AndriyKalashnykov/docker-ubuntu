@@ -13,10 +13,11 @@ ignored:
   # the dev workflow (apt installs, docker socket, etc.) works inside the
   # container. `sudo` is a feature here, not the anti-pattern DL3004 targets.
   - DL3004
-  # ENTRYPOINT uses the shell form on purpose: it sources scripts/entry.sh
-  # (which runs `mise activate`) before exec'ing the command. JSON-array form
-  # cannot source a shell hook.
-  - DL3025
+  # USER is the NAMED image user (base: $USER_NAME, variants: $DEV_USER, which
+  # base records), never a numeric uid:gid: Docker loads the user's
+  # supplementary groups (sudo, docker) only when USER is a name. The uid is
+  # still fixed and configurable (USER_UID/USER_GID build args).
+  - DL3066
   # DL3008 (pin apt package versions): impractical for a broad, frequently-updated
   # dev toolchain — pinning ~40 packages to exact versions would fight Ubuntu
   # security updates and break whenever the archive rotates a point release. The

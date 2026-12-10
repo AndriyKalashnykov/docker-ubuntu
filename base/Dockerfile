@@ -11,13 +11,13 @@ ARG UBUNTU_DIGEST="sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c
 
 FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST}
 
-ARG ROOT_PWD="Docker!"
 ARG USER_UID="1000"
 ARG USER_GID="1000"
 ARG USER_NAME="user"
-ARG USER_PWD="user"
-ARG USER_EMAIL="user@test.com"
 ARG IMAGE_LABEL="docker-ubuntu-base"
+# The image user, recorded as ENV so every variant built FROM base reads the SAME
+# values (COPY --chown, USER, paths) instead of re-declaring its own defaults.
+ENV DEV_USER=$USER_NAME DEV_UID=$USER_UID DEV_GID=$USER_GID
 
 # mise (https://mise.jdx.dev) — the single tool-version manager for the whole
 # image hierarchy. Pinned; Renovate tracks the GitHub release.
@@ -64,18 +64,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # https://devopscube.com/run-docker-in-docker/
 RUN curl -fsSL https://get.docker.com/ | sudo sh && sudo usermod -aG docker $USER_NAME
 
-RUN echo "$USER_NAME:$USER_PWD" | chpasswd && usermod -aG sudo $USER_NAME && mkdir -p /home/$USER_NAME/.ssh/ && sed -i.bkp -e 's/%sudo\s\+ALL=(ALL\(:ALL\)\?)\s\+ALL/%sudo ALL=NOPASSWD:ALL/g' /etc/sudoers
+RUN usermod -aG sudo $USER_NAME && mkdir -p /home/$USER_NAME/.ssh/ && sed -i.bkp -e 's/%sudo\s\+ALL=(ALL\(:ALL\)\?)\s\+ALL/%sudo ALL=NOPASSWD:ALL/g' /etc/sudoers
 
 COPY ./scripts/ /home/$USER_NAME/scripts
+# Modes must not follow the builder's umask: entry.sh runs at every start for a user
+# with passwordless sudo, so it must never be group/world-writable.
+RUN chmod -R go-w /home/$USER_NAME/scripts
 
-# NOTE: no SSH key is generated at build time — baking a private key into a
-# published image ships the same "private" key to everyone who pulls it (and
-# Trivy flags it). A per-container key is generated at runtime by scripts/entry.sh
-# if none is mounted.
+# NOTE: no SSH key, identity or other credential is baked into any image — a
+# private key in a published image ships the same "private" key to everyone who
+# pulls it (and Trivy flags it). scripts/setup-credentials.sh sets identity, keys,
+# the PAT and GPG signing up at container start, on the /dev/shm tmpfs.
 
-# Double quotes so the ROOT_PWD build-arg actually expands (single quotes set
-# root's password to the literal string "${ROOT_PWD}" — SC2016, and a latent bug).
-RUN echo "root:${ROOT_PWD}" | chpasswd
+# No passwords: build args land in `docker history`, so a password set here is
+# published with the image. root is locked, and the user has passwordless sudo
+# (sudoers above) and no usable login password.
+RUN passwd -l root && passwd -l $USER_NAME
 
 RUN chown -R $USER_UID:$USER_GID /home/$USER_NAME/
 
@@ -97,9 +101,31 @@ COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.config/mise/config
 # hadolint ignore=SC2016
 RUN mise trust /home/$USER_NAME/.config/mise/config.toml \
     && mise install --yes \
-    && mise reshim \
-    && echo 'eval "$(mise activate bash)"' >> /home/$USER_NAME/.bashrc
+    && mise reshim
 # -----------------------------------------------------------------------------
 
+# --- Shared profile (every image inherits it) ----------------------------------
+# base/profile is the one shared profile: .bashrc (mise activation is INSIDE it,
+# so it cannot be lost by an append going missing), aliases, git config, global
+# excludes, SSH client config. Variant images ADD drop-ins through their own
+# profile/ (.bashrc.d/*.sh, .gitconfig.d/image). --chown: the user must own
+# ~/.bashrc.d and ~/.gitconfig.d, and git aborts on an unreadable include.
+COPY --chown=$USER_UID:$USER_GID ./profile/ /home/$USER_NAME/
+# GitHub host key, known at build time (no credentials involved).
+# Scanned keys are compared with GitHub's published fingerprints (documented
+# constants, https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints);
+# a mismatch fails the build instead of baking an attacker's key into a published image.
+RUN ssh-keyscan -t ed25519,rsa,ecdsa github.com > /home/$USER_NAME/.ssh/known_hosts 2>/dev/null \
+    && test "$(ssh-keygen -lf /home/$USER_NAME/.ssh/known_hosts | awk '{print $2}' | sort | tr '\n' ' ')" \
+         = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s " \
+    && chmod -R go-w /home/$USER_NAME \
+    && chmod 700 /home/$USER_NAME/.ssh \
+    && chmod 644 /home/$USER_NAME/.ssh/config /home/$USER_NAME/.ssh/known_hosts
+
 CMD ["/bin/bash"]
-ENTRYPOINT bash -c "source $HOME/scripts/entry.sh && $0 $@"
+# Exec form, declared once here and inherited by every variant: arguments keep
+# their quoting (`docker run IMG bash -c 'echo a b'` works) and the user's
+# command replaces the wrapper shell as PID 1. entry.sh is sourced by ABSOLUTE path
+# and only for the image user: under `-u 0` or an arbitrary uid there is no such
+# file in $HOME, and the command must still run (exec never depends on the source).
+ENTRYPOINT ["/bin/bash", "-c", "if [ \"$(id -u)\" = \"$DEV_UID\" ] && [ -r \"/home/$DEV_USER/scripts/entry.sh\" ]; then source \"/home/$DEV_USER/scripts/entry.sh\"; fi; exec \"$@\"", "--"]

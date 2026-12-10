@@ -64,12 +64,11 @@ done
 tag_prefix="smoke-red-$$"
 tmp="$(mktemp -d)"
 cleanup() {
-  local ids
-  ids="$(docker images -q --filter "reference=${tag_prefix}*" || true)"
-  if [ -n "$ids" ]; then
-    # shellcheck disable=SC2086  # word-split the id list on purpose
-    docker rmi -f $ids >/dev/null 2>&1 || echo "WARN: could not remove throwaway images $ids" >&2
-  fi
+  # Remove by TAG, never by image id: a throwaway image that adds no layer shares
+  # its parent's id, and `rmi -f <id>` would delete the real image's tag with it.
+  local t
+  docker images --format '{{.Repository}}:{{.Tag}}' --filter "reference=${tag_prefix}*" 2>/dev/null \
+    | while read -r t; do docker rmi "$t" >/dev/null 2>&1 || echo "WARN: could not remove throwaway image $t" >&2; done
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -144,7 +143,7 @@ grep -q "\"$DOTNET_TOP\"" "$tmp/dotnet-one-line.toml" || { echo "ERROR (harness)
 # (q) the app leg's docker run loses -i, so `bash -s` reads no script and exits 0
 # having run nothing: the leg must fail on the missing positive verdicts.
 mkdir -p "$tmp/noi"
-cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$tmp/noi/"
+cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$here/check-public-image.sh" "$tmp/noi/"
 sed -i 's/docker run --rm -i --network none -w \/tmp --entrypoint bash/docker run --rm --network none -w \/tmp --entrypoint bash/' "$tmp/noi/smoke-image.sh"
 if grep -q -- '--rm -i --network none -w /tmp --entrypoint bash' "$tmp/noi/smoke-image.sh"; then
   echo "ERROR (harness): could not drop -i from the copied app leg" >&2; exit 2
@@ -152,11 +151,57 @@ fi
 
 # (f) verdict swallowed: the inner script loses its verdict lines.
 mkdir -p "$tmp/scripts"
-cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$tmp/scripts/"
+cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$here/check-public-image.sh" "$tmp/scripts/"
 sed -i -e '/^echo "checked=/d' -e '/SMOKE-PASS/d' "$tmp/scripts/smoke-in-image.sh"
 if grep -qE 'checked=|SMOKE-PASS' "$tmp/scripts/smoke-in-image.sh"; then
   echo "ERROR (harness): verdict lines were not removed from the copied inner script" >&2; exit 2
 fi
+
+# --- Shell-context legs of the smoke (one defect each, full smoke on base).
+# (s1) the profile no longer activates mise: only MISE_SHELL in an interactive shell shows it.
+mkimg s1-no-activate "$BASE_IMG" "sed -i '/mise activate bash)/d' /home/user/.bashrc && ! grep -q 'mise activate bash)' /home/user/.bashrc"
+# (s2) the global excludes hide vendor/ trees again.
+mkimg s2-vendor-hidden "$BASE_IMG" "printf 'vendor/\\n' >> /home/user/.gitignore_global && grep -qx 'vendor/' /home/user/.gitignore_global"
+# (s3) the old ENTRYPOINT (sources \$HOME/scripts/entry.sh, exec depends on it): `-u 0` runs nothing.
+# shellcheck disable=SC2016  # $HOME and $@ are for the image's shell, not this one
+printf 'FROM %s\nENTRYPOINT ["/bin/bash", "-c", "source \\"$HOME/scripts/entry.sh\\" && exec \\"$@\\"", "--"]\n' "$BASE_IMG" \
+  | docker build -q --network none -t "${tag_prefix}-s3-old-entry" - >/dev/null
+
+# (s4) SIGN_COMMITS=1 does nothing: setup never reaches the signing arm.
+mkimg s4-sign-skipped "$BASE_IMG" "sudo sed -i 's/^elif \\[ \"\\\${SIGN_COMMITS:-}\" = 1 \\]; then\$/elif false; then/' /home/user/scripts/setup-credentials.sh && grep -q '^elif false; then' /home/user/scripts/setup-credentials.sh"
+# (s5) the key is generated and printed but commit.gpgsign is never set.
+# (s6) .bashrc prints before its interactive guard: a non-interactive shell's output changes.
+mkimg s6-bashrc-leak "$BASE_IMG" "sed -i '1i echo LEAK-TOP' /home/user/.bashrc && head -1 /home/user/.bashrc | grep -qx 'echo LEAK-TOP'"
+# (s7) an image ENV points gpg at a directory only the entrypoint creates (the old GNUPGHOME).
+printf 'FROM %s\nENV GNUPGHOME=/dev/shm/docker-ubuntu/gnupg\n' "$BASE_IMG" | docker build -q --network none -t "${tag_prefix}-s7-gnupghome-env" - >/dev/null
+# (s8) ~/.gitconfig includes the tmpfs runtime config directly (the pre-fix form).
+mkimg s8-shm-include "$BASE_IMG" "printf '\\tpath = /dev/shm/docker-ubuntu/gitconfig\\n' >> /home/user/.gitconfig && grep -q 'path = /dev/shm/docker-ubuntu/gitconfig' /home/user/.gitconfig"
+mkimg s5-sign-no-gpgsign "$BASE_IMG" "sudo sed -i '/gpg.ssh.allowedSignersFile/{n;d}' /home/user/scripts/setup-credentials.sh && ! grep -A1 'gpg.ssh.allowedSignersFile' /home/user/scripts/setup-credentials.sh | grep -q 'commit.gpgsign'"
+
+# --- check-public-image.sh (called directly): each planted credential must fail it.
+PUBLIC="$here/check-public-image.sh"
+printf 'FROM %s\nENV GIT_AUTHOR_EMAIL=x@y\n' "$BASE_IMG" | docker build -q --network none -t "${tag_prefix}-pi-env-email" - >/dev/null
+printf 'FROM %s\nENV GH_TOKEN=notarealtoken\n' "$BASE_IMG" | docker build -q --network none -t "${tag_prefix}-pi-env-token" - >/dev/null
+mkimg pi-gh-hosts    "$BASE_IMG" "mkdir -p /home/user/.config/gh && printf 'github.com:\\n  oauth_token: notarealtoken\\n' > /home/user/.config/gh/hosts.yml"
+mkimg pi-root-key    "$BASE_IMG" "sudo mkdir -p /root/.ssh && sudo touch /root/.ssh/id_ed25519"
+mkimg pi-other-key   "$BASE_IMG" "touch /home/user/.ssh/github_key"
+mkimg pi-docker-auth "$BASE_IMG" "mkdir -p /home/user/.docker && printf '{\"auths\": {\"ghcr.io\": {\"auth\": \"bm90OnJlYWw=\"}}}' > /home/user/.docker/config.json"
+mkimg pi-shadow      "$BASE_IMG" "printf 'user:notarealpassword\\n' | sudo chpasswd"
+mkimg pi-signing     "$BASE_IMG" "git config --global commit.gpgsign true"
+printf 'FROM %s\nENV GOPRIVATE=github.com/someorg\n' "$BASE_IMG" | docker build -q --network none -t "${tag_prefix}-pi-env-goprivate" - >/dev/null
+printf 'FROM %s\nENV GH_TOKEN="quoted-value"\n' "$BASE_IMG" | docker build -q --network none -t "${tag_prefix}-pi-env-quoted" - >/dev/null
+mkimg pi-go-env-w    "$BASE_IMG" "mkdir -p /home/user/.config/go && printf 'GOPRIVATE=github.com/someorg\\n' > /home/user/.config/go/env"
+mkimg pi-root-ident  "$BASE_IMG" "printf '[user]\\n\\temail = someone@example.org\\n' | sudo tee /root/.gitconfig >/dev/null"
+mkimg pi-system-ident "$BASE_IMG" "printf '[user]\\n\\tname = Some Person\\n' | sudo tee /etc/gitconfig >/dev/null"
+mkimg pi-dotfile-token "$BASE_IMG" "mkdir -p /home/user/.bashrc.d && printf 'export GITHUB_TOKEN=abcdef\\n' > /home/user/.bashrc.d/extra.sh"
+mkimg pi-skel-email  "$BASE_IMG" "printf '# owner someone@example.org\\n' | sudo tee -a /etc/skel/.profile >/dev/null"
+
+# --- variant build guard: a base without DEV_* must fail the variant BUILD.
+printf 'FROM %s\nENV DEV_USER= DEV_UID= DEV_GID=\n' "$BASE_IMG" | docker build -q --network none -t "${tag_prefix}-old-base:x" - >/dev/null
+build_variant_on_old_base() {
+  docker build --network none --build-arg BASE_IMAGE="${tag_prefix}-old-base" --build-arg UBUNTU_VERSION=x \
+    -t "${tag_prefix}-variant-on-old-base" "$repo/java"
+}
 
 expect healthy-base     pass 'SMOKE RESULT: PASS'                  "$SMOKE" "$BASE_IMG" "$BASE_TOML"
 expect a-yq-missing     fail 'FAIL yq rc=[1-9][0-9]*'              "$SMOKE" "${tag_prefix}-yq-missing" "$BASE_TOML"
@@ -177,6 +222,31 @@ expect o-dn-stale-line  fail 'FAIL dotnet versions: image has \['  "$SMOKE" "$DO
 expect p-dn-low-sdk-broken fail "\\): \\[dotnet-app\\] rc=1 ok=$((DOTNET_N - 1))/${DOTNET_N}" "$SMOKE" "${tag_prefix}-dn-low-sdk-broken" "$BASE_TOML" "$DOTNET_TOML"
 expect q-dn-app-no-i     fail "\\[dotnet-app\\] rc=0 ok=0/${DOTNET_N}"        "$tmp/noi/smoke-image.sh" "$DOTNET_IMG" "$BASE_TOML" "$DOTNET_TOML"
 expect f-verdict-gone   fail 'last-line-not-SMOKE-PASS no-checked-line' "$tmp/scripts/smoke-image.sh" "$BASE_IMG" "$BASE_TOML"
+expect s1-no-activate   fail '\[shell\].* interactive:MS=bash'         "$SMOKE" "${tag_prefix}-s1-no-activate" "$BASE_TOML"
+expect s2-vendor-hidden fail '\[shell\].* excludes-hide-vendor:\[VENDOR_RC=0\]' "$SMOKE" "${tag_prefix}-s2-vendor-hidden" "$BASE_TOML"
+expect s3-old-entry     fail '\[shell\].* entrypoint-as-uid-0'         "$SMOKE" "${tag_prefix}-s3-old-entry" "$BASE_TOML"
+expect s4-sign-skipped  fail '\[shell\].* sign-commits-no-key-printed'    "$SMOKE" "${tag_prefix}-s4-sign-skipped" "$BASE_TOML"
+expect s6-bashrc-leak   fail '\[shell\].* noninteractive-output:\[LEAK-TOP' "$SMOKE" "${tag_prefix}-s6-bashrc-leak" "$BASE_TOML"
+expect s7-gnupghome-env fail '\[shell\].* gpg-as-root:.* gpg-no-entrypoint:' "$SMOKE" "${tag_prefix}-s7-gnupghome-env" "$BASE_TOML"
+expect s8-shm-include   fail '\[shell\].* shared-shm-config-read:\[SHM=read' "$SMOKE" "${tag_prefix}-s8-shm-include" "$BASE_TOML"
+expect s5-sign-no-gpgsign fail '\[shell\].* sign-commits-not-signed:\[SIG=N' "$SMOKE" "${tag_prefix}-s5-sign-no-gpgsign" "$BASE_TOML"
+expect pi-healthy       pass 'PUBLIC-IMAGE: PASS'                        "$PUBLIC" "$BASE_IMG"
+expect pi-env-email     fail 'email\(s\) in image history/env/labels: x@y' "$PUBLIC" "${tag_prefix}-pi-env-email"
+expect pi-env-token     fail 'secret, token or identity variable has a value' "$PUBLIC" "${tag_prefix}-pi-env-token"
+expect pi-gh-hosts      fail 'credential files baked.*/home/user/\.config/gh/hosts\.yml' "$PUBLIC" "${tag_prefix}-pi-gh-hosts"
+expect pi-root-key      fail 'credential files baked.*/root/\.ssh/id_ed25519' "$PUBLIC" "${tag_prefix}-pi-root-key"
+expect pi-other-key     fail 'credential files baked.*/home/user/\.ssh/github_key' "$PUBLIC" "${tag_prefix}-pi-other-key"
+expect pi-docker-auth   fail 'credential files baked.*config\.json \(auths\)' "$PUBLIC" "${tag_prefix}-pi-docker-auth"
+expect pi-shadow        fail 'usable password hash \(not locked\): user'   "$PUBLIC" "${tag_prefix}-pi-shadow"
+expect pi-signing       fail 'image git config sets identity/signing'    "$PUBLIC" "${tag_prefix}-pi-signing"
+expect pi-env-goprivate fail 'secret, token or identity variable has a value' "$PUBLIC" "${tag_prefix}-pi-env-goprivate"
+expect pi-env-quoted    fail 'secret, token or identity variable has a value' "$PUBLIC" "${tag_prefix}-pi-env-quoted"
+expect pi-go-env-w      fail 'credential files baked.*\.config/go/env \(GOPRIVATE\)' "$PUBLIC" "${tag_prefix}-pi-go-env-w"
+expect pi-root-ident    fail 'git config sets identity.*user\.email=someone@example\.org' "$PUBLIC" "${tag_prefix}-pi-root-ident"
+expect pi-system-ident  fail 'git config sets identity.*user\.name=Some Person' "$PUBLIC" "${tag_prefix}-pi-system-ident"
+expect pi-dotfile-token fail 'config file contents: credential-assignment /home/user/\.bashrc\.d/extra\.sh' "$PUBLIC" "${tag_prefix}-pi-dotfile-token"
+expect pi-skel-email    fail 'config file contents: email /etc/skel/\.profile:someone@example\.org' "$PUBLIC" "${tag_prefix}-pi-skel-email"
+expect v-old-base-build fail 'base image lacks DEV_USER/DEV_UID/DEV_GID' build_variant_on_old_base
 
 echo
 echo "smoke-red results:"

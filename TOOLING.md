@@ -32,8 +32,8 @@ call at build time — no pins, no checksums, non-reproducible (two builds a day
 apart could ship different tool versions). mise replaces all of that with a
 declarative, pinned, lockable manifest.
 
-mise manages a tool when a backend exists for it (core / `aqua:` / `go:` /
-asdf). The full active tool set is mise-managed; see the four `.mise.toml`
+mise manages a tool when a backend exists for it (core / `aqua:` / `github:` /
+`go:` / asdf). The full active tool set is mise-managed; see the four `.mise.toml`
 files for the authoritative list.
 
 ## What is NOT under mise (and why)
@@ -62,7 +62,8 @@ On a conflict the base `config.toml` wins over any `conf.d` fragment, so a varia
 may only ADD tools, never re-pin a base one: the smoke refuses a tool pinned in two
 manifests.
 
-At container start, `scripts/entry.sh` runs `mise activate`, so every pinned
+At container start, `base/scripts/entry.sh` runs `mise activate --shims` and
+`mise env`, so every pinned
 tool is on `PATH` with its environment (`JAVA_HOME`, `GOROOT`, …) set.
 The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and CI
 `container:` steps (which skip the entrypoint) can run a built app's native launcher.
@@ -91,9 +92,10 @@ The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and
   manifest parses and all tool identifiers resolve.
 - `make lint` — pinned hadolint image over every tracked Dockerfile, the
   committed-mode +x check on every tracked `*.sh`, the offline
-  `check-dotnet-support` fixture tests, and `check-image-wiring` (every
-  `*/.mise.toml` image dir has its `smoke-DIR` target in `ci`, a CI smoke step and
-  an `images` paths-filter entry). Needs Python 3.11+, no network.
+  `check-dotnet-support` fixture tests, `check-env-test` (the `.env` controls) and
+  `check-image-wiring` (every `*/.mise.toml` image dir has its `smoke-DIR` target in
+  `ci`, a CI smoke step and an `images` paths-filter entry). Needs Python 3.11+; the
+  first run pulls the pinned hadolint image, after that no network.
 - `make actionlint` — pinned actionlint image over the workflows.
 - `make smoke-base` / `smoke-java` / `smoke-go` / `smoke-dotnet` — build the image, then run every
   mise tool inside it, offline, from both `/tmp` and `$HOME`, and assert its

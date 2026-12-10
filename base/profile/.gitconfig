@@ -1,0 +1,48 @@
+# Shared git config (base/profile; every image). Identity, signing and the
+# HTTPS->SSH rewrite are NOT here: scripts/setup-credentials.sh sets them at container start
+# from runtime config (GIT_USER_NAME/GIT_USER_EMAIL, a mounted GPG key, a mounted
+# SSH key), so the published images carry only a placeholder identity.
+[user]
+	name = user
+	email = user@test.com
+[filter "lfs"]
+	clean = git-lfs clean -- %f
+	smudge = git-lfs smudge -- %f
+	process = git-lfs filter-process
+	required = true
+[alias]
+	c = "!git add -A && git commit -s -m \"$@\""
+	p = !git push origin $(git rev-parse --abbrev-ref HEAD)
+	cmp = "!f() { git add -A && git commit -s -m \"$@\" && git push; }; f"
+	changes = diff --name-status -r
+	diffstat = diff --stat -r
+	sortdiff = !sh -c 'git diff "$@" | grep "^[+-]" | sort --key=1.2 | uniq -u -s1'
+	llog = log --date=local
+	lg = log --graph --pretty=format:'%Cred%h%Creset -%C(yellow)%d%Creset %s %Cgreen(%cr) %C(bold blue)<%an>%Creset' --abbrev-commit --date=relative
+	new = !sh -c 'git log $1@{1}..$1@{0} "$@"'
+	whatis = show -s --pretty='tformat:%h (%s, %ad)' --date=short
+	undo = reset --soft HEAD^
+	prune-all = !git remote | xargs -n 1 git remote prune
+[core]
+	excludesfile = ~/.gitignore_global
+	autocrlf = input
+	editor = vim
+[commit]
+	# template = ~/.stCommitMsg
+[pull]
+	rebase = false
+[gpg]
+	program = gpg
+[init]
+	defaultBranch = main
+# Per-image additions (go/java/dotnet/... profile/.gitconfig.d/image), then the
+# runtime file scripts/setup-credentials.sh writes at container start (identity, signing,
+# insteadOf, credential helper) on the /dev/shm tmpfs, so `docker commit` never
+# captures it. Later includes win; a missing file is ignored by git.
+[include]
+	path = ~/.gitconfig.d/image
+	# Written by setup-credentials.sh only after it verified /dev/shm/docker-ubuntu
+	# is ours; it holds nothing but an include of the runtime gitconfig. Never
+	# include the tmpfs path directly: with a shared /dev/shm (--ipc=host) another
+	# user could plant a gitconfig there (core.fsmonitor runs a command).
+	path = ~/.gitconfig.d/runtime

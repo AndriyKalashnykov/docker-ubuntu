@@ -10,7 +10,8 @@ A layered set of Ubuntu-based development-environment Docker images. A common
 kustomize, k9s, kind, flux, conftest, opa, Docker-in-Docker, …); the **java**,
 **go** and **dotnet** variants build on it with their respective language stacks
 (dotnet ships every Microsoft-supported .NET SDK line side by side). Every
-tool version is pinned and reproducible via **mise** — see [TOOLING.md](./TOOLING.md).
+mise-managed tool is pinned and Renovate-tracked (the Docker engine and apt packages
+are not) — see [TOOLING.md](./TOOLING.md).
 
 Images are hadolint-linted, smoke-tested offline (every pinned tool runs at its
 pinned version; a missing, wrong-version or unmapped tool fails the check),
@@ -19,67 +20,22 @@ language packages inside images, e.g. the .NET SDK's own NuGet deps, are not gat
 keyless-signed (base also gets an SBOM artifact), and published to GHCR through a
 Renovate-managed GitHub Actions pipeline.
 
-```text
-$ make help
-Usage: make COMMAND
-
-Commands :
-
-help                       - List available tasks on this project
-check-env                  - Check that docker is installed
-login                      - Log in to GHCR (uses GITHUB_PAT with write:packages)
-lint                       - Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (offline)
-actionlint                 - Lint GitHub Actions workflows (actionlint + bundled shellcheck)
-lint-scripts-exec          - Fail if any committed shell script lacks the +x bit
-ci                         - Run local CI checks (lints + renovate config + build and smoke base/java/go/dotnet; not the online check-dotnet-support)
-renovate-validate          - Validate renovate.json against the Renovate schema (pinned image)
-smoke-image                - Smoke-test an already-built image (IMG=... MANIFESTS=...)
-smoke-base                 - Run every base mise tool inside the built base image and check its pinned version
-smoke-java                 - Same check for the java image (base + java tools)
-smoke-go                   - Same check for the go image (base + go tools)
-smoke-dotnet               - Same check for the dotnet image (base + every pinned .NET SDK + default = newest)
-check-dotnet-support       - Fail when the pinned .NET lines differ from Microsoft's supported set (MODE=--pr: new GA line only warns)
-check-image-wiring         - Fail if an image dir (*/.mise.toml) lacks its smoke-DIR target (in ci), CI smoke step or images paths-filter entry (part of lint)
-check-dotnet-support-test  - Offline fixture tests for check-dotnet-support (every pass/fail arm; part of lint)
-smoke-red                  - RED-prove the smoke check on throwaway broken images (needs base + java + dotnet built)
-build-base-inline-cache    - Build remote cache for the base image
-build-base                 - Build base image
-run-base                   - Run base image
-push-base                  - Push base image to a registry
-delete-base                - Delete base image locally
-build-java-inline-cache    - Build remote cache for the java dev image
-build-java                 - Build java dev image
-run-java                   - Run java dev image
-push-java                  - Push java dev image to a registry
-delete-java                - Delete java dev image locally
-build-dotnet-inline-cache  - Build remote cache for the dotnet dev image
-build-dotnet               - Build dotnet dev image (supported .NET SDK lines, default = newest)
-run-dotnet                 - Run dotnet dev image
-push-dotnet                - Push dotnet dev image to a registry
-delete-dotnet              - Delete dotnet dev image locally
-build-go                   - Build go dev image (no secrets — image is credential-free)
-run-go                     - Run go dev image (DooD socket + runtime-injected SSH/GPG/PAT creds)
-push-go                    - Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1)
-delete-go                  - Delete go dev image locally
-build-all                  - Build base + go + java + dotnet images
-build-push-all             - Build and push the publishable images (base + java + dotnet; go is local-only)
-cleanup                    - Cleanup docker images, containers, volumes, networks, build cache
-```
-
 ## Image hierarchy
 
 ```text
 ubuntu:26.04 (LTS)
-  └─ docker-ubuntu-base   base + DevOps toolchain (mise-managed) + Docker-in-Docker
+  └─ docker-ubuntu-base   base + DevOps toolchain (mise-managed) + Docker-in-Docker,
+       │                   git, gpg, shared shell profile, runtime identity setup
        ├─ docker-ubuntu-java   + Java 25 LTS / Maven / Gradle
        ├─ docker-ubuntu-go     + Go toolchain & dev CLIs, kubebuilder, goreleaser,
-       │                         GPG, PostgreSQL
+       │                         PostgreSQL server
        └─ docker-ubuntu-dotnet + .NET SDKs: every supported major line side by side
                                  (11 STS = default, 10 LTS), ICU
 ```
 
-The `java`, `go` and `dotnet` images are built `FROM ghcr.io/andriykalashnykov/docker-ubuntu-base`,
-so `make build-java` / `make build-go` / `make build-dotnet` depend on `make build-base`.
+The `java`, `go` and `dotnet` images are built `FROM <registry>/<owner>/docker-ubuntu-base`,
+with the owner derived from your `origin` remote (a fork builds on its own base), so
+`make build-java` / `make build-go` / `make build-dotnet` depend on `make build-base`.
 
 ## Tooling & versions
 
@@ -92,124 +48,183 @@ tag@digest in the Makefile, and the CI Trivy CLI as `TRIVY_CLI_VERSION` in
 The full strategy and the list of what is/ isn't mise-managed is documented in
 **[TOOLING.md](./TOOLING.md)**.
 
-The **dotnet** image ships exactly the .NET SDK major lines Microsoft currently
-supports (today 11 STS and 10 LTS; .NET 9 reached end of life on 2026-11-10 and is
-not shipped) and drops a line once it is EOL. Patch bumps within a line are
-automatic (Renovate); adding a new GA line or dropping an EOL one is a manual edit
-of `dotnet/.mise.toml`, flagged by:
-
-```bash
-make check-dotnet-support    # fails if the pinned majors differ from the supported set
-```
-
 ## Prerequisites
 
 | Requirement | Notes |
 |-------------|-------|
-| [Docker](https://docs.docker.com/get-docker/) with BuildKit | `DOCKER_BUILDKIT=1` |
-| GNU Make | drives all build/run/push targets |
+| [Docker](https://docs.docker.com/get-docker/) with BuildKit | the Makefile sets `DOCKER_BUILDKIT=1` |
+| GNU Make, Linux host | the `run-*` targets use `$XDG_RUNTIME_DIR` (else `/dev/shm`) and GNU `stat`; on macOS use the `docker run` examples below (the images are amd64-only, so Apple Silicon runs them under emulation) |
+| [Git](https://git-scm.com/) | derives the image namespace and the default identity; `lint` lists tracked files |
+| a clone with a GitHub `origin` remote | `build-*` / `run-*` derive the image namespace from it; otherwise pass `REGISTRY_OWNER=<owner>` |
 | Python 3.11+ (`tomllib`) | reads the mise manifests: `smoke-*`, `lint`/`ci` (the `check-dotnet-support` fixture tests) and `check-dotnet-support` |
 | `curl` + network | only for `make check-dotnet-support` (fetches Microsoft's `releases-index.json`) |
-| `GITHUB_PAT` (write:packages) | only for `make login` / `push-*` to GHCR |
+| `gh`, logged in (optional) | your GitHub login inside `run-*`; with `TRUST_CONTAINER=1` also the `gh` token |
+| `gpg` with `user.signingkey` set (optional) | commit signing through your forwarded gpg-agent |
+| `GITHUB_PAT` (write:packages), `trivy` | only for `make login` / a local `push-*` to GHCR (CI publishes) |
 
-**All four images build with no host secrets** — the filesystem is credential-free.
-For the **go** image, the operator's credentials are injected **at container start**
-by `make run-go` (never baked into the image): an SSH key pair at
-`~/.ssh/id_rsa{,.pub}` or `~/.ssh/id_ed25519{,.pub}`, a GPG secret key + ownertrust
-at `$GPG_SECRET_KEY_FILE` / `$GPG_OWNERTRUST_FILE`, and the `GITHUB_PAT` /
-`GPG_PASSPHRASE` env vars — each used only if present (otherwise a fresh SSH key is
-generated and GPG/PAT setup is skipped). The `GPG_*` defaults point at the owner's
-dotfiles; set them to your own exported files (see the example below).
-
-```bash
-export GITHUB_PAT=<github-pat-with-write:packages>   # for `make login` / push to GHCR
-```
+**All four images build with no host secrets and carry no identity**: the git
+identity in every image is the placeholder `user <user@test.com>`, every account is
+password-locked, and `scripts/check-public-image.sh` (run by every smoke and before
+every push) fails an image that carries an email, a token, a credential file or an
+unlocked account. Your identity and credentials are applied **at container start**
+(see [Identity and credentials](#identity-and-credentials)).
 
 ## Quick start
 
-### Build and run the images locally
-
 ```bash
-make build-base && make run-base      # base image
-make build-java && make run-java      # java dev image
-make build-go   && make run-go        # go dev image
-make build-dotnet && make run-dotnet  # dotnet dev image
+make run-java                   # pulls the published image (base, java, dotnet) from your origin's namespace; your git identity applied
+                                # (a fork without published images: build first, or add REGISTRY_OWNER=andriykalashnykov)
+make run-java TRUST_CONTAINER=1 # + your ssh-agent, gpg-agent signing, ~/.ssh keys and gh token
+make build-go && make run-go    # go is not published: build it first
+make build-dotnet               # build any image locally from this checkout
 ```
 
 `run-*` drops you into an interactive `bash` shell with the full toolchain on
 `PATH` (`JAVA_HOME` / `GOROOT` set by the entrypoint; `DOTNET_ROOT` is an image
-`ENV`, so it is also set under `docker exec`). `run-go` additionally
-bind-mounts the host Docker socket (Docker-out-of-Docker) and the current directory,
-and injects your SSH/GPG keys + PAT at container start (if present on the host).
+`ENV`, so it is also set under `docker exec`). `run-base` / `run-java` /
+`run-dotnet` mount nothing; to work on a project, use the
+[`docker run -v` examples](#build-a-java-go-or-net-app-inside-the-container).
+`run-go` additionally bind-mounts the host Docker socket (Docker-out-of-Docker) and
+this repository's checkout at `~/host_launchdir`.
 
-### Go dev container with your SSH / GPG / GitHub credentials
+## Identity and credentials
 
-The **go** image is credential-free; `make run-go` injects your credentials **at
-container start** via read-only bind-mounts and env-by-name — no secret value ever
-touches `docker`'s argv, and nothing is baked into the image. Provide whichever you
-need; each is optional and used only if present:
+Every `make run-*` target (base, java, go, dotnet, and any image added later)
+applies the same runtime setup, from `base/scripts/setup-credentials.sh`. The
+defaults come from your host, so on a machine where `git config --global`, `gh` and
+(for signing) `user.signingkey` are set up there is nothing to set:
 
-```bash
-# SSH key — auto-detected from ~/.ssh/id_rsa{,.pub} or ~/.ssh/id_ed25519{,.pub}
-#   (read-only bind-mount; if absent, a fresh per-container key is generated)
-
-# GitHub PAT — written to ~/.netrc inside the container for git-over-HTTPS auth.
-#   Passed by env NAME only (the value never appears in argv).
-export GITHUB_PAT=<github-pat-with-write:packages>
-
-# GPG signing key — point these at YOUR exported secret key + ownertrust files
-#   (read-only bind-mounts); the passphrase is passed by env NAME only.
-gpg --export-secret-keys --armor KEYID > ~/gpg-secret.key
-gpg --export-ownertrust                > ~/gpg-ownertrust.txt
-export GPG_SECRET_KEY_FILE=~/gpg-secret.key
-export GPG_OWNERTRUST_FILE=~/gpg-ownertrust.txt
-export GPG_PASSPHRASE=<your-gpg-key-passphrase>
-
-make build-go && make run-go                 # build (credential-free), then run with creds injected
-```
-
-Inside the container your SSH key is at `~/.ssh/`, your PAT is in `~/.netrc` (mode
-`0600`), and your GPG key is imported into `~/.gnupg` — ready for `git clone` over
-HTTPS and signed `git commit -S`.
-
-> **Never** pass these as `docker build --build-arg` / values on the command line —
-> that bakes the secret into the image history and exposes it via `ps` / `docker history`.
-> The runtime-injection flow above is the only supported path.
-
-### Run a published image (no build needed)
-
-The `base`, `java` and `dotnet` images are published to GHCR — pull and run directly:
+| What | Default | With `TRUST_CONTAINER=1` |
+|------|---------|--------------------------|
+| git name / email | your `git config --global user.name` / `user.email` | same |
+| GitHub login (`GITHUB_USER`) | the account `gh` is logged into | same |
+| SSH | a throwaway per-container key | your ssh-agent, forwarded; your `~/.ssh/id_{ed25519,ecdsa,rsa}` keys, read-only |
+| git over HTTPS to github.com | `GITHUB_PAT`, if exported and `GITHUB_USER` is known | `GITHUB_PAT`, else your `gh` login token |
+| commit signing | off; `SIGN_COMMITS=1` signs with the throwaway SSH key (see below) | through your gpg-agent, enabled only if a test signature succeeds at start |
+| `GOPRIVATE` (go) | `github.com/<GITHUB_USER>` | same |
+| passwords | accounts locked (passwordless `sudo` works) | same |
 
 ```bash
-docker run -it --rm ghcr.io/andriykalashnykov/docker-ubuntu-base:26.04 bash
-docker run -it --rm ghcr.io/andriykalashnykov/docker-ubuntu-java:26.04 bash
-docker run -it --rm ghcr.io/andriykalashnykov/docker-ubuntu-dotnet:26.04 bash
+make run-go                                    # your identity only
+make run-go TRUST_CONTAINER=1                  # + your agents, ~/.ssh keys and gh token
+echo 'TRUST_CONTAINER=1' >> .env               # make that the default on this machine
+GIT_USER_EMAIL=me@work.example make run-java   # override one value for one run
+GPG_SIGNING_KEY= make run-go TRUST_CONTAINER=1 # forward ssh, but no commit signing
+make run-go SIGN_COMMITS=1                     # nothing forwarded; sign with a throwaway key
 ```
 
-### Build a Java, Go or .NET app inside the container
+**What `TRUST_CONTAINER=1` exposes.** Your private keys stay on the host, but any
+process in the container can *use* them while it runs: ssh to any host with any key
+in your agent (and remove keys from it), sign, and **decrypt** anything encrypted to
+a GPG key whose passphrase is cached. The `gh` token can write to all your
+repositories. `run-go` also mounts the Docker socket, which is root on the host
+whatever this setting. Turn it on for containers you trust. Without it, `run-*`
+prints a notice that nothing was forwarded; with it, only the signing result is
+reported.
+
+Forwarded sockets, mounted key files (`~/.ssh/id_*`, `GPG_SECRET_KEY_FILE`, mode
+0600) and files written to bind mounts work only when your host uid is the image
+user's uid (1000 in the published images). On another uid, build locally:
+`make build-java USER_UID=$(id -u) USER_GID=$(id -g)`.
+
+**Signing.** With your gpg-agent forwarded, signing happens on the host (a
+passphrase prompt, if any, appears in your desktop session). It is switched on only
+if a test signature succeeds at container start, so a missing pinentry or an
+uncached passphrase leaves commits unsigned instead of failing them. On a host
+without a gpg-agent, export a key file instead (this is its own opt-in):
+
+```bash
+rm -f ~/gpg-secret.key   # umask protects only a NEW file; delete it again when you stop using the fallback
+(umask 077; gpg --export-secret-keys --armor KEYID > ~/gpg-secret.key)
+read -rs GPG_PASSPHRASE && export GPG_PASSPHRASE GPG_SECRET_KEY_FILE=~/gpg-secret.key
+make run-go
+```
+
+**Signing without forwarding anything (`SIGN_COMMITS=1`).** Commits are signed with
+the container's throwaway SSH key (git's SSH signing: no gpg-agent, nothing
+expires; the key lives as long as the container). At start it prints the key's
+fingerprint and public key. GitHub shows those commits as **Verified** only if you
+add that key under Settings > SSH and GPG keys as a **Signing Key**, which grants
+no repository access; never add it as an authentication key. Otherwise GitHub
+shows them as Unverified. It applies only when no gpg-agent is forwarded, no GPG key
+file is mounted and SSH uses the throwaway key (no forwarded ssh-agent holding keys,
+no mounted `~/.ssh` key); otherwise your own setup wins (a GPG one silently, an SSH
+one or a forwarded gpg-agent with a notice). It needs a real git identity, which
+`make run-*` takes from your host `git config --global`. `make run-*` removes the
+container on exit, so each run creates a new key to register.
+
+**Passwords.** The images set no password. To set one for a run, export it (shell
+only, never `.env`); it is applied with `chpasswd` on stdin:
+
+```bash
+read -rs USER_PWD && read -rs ROOT_PWD && export USER_PWD ROOT_PWD
+make run-base
+```
+
+The hash lands in the container's `/etc/shadow`, so a `docker commit` of that
+container captures it (`check-public-image.sh` refuses such an image).
+
+**Where it all goes.** Secrets and keys reach the container only as read-only file
+mounts (`/run/secrets/`, `/run/host-ssh/`, `/run/host-gpg/`), never `-e` or argv; the
+copies `setup-credentials.sh` makes, the GPG home and the runtime git config live on
+the `/dev/shm/docker-ubuntu` tmpfs, which `docker commit` does not capture. Identity
+settings can come from the command line, the shell env (an empty export switches
+one off) or a gitignored `.env` (see [`.env.example`](.env.example)); secrets come
+from the shell env only and are refused in `.env` (`make check-env`).
+
+Runtime state assumes the container has its own `/dev/shm` (the default): with
+`--ipc=host` or a shared IPC namespace, `setup-credentials.sh` refuses to write into
+a `/dev/shm/docker-ubuntu` it does not own and sets nothing up, and git reads nothing
+from it (`~/.gitconfig` includes the runtime config only after that check). If `make run-*` is
+killed hard (SIGKILL, OOM, power loss), its temporary secret dir
+(`docker-ubuntu.*`, mode 0700, in `$XDG_RUNTIME_DIR` or `/dev/shm`) stays until you
+delete it or reboot.
+
+> **Never** pass a secret as `docker build --build-arg` or a value on a command
+> line: it lands in the image history and in `ps`.
+
+## Shell profile and per-language settings
+
+`base/profile/` is the shared profile (`.bashrc`, aliases, `.gitconfig`, global
+excludes, ssh config) every image inherits. A variant adds or overrides through
+its own `profile/`: `~/.bashrc.d/*.sh` (sourced last by `.bashrc`) and, optionally,
+`~/.gitconfig.d/image` (included by `.gitconfig`; no image uses it yet). Settings
+live where they take effect: image `ENV` for anything a non-interactive
+`docker run IMG cmd` needs, tool config files for tool defaults, `.bashrc` for
+interactive conveniences.
+
+| Image | Settings |
+|-------|----------|
+| go | `GOTOOLCHAIN=local` (the pinned Go; a `go.mod` that needs a newer one fails clearly, `GOTOOLCHAIN=auto` per run overrides), `GOBIN=~/go/bin` on `PATH` |
+| java | `~/.gradle/gradle.properties`: build cache and parallel builds on |
+| dotnet | `~/.dotnet/tools` on `PATH` (`dotnet tool install -g`), `dotnet` tab completion |
+
+## Build a Java, Go or .NET app inside the container
 
 Mount your project and run the toolchain. The entrypoint activates mise, so
 `java`/`mvn`/`gradle`/`go`/`dotnet` and `JAVA_HOME`/`GOROOT`/`DOTNET_ROOT` are ready
-(the tools resolve from any working directory, not only under `$HOME`):
+(the tools resolve from any working directory, not only under `$HOME`). A bare
+`docker run` gets the placeholder identity and a throwaway SSH key; use `make run-*`
+for your identity.
 
 ```bash
-# Java (image ships Java 25 LTS, Maven 3.9, Gradle 9)
-docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
+# Java (the pinned JDK, Maven and Gradle: see java/.mise.toml)
+docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-java:26.04 mvn -B package
-docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
+docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-java:26.04 gradle build
 
-# Go (image ships the pinned Go toolchain + dlv, goreleaser, swag, goose, …) — build go locally first
+# Go (the pinned Go toolchain + dlv, goreleaser, swag, goose, …): build go locally first
 make build-go
-docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
+docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-go:26.04 go build ./...
-docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
+docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-go:26.04 go test ./...
 
-# .NET (image ships the supported SDK lines; a bare `dotnet` uses the newest)
-docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
+# .NET (the supported SDK lines; a bare `dotnet` uses the newest)
+docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-dotnet:26.04 dotnet build
-docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
+docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-dotnet:26.04 dotnet test
 
 # …or open an interactive shell with your project mounted and work normally:
@@ -217,11 +232,26 @@ docker run --rm -it -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-java:26.04 bash
 ```
 
-> The **go** image is built and smoke-tested in CI but never published; build it
-> locally with `make build-go` before running it (it is local-only by policy; the
-> image itself is credential-free and SSH/GPG/PAT are injected at run time).
+The image user is `user` (uid 1000), so files are written as uid 1000. On another
+uid, build the images with yours (`make build-java USER_UID=$(id -u) USER_GID=$(id -g)`):
+`--user` with another uid still runs the command, but the toolchain under
+`/home/user` is not reachable (`mvn: not found`). Each `--rm` run starts with empty
+Maven, Go and NuGet caches; keep them in named volumes, which start out owned by the
+image user: `-v m2:/home/user/.m2`, `-v gomod:/home/user/go/pkg/mod`,
+`-v nuget:/home/user/.nuget/packages`. A fork's
+go image is tagged `ghcr.io/<your-owner>/docker-ubuntu-go:26.04`.
 
-### Select a .NET SDK
+> The **go** image is built and smoke-tested in CI but never published; build it
+> locally with `make build-go` before running it (it is local-only by policy).
+
+## Select a .NET SDK
+
+The dotnet image ships exactly the .NET SDK major lines Microsoft currently
+supports (today 11 STS and 10 LTS; .NET 9 reached end of life on 2026-11-10 and is
+not shipped) and drops a line once it is EOL. Patch bumps within a line are
+automatic (Renovate); adding a new GA line or dropping an EOL one is a manual edit
+of `dotnet/.mise.toml`, flagged by `make check-dotnet-support` (needs `curl`,
+network and Python 3.11+).
 
 With no `global.json`, `dotnet` runs the newest shipped SDK (the 11 line). To only
 *target* .NET 10, keep the default SDK and set `<TargetFramework>net10.0</TargetFramework>`.
@@ -246,9 +276,11 @@ Run `make help` for the authoritative list.
 | Target | Description |
 |--------|-------------|
 | `help` | List available tasks on this project |
-| `check-env` | Check that docker is installed |
-| `login` | Log in to GHCR (uses GITHUB_PAT with write:packages) |
+| `check-env` | Check that docker is installed and that .env/.env.example set no secret |
+| `check-registry` | Fail unless the registry owner (derived from the origin remote) is usable |
+| `login` | Log in to GHCR (needs GITHUB_PAT with write:packages, exported in the shell) |
 | `lint` | Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (offline) |
+| `check-env-test` | RED-prove the .env controls (secrets, publish switches, registry selectors, help) |
 | `actionlint` | Lint GitHub Actions workflows (actionlint + bundled shellcheck) |
 | `lint-scripts-exec` | Fail if any committed shell script lacks the +x bit |
 | `ci` | Run local CI checks (lints + renovate config + build and smoke base/java/go/dotnet; not the online check-dotnet-support) |
@@ -265,35 +297,52 @@ Run `make help` for the authoritative list.
 | `build-base-inline-cache` | Build remote cache for the base image |
 | `build-base` | Build base image |
 | `run-base` | Run base image |
-| `push-base` | Push base image to a registry |
+| `push-base` | Push base image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image) |
 | `delete-base` | Delete base image locally |
 | `build-java-inline-cache` | Build remote cache for the java dev image |
 | `build-java` | Build java dev image |
 | `run-java` | Run java dev image |
-| `push-java` | Push java dev image to a registry |
+| `push-java` | Push java dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image) |
 | `delete-java` | Delete java dev image locally |
 | `build-dotnet-inline-cache` | Build remote cache for the dotnet dev image |
 | `build-dotnet` | Build dotnet dev image (supported .NET SDK lines, default = newest) |
 | `run-dotnet` | Run dotnet dev image |
-| `push-dotnet` | Push dotnet dev image to a registry |
+| `push-dotnet` | Push dotnet dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image) |
 | `delete-dotnet` | Delete dotnet dev image locally |
 | `build-go` | Build go dev image (no secrets — image is credential-free) |
-| `run-go` | Run go dev image (DooD socket + runtime-injected SSH/GPG/PAT creds) |
+| `run-go` | Run go dev image (DooD socket + cwd mount + the same runtime credentials as every run-*) |
 | `push-go` | Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1) |
 | `delete-go` | Delete go dev image locally |
 | `build-all` | Build base + go + java + dotnet images |
+| `check-go-push` | Refuse pushing the go image unless ALLOW_GO_PUSH=1 (go is local-only by policy) |
+| `check-local-push` | Refuse a local publish unless ALLOW_LOCAL_PUSH=1 (CI is the publishing path) |
 | `build-push-all` | Build and push the publishable images (base + java + dotnet; go is local-only) |
 | `cleanup` | Cleanup docker images, containers, volumes, networks, build cache |
 
 ## Environment variables
 
+All optional. Precedence for the runtime variables (`USER_*`, `GIT_USER_*`,
+`GITHUB_USER`, `GPG_*`, `TRUST_CONTAINER`, `SIGN_COMMITS`, `GOPRIVATE`): make command line > shell
+env > `.env` > default. Exceptions are marked in the table;
+[`.env.example`](.env.example) documents the runtime ones.
+
 | Variable | Purpose |
 |----------|---------|
-| `GITHUB_PAT` | GHCR auth (write:packages) for `login`/`push-*`; also injected into the **go** image `.netrc` at run time |
-| `GPG_PASSPHRASE` | GPG key passphrase for the **go** image (passed to `make run-go` at run time) |
-| `GPG_SECRET_KEY_FILE` | Path to your exported GPG **secret key** for the **go** image (`gpg --export-secret-keys`); default is the owner's dotfiles file |
-| `GPG_OWNERTRUST_FILE` | Path to your exported GPG **ownertrust** for the **go** image (`gpg --export-ownertrust`); default is the owner's dotfiles file |
-| `IMAGE_REGISTRY` | Override the publish registry (default `ghcr.io`) |
+| `GIT_USER_NAME`, `GIT_USER_EMAIL` | git identity in `run-*` (default: host `git config --global`) |
+| `GITHUB_USER` | GitHub login for the HTTPS credential and `make login` (default: host `gh` login) |
+| `GPG_SIGNING_KEY` | signing key for the forwarded gpg-agent (default: host `user.signingkey`) |
+| `TRUST_CONTAINER` | `1` forwards your ssh-agent, gpg-agent, `~/.ssh` keys and `gh` token into `run-*` |
+| `SIGN_COMMITS` | `1` signs commits with the container's throwaway SSH key when no agent is forwarded and no key or key file is mounted |
+| `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE` | GPG key file fallback for hosts without a gpg-agent |
+| `GOPRIVATE` | `run-go` only: your private module paths/hosts, comma-separated (default: `github.com/<GITHUB_USER>`); runtime only, never baked into an image |
+| `USER_UID`, `USER_GID`, `USER_NAME` | the image user, built into base (default `1000`/`1000`/`user`; must match the image you run, the published ones are `1000`/`1000`/`user`) |
+| `GITHUB_PAT` | **shell only.** `make login` (needs write:packages); git's HTTPS credential in `run-*` |
+| `GPG_PASSPHRASE` | **shell only.** passphrase for `GPG_SECRET_KEY_FILE` |
+| `USER_PWD`, `ROOT_PWD` | **shell only.** passwords set at container start |
+| `ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH` | **command line or shell only** (refused in `.env`). allow a local `push-*` (CI is the publishing path) |
+| `REGISTRY_OWNER` | **command line only** (refused in `.env`). image namespace (default: derived from the `origin` remote) |
+| `REGISTRY_USER` | login for `make login` (default: `GITHUB_USER`, then `REGISTRY_OWNER`; a `.env` value overrides the shell env) |
+| `IMAGE_REGISTRY` | **command line only** (refused in `.env`). publish registry (default `ghcr.io`) |
 
 ## CI/CD
 

@@ -1,0 +1,30 @@
+# Global git excludes (base/profile; every image): editor and OS junk only.
+# No artifact or extension globs: `*.com` would hide vendor/github.com/... and
+# src/github.com/... trees, and *.dll/*.so/*.exe/*.class/*.o would silently drop
+# files a project means to commit. Projects ignore their own build outputs.
+
+# IDEs & editors
+.idea
+.vscode
+.classpath
+.project
+.settings
+.metadata
+*.iml
+*.ipr
+*.sublime-workspace
+*~
+*.bak
+*.sw[a-p]
+
+# OS generated files
+.DS_Store
+.DS_Store?
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini

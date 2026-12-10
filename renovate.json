@@ -8,18 +8,17 @@
   "labels": ["dependencies"],
   "commitMessagePrefix": "chore(all): ",
   "commitMessageAction": "update",
+  "description": [
+    "platformAutomerge is deliberately false: Renovate then merges only on its own run, after the branch's check rollup is all green, instead of arming GitHub native auto-merge the moment the PR opens. The main ruleset requires ci-pass and remains the real gate.",
+    "No vulnerabilityAlerts block: Dependabot alerts are off by owner choice (Renovate-only repo), so the block would be inert. The CVE gate is the Trivy fs + image scans in CI."
+  ],
   "automerge": true,
-  "platformAutomerge": true,
+  "platformAutomerge": false,
   "automergeType": "pr",
   "automergeStrategy": "squash",
   "ignoreTests": false,
   "prConcurrentLimit": 50,
   "prHourlyLimit": 0,
-  "vulnerabilityAlerts": {
-    "labels": ["security"],
-    "automerge": true,
-    "minimumReleaseAge": "0 days"
-  },
   "packageRules": [
     {
       "description": "Group GitHub Actions digest bumps into a single PR",
@@ -41,6 +40,26 @@
       "description": "ubuntu is tracked as a TAG/version string (the published image tag + UBUNTU_VERSION build ARGs in Makefile/java/go Dockerfiles), NOT a pullable image ref, so digest-pinning does not apply. config:best-practices pulls in docker:pinDigests (global pinDigests=true), which kept erroring the `Pin dependencies` branch trying to append @sha256 to `docker-ubuntu-base:26.04` (a tag that cannot carry a digest). The base image's own FROM digest is managed separately by the UBUNTU_DIGEST customManager, so disabling pin here is safe.",
       "matchDepNames": ["ubuntu"],
       "pinDigests": false
+    },
+    {
+      "description": "The Adoptium (java-version) and git-tags (goimports, no proxy @v/list) datasources return no releaseTimestamp, so timestamp-required + the mise group's 3-day hold marked every update pending forever: neither pin moved from 2026-05-30 to 2026-12-10. timestamp-optional lifts that, which also drops the 3-day hold (majors included) for these two deps.",
+      "matchDepNames": ["java", "go:golang.org/x/tools/cmd/goimports"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    },
+    {
+      "description": "Keep java on the 25 LTS line in mise's installable form. Adoptium encodes 4-part hotfix builds (25.0.5.1+2) as +1000000NN (25.0.5+100000002.0.LTS), which mise cannot install and which would red the whole mise-tools group PR. Hotfix releases are therefore not Renovate-trackable here; pin one by hand only with a comment.",
+      "matchDepNames": ["java"],
+      "allowedVersions": "/^25\\.\\d+\\.\\d+\\+\\d{1,8}\\.0\\.LTS$/"
+    },
+    {
+      "description": "The mise maven mapping resolves github-releases apache/maven, whose tags are maven-X.Y.Z; semver-coerced marks those unstable, so no new minor was ever proposed. Strip the prefix.",
+      "matchDepNames": ["maven"],
+      "extractVersion": "^maven-(?<version>.+)$"
+    },
+    {
+      "description": "Hold mise itself (custom.regex ARG MISE_VERSION, not covered by the mise-manager rule) for the same 3-day buffer, so a fresh release's install script and assets settle first.",
+      "matchDepNames": ["jdx/mise"],
+      "minimumReleaseAge": "3 days"
     }
   ],
   "customManagers": [

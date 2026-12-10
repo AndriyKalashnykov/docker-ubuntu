@@ -1,6 +1,9 @@
-# Builds, smoke-tests, scans, signs and publishes the docker-ubuntu base + java
-# images to GHCR. The go image is built and smoke-tested here too (it is
-# credential-free) but never pushed: it stays local-only by policy.
+# Builds, smoke-tests, scans, signs and publishes the docker-ubuntu base, java
+# and dotnet images to GHCR. The go image is built and smoke-tested here too (it
+# is credential-free) but never pushed: it stays local-only by policy.
+# SBOM: base only. java and dotnet are published + signed without one (backlog).
+# The weekly .NET support-line check (strict) is dotnet-support.yml; this
+# workflow runs the same check in --pr mode when its inputs change.
 
 name: CI
 
@@ -15,7 +18,9 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a run on main: a newer push could cut a publish between push and
+  # sign, leaving unsigned tags. PR runs still supersede each other.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Trivy CLI used by every trivy-action step (the action's own default lags).
@@ -35,6 +40,9 @@ jobs:
       # release. Force images=true on tag refs so the publish path always runs.
       images: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.images }}
       config: ${{ steps.filter.outputs.config }}
+      # Inputs of `make check-dotnet-support` (the pinned SDK lines, the script,
+      # the Makefile target). Forced true on tags so a release re-checks them.
+      dotnet: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.dotnet }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -48,12 +56,20 @@ jobs:
               - 'base/**'
               - 'java/**'
               - 'go/**'
+              - 'dotnet/**'
               - 'scripts/**'
               - 'Makefile'
               - '.hadolint.yaml'
               - '.trivyignore*'
               - 'trivy.y*ml'
               - 'trivy-secret.y*ml'
+              - '.github/workflows/main.yml'
+            # Every entry here is also an `images` path, so `build` (which runs the
+            # dotnet check, after the base/java publish) always runs when this is true.
+            dotnet:
+              - 'dotnet/**'
+              - 'scripts/check-dotnet-support.sh'
+              - 'Makefile'
               - '.github/workflows/main.yml'
             config:
               - 'renovate.json'
@@ -161,8 +177,8 @@ jobs:
       # base from the local image store — no registry pull, so PRs build without auth.
       # No layer cache on purpose: apt and get.docker.com are unpinned, and a replayed
       # layer would ship stale packages behind a green Trivy scan.
-      # go is built only AFTER base/java are scanned, pushed and signed (see below),
-      # so a go-only failure cannot block the base/java publish.
+      # dotnet and go are built only AFTER base/java are scanned, pushed and signed
+      # (see below), so a dotnet- or go-only failure cannot block the base/java publish.
       - name: Build base + java images
         run: |
           BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
@@ -213,9 +229,9 @@ jobs:
           exit-code: '1'
 
       # Logged in only after the base/java scans, so those scanners never run with
-      # registry credentials on disk. This does NOT isolate the scanners from the
-      # credential: the job token (packages: write, id-token: write) is in-process
-      # for the whole job, including the go scan below. Splitting push/sign/SBOM into
+      # registry credentials on disk. The dotnet and go scans below DO run after the
+      # login, with the docker config credential on disk; and the job token
+      # (packages: write, id-token: write) is in-process for the whole job anyway. Splitting push/sign/SBOM into
       # a separate `publish` job is a tracked follow-up (CLAUDE.md backlog).
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
@@ -261,12 +277,70 @@ jobs:
           format: spdx-json
           artifact-name: sbom-base.spdx.json
 
-      # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java (~5.8 GB) is done by now.
-      # Removes every java tag (version, latest, sha-*); the base tag stays: go/Dockerfile builds FROM it.
+      # dotnet: built, smoke-tested, scanned, pushed and signed exactly like java,
+      # but only after the base/java publish, so a dotnet-only failure turns the job
+      # red without blocking that publish. It runs before go because dotnet is
+      # published and go is not. Same `FROM` resolution as java: the just-built
+      # local base, no registry pull. No SBOM (java has none either; backlog).
+      # Pinned .NET SDK lines vs the supported channels in Microsoft's
+      # releases-index.json, --pr mode: an EOL/preview/duplicate pin, an unknown
+      # support-phase or a fetch failure fails; a newly supported line that is not
+      # pinned yet only warns (the strict weekly run in dotnet-support.yml fails on
+      # it). Here, AFTER the base/java publish and before the dotnet build, so an
+      # outage of the index (or an EOL line) stops only the dotnet/go steps — the
+      # same blast radius as a dotnet build failure — never the base/java publish.
+      - name: Check .NET SDK support lines
+        if: needs.changes.outputs.dotnet == 'true'
+        run: make check-dotnet-support MODE=--pr
+
+      - name: Build dotnet image
+        run: |
+          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
+
+      - name: Smoke-test tools in dotnet
+        run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml dotnet/.mise.toml"
+
+      - name: Trivy image scan (dotnet)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-dotnet:${{ env.UBUNTU_VERSION }}
+          vuln-type: os
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      # Same tag set and gate as base/java: every non-PR event (main pushes and
+      # tags). GHCR login and cosign are already set up by the base/java steps.
+      - name: Push dotnet image (tag + latest + sha)
+        if: github.event_name != 'pull_request'
+        run: |
+          DOTNET="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet"
+          SHA="sha-${GITHUB_SHA::7}"
+          docker tag "${DOTNET}:${UBUNTU_VERSION}" "${DOTNET}:latest"
+          docker tag "${DOTNET}:${UBUNTU_VERSION}" "${DOTNET}:${SHA}"
+          docker push "${DOTNET}:${UBUNTU_VERSION}"
+          docker push "${DOTNET}:latest"
+          docker push "${DOTNET}:${SHA}"
+          echo "DOTNET_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${DOTNET}:${UBUNTU_VERSION}" | cut -d@ -f2)" >> "$GITHUB_ENV"
+
+      - name: Sign dotnet by digest (keyless)
+        if: github.event_name != 'pull_request'
+        run: cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${DOTNET_DIGEST}"
+
+      # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java
+      # (~5.8 GB) and dotnet (~6.1 GB) are done by now. Removes every java and dotnet
+      # tag (version, latest, sha-*); the base tag stays: go/Dockerfile builds FROM it.
       - name: Free disk before go build
         run: |
-          JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
-          docker image ls --format '{{.Repository}}:{{.Tag}}' "${JAVA}" | xargs -r docker rmi
+          for img in docker-ubuntu-java docker-ubuntu-dotnet; do
+            docker image ls --format '{{.Repository}}:{{.Tag}}' "${REGISTRY}/${OWNER_LC}/${img}" | xargs -r docker rmi
+          done
           docker image prune -f
           df -h /
 

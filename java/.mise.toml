@@ -5,5 +5,5 @@
 
 [tools]
 java   = "temurin-25.0.5+8.0.LTS"   # current LTS (was SDKMAN 18.0.1-tem, EOL)
-maven  = "3.9.16"
+maven  = "3.10.2"
 gradle = "9.9.3"

@@ -31,7 +31,7 @@ skaffold  = "2.25.0"
 
 # Misc
 yq        = "4.54.3"
-hugo      = "0.171.2"
+hugo      = "0.172.0"
 "aqua:sharkdp/vivid" = "0.11.1"              # LS_COLORS generator
 
 [settings]

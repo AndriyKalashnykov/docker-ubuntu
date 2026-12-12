@@ -20,7 +20,7 @@ HADOLINT_VERSION := v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19
 # renovate: datasource=docker depName=rhysd/actionlint
 ACTIONLINT_VERSION := 1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
 # renovate: datasource=docker depName=renovate/renovate
-RENOVATE_VERSION := 45.14.1@sha256:31c4c39e707401b3ae8ac0e895040f551bb986c142221de2c472f891a95ce7a7
+RENOVATE_VERSION := 45.15.3@sha256:f4c70585410bf5dde200c00985dd518991257dad21d55e455e071269a0fbe726
 
 # Dev-container identity defaults — non-secret, operator-tunable. `?=` lets the
 # env / command line override them (e.g. `make USER_UID=1001 build-base`).

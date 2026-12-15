@@ -5,20 +5,23 @@ reproducible and dependency bumps are automated. There is one rule:
 
 > **A tool version lives in exactly one place, and that place is automatically
 > tracked by Renovate.** Never `latest`, never fetched-at-build-time (exceptions:
-> Docker engine, and the dotnet-install script that mise uses for the pinned .NET
-> SDKs — see below).
+> Docker engine; the dotnet-install script that mise uses for the pinned .NET SDKs;
+> the `mise.run` installer script, unpinned, while `MISE_VERSION` is pinned; and
+> `ssh-keyscan github.com`, checked against three pinned SHA256 fingerprints, where
+> a mismatch fails the build — see below).
 
 ## Strategy at a glance
 
 | Layer | Mechanism | Source of truth | Auto-updated by |
 |-------|-----------|-----------------|-----------------|
-| CLI dev tools (kubectl, helm, go, java, …) | **[mise](https://mise.jdx.dev)** | `base/.mise.toml`, `java/.mise.toml`, `go/.mise.toml` | Renovate `mise` manager |
+| CLI dev tools (kubectl, helm, go, java, …) | **[mise](https://mise.jdx.dev)** | `base/.mise.toml`, `java/.mise.toml`, `go/.mise.toml`, `dotnet/.mise.toml` | Renovate `mise` manager |
 | Go dev CLIs (dlv, swag, goose, …) | mise **`go:` backend** | `go/.mise.toml` | Renovate |
 | Prebuilt single binaries (goreleaser, vivid) | mise **`aqua:` backend** | the `.mise.toml` files | Renovate |
 | s2i (not in the aqua registry) | mise **`github:` backend** (`version_prefix` only, no `exe`: mise ≥2026.10.14 fails installs on options a backend doesn't read, and `github:` never read `exe`) | `base/.mise.toml` | Renovate |
 | .NET SDK lines (one per supported major) | mise core **`dotnet`** backend, a TOML array; all SDKs in one shared `DOTNET_ROOT` | `dotnet/.mise.toml` | Renovate regex custom manager (`# renovate: datasource=dotnet-version depName=dotnet-sdk` per line; group `dotnet sdk`, 3-day hold, majors disabled). New/EOL lines: manual, flagged by `make check-dotnet-support` |
 | Base OS image | Docker `FROM` + `ARG UBUNTU_VERSION` | `Makefile` (`UBUNTU_VERSION`) + Dockerfile `ARG` | Renovate (`# renovate:` custom manager) |
-| mise itself | pinned installer | `base/Dockerfile` (`ARG MISE_VERSION`) | Renovate (`# renovate:`) |
+| mise itself | `mise.run` installer script (fetched at build time, unpinned) installs the pinned `MISE_VERSION` | `base/Dockerfile` (`ARG MISE_VERSION`) | Renovate (`# renovate:`) |
+| GitHub SSH host keys | `ssh-keyscan github.com` at build time, checked against three pinned SHA256 fingerprints; a mismatch fails the build | `base/Dockerfile` | — (manual, when GitHub rotates its keys) |
 | OS packages (git, gnupg, postgresql…) | `apt-get` | the Dockerfiles | — (tracks the Ubuntu release) |
 | Docker engine (docker-ce, containerd, plugins) | `get.docker.com` script, UNPINNED | `base/Dockerfile` | — (latest from download.docker.com at build time) |
 | .NET SDK installer | mise's core dotnet backend fetches the current `dotnet-install` script from dot.net at build time; the SDK VERSIONS are pinned, but the script is not, and the SDK tarball is checked by TLS only (no checksum) | `dotnet/.mise.toml` (versions) | versions: Renovate; script: — |
@@ -32,8 +35,8 @@ call at build time — no pins, no checksums, non-reproducible (two builds a day
 apart could ship different tool versions). mise replaces all of that with a
 declarative, pinned, lockable manifest.
 
-mise manages a tool when a backend exists for it (core / `aqua:` / `go:` /
-asdf). The full active tool set is mise-managed; see the four `.mise.toml`
+mise manages a tool when a backend exists for it (core / `aqua:` / `github:` /
+`go:` / asdf). The full active tool set is mise-managed; see the four `.mise.toml`
 files for the authoritative list.
 
 ## What is NOT under mise (and why)
@@ -45,7 +48,7 @@ files for the authoritative list.
 
 ## The image layering & mise config merge
 
-```
+```text
 base/.mise.toml  → installed as the mise GLOBAL config (~/.config/mise/config.toml)
                    k8s + devops toolset every image inherits
    │
@@ -62,7 +65,8 @@ On a conflict the base `config.toml` wins over any `conf.d` fragment, so a varia
 may only ADD tools, never re-pin a base one: the smoke refuses a tool pinned in two
 manifests.
 
-At container start, `scripts/entry.sh` runs `mise activate`, so every pinned
+At container start, `base/scripts/entry.sh` runs `mise activate --shims` and
+`mise env`, so every pinned
 tool is on `PATH` with its environment (`JAVA_HOME`, `GOROOT`, …) set.
 The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and CI
 `container:` steps (which skip the entrypoint) can run a built app's native launcher.
@@ -91,9 +95,10 @@ The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and
   manifest parses and all tool identifiers resolve.
 - `make lint` — pinned hadolint image over every tracked Dockerfile, the
   committed-mode +x check on every tracked `*.sh`, the offline
-  `check-dotnet-support` fixture tests, and `check-image-wiring` (every
-  `*/.mise.toml` image dir has its `smoke-DIR` target in `ci`, a CI smoke step and
-  an `images` paths-filter entry). Needs Python 3.11+, no network.
+  `check-dotnet-support` fixture tests, `check-env-test` (the `.env` loader and make's own guards) and
+  `check-image-wiring` (every `*/.mise.toml` image dir has its `smoke-DIR` target in
+  `ci`, a CI smoke step and an `images` paths-filter entry). Needs Python 3.11+; the
+  first run pulls the pinned hadolint image, after that no network.
 - `make actionlint` — pinned actionlint image over the workflows.
 - `make smoke-base` / `smoke-java` / `smoke-go` / `smoke-dotnet` — build the image, then run every
   mise tool inside it, offline, from both `/tmp` and `$HOME`, and assert its
@@ -104,7 +109,17 @@ The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and
   console app with every pinned SDK (each pinned by `global.json`) with the
   entrypoint bypassed (catches a missing `DOTNET_ROOT`, ICU, or an SDK that is listed
   but cannot build). `make smoke-image IMG=... MANIFESTS=...` runs the same check
-  without building; `make smoke-red` proves each failure mode on throwaway broken images.
+  without building; `make smoke-red` proves each failure mode on throwaway broken images
+  (local only; any skipped case exits 3 with `SMOKE-RED: PASS WITH SKIPS`, and on a box
+  without trivy at `TRIVY_CLI_VERSION` run `ALLOW_SKIP=1 make smoke-red`).
 - `make check-dotnet-support [MODE=--pr]` — pinned .NET lines vs Microsoft's
   supported set (needs network); `make check-dotnet-support-test` runs its offline
-  fixture tests (part of `make lint`).
+  fixture tests (part of `make lint`). Tunables (env, read by
+  `scripts/check-dotnet-support.sh`):
+
+  | Variable | Default | Purpose |
+  |----------|---------|---------|
+  | `RELEASES_INDEX` | the official .NET release-metadata `releases-index.json` URL | URL or file path of the release index |
+  | `RELEASES_INDEX_RETRIES` | `3` | `curl --retry` |
+  | `RELEASES_INDEX_TIMEOUT` | `30` | `curl --max-time` seconds |
+  | `DOTNET_MANIFEST` | `dotnet/.mise.toml` | mise manifest to read |

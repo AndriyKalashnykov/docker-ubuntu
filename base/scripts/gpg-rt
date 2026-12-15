@@ -1,0 +1,23 @@
+#!/bin/bash
+{ set +x; } 2>/dev/null
+#
+# git's gpg.program, written into the runtime gitconfig by setup-credentials.sh's
+# GPG arms only. Pins gpg to the per-container homedir on the private tmpfs, so
+# signing and verifying work from any process that reads ~/.gitconfig, including
+# `docker exec ... bash -c 'git commit'` and IDE shells that never ran the
+# entrypoint (they have no GNUPGHOME). The homedir must be ours and not a
+# symlink; otherwise nothing is signed (exit 2, the reason on stderr).
+RT=/run/docker-ubuntu
+H="$RT/gnupg"
+# defence in depth: unreachable from another uid while the setup gate holds (RT is 0700, ours); no smoke leg exercises it
+if [ -L "$RT" ] || [ ! -O "$RT" ] || [ -L "$H" ] || [ ! -d "$H" ] || [ ! -O "$H" ]; then
+    if [ -n "${DEV_UID:-}" ] && [ "$(id -u)" != "$DEV_UID" ]; then
+        # Not the image user (e.g. `docker exec -u 0 -e HOME=/home/<user>`): a tmpfs
+        # for THIS uid would break the real user, so name the user instead.
+        echo "gpg-rt: git signing is configured for ${DEV_USER:-the image user} (uid $DEV_UID) only; run git as that user." >&2
+    else
+        echo "gpg-rt: $H is missing, a symlink or not owned by uid $(id -u); refusing to run gpg (start the container with --tmpfs $RT:uid=$(id -u),gid=$(id -g),mode=0700, as make run-* does)." >&2
+    fi
+    exit 2
+fi
+exec gpg --homedir "$H" "$@"

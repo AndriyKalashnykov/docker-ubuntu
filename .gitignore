@@ -1,0 +1,5 @@
+# local config (see .env.example)
+.env
+# exported keys must never be committed (keep them outside the repo)
+*.key
+*ownertrust*.txt

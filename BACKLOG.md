@@ -42,6 +42,17 @@ a change must follow. Remove an item in the change that completes it.
   about 24.5 MB. Done when: a local build shows the SBOM child in the index, `cosign
   verify` still passes on the index, and the artifact SBOM steps in `build-images.yml`
   are removed.
+- **"Free disk before go build" reclaims about 1 GB, not what its comment implies** —
+  the comment above that step in `build-images.yml` says Trivy's go scan saves ~8 GB
+  and that java (~5.8 GB) and dotnet (~6.1 GB) are done by now, implying that removing
+  them frees that space. Measured on the first main run after #345 (commit c02159c),
+  `df -h /` on a 145G root: before 74G used / 72G avail, after 73G used / 72G avail
+  (about 1 GB reclaimed); after the go build 78G used / 68G avail. The runner had
+  ~72 GB free anyway. Likely cause (UNVERIFIED): java and dotnet share most layers
+  with base, which stays (go builds FROM it), so removing their tags frees only their
+  own top layers. Done when: the comment states the measured reclaim, or the step is
+  dropped because go still builds and scans with the measured headroom; decide from
+  the `df` numbers of a run, not from image sizes.
 - **Scope `make delete-*` layer cleanup to this repo's own builds** — the `--filter
   label=$(IMAGE)` there filters on a label KEY that never exists, so the "remove image
   layers" step matches nothing. `label=stage=…` is NOT a safe fix: the label is

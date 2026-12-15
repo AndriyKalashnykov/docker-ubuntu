@@ -86,8 +86,15 @@ jobs:
           umask 077
           work="$(mktemp -d -p "${RUNNER_TEMP:?}")"
           trap 'rm -rf "$work"' EXIT
-          # The -K format is parsed: refuse any value that could break out of "...".
-          [[ $GH_TOKEN =~ ^[A-Za-z0-9_]+$ ]] || { echo "::error::unexpected token shape; not probing"; exit 1; }
+          # The -K format is parsed: a value goes inside "..." only when it is non-empty
+          # printable ASCII (no control char: newline, CR, tab) with no '"' (ends the
+          # value) and no '\' (an escape). LC_ALL=C keeps [[:print:]] to 0x20-0x7E.
+          # The value itself is never printed.
+          k_safe() {
+            local LC_ALL=C
+            [[ -n $1 && $1 =~ ^[[:print:]]+$ && $1 != *\"* && $1 != *\\* ]]
+          }
+          k_safe "$GH_TOKEN" || { echo "::error::unexpected token shape; not probing"; exit 1; }
           [[ $GITHUB_ACTOR =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]] || { echo "::error::unexpected actor name shape; not probing"; exit 1; }
           printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GH_TOKEN" > "$work/basic"
           repo="${OWNER_LC}/docker-ubuntu-base"
@@ -99,7 +106,7 @@ jobs:
             200)
               reg="$(jq -r '.token // empty' "$work/token.json" 2>/dev/null || true)"
               rm -f "$work/token.json"
-              if [[ $reg =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+              if k_safe "$reg"; then
                 printf 'header = "Authorization: Bearer %s"\n' "$reg" > "$work/bearer"
                 code="$(curl -sS -o /dev/null -D "$work/hdr" -w '%{http_code}' --max-time 30 -K "$work/bearer" \
                   -X POST "https://ghcr.io/v2/${repo}/blobs/uploads/" || true)"

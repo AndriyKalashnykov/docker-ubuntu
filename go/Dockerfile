@@ -1,16 +1,20 @@
-# syntax=docker/dockerfile:1
 # https://hub.docker.com/_/ubuntu/
 
 # renovate: datasource=docker depName=ubuntu versioning=ubuntu
 ARG UBUNTU_VERSION="26.04"
 
-FROM ghcr.io/andriykalashnykov/docker-ubuntu-base:$UBUNTU_VERSION
+# The base image to build on, WITHOUT an owner default: the Makefile and CI pass
+# <registry>/<owner>/docker-ubuntu-base, so a fork builds on its own base, never
+# silently on upstream's. A bare `docker build` without it fails loudly.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}:${UBUNTU_VERSION}
 
-ARG USER_UID="1000"
-ARG USER_GID="1000"
-ARG USER_NAME="user"
-ARG USER_PWD="user"
-ARG USER_EMAIL="user@test.com"
+# Fail fast on a base that does not record the image user (an older or foreign
+# base): `USER $DEV_USER` would silently become root and every path /home//.
+RUN if [ -z "${DEV_USER:-}" ] || [ -z "${DEV_UID:-}" ] || [ -z "${DEV_GID:-}" ]; then \
+        echo "ERROR: base image lacks DEV_USER/DEV_UID/DEV_GID; build it first: make build-base" >&2; exit 1; \
+    fi
+
 ARG IMAGE_LABEL="docker-ubuntu-go"
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -19,40 +23,33 @@ ENV TZ=America/New_York
 
 LABEL stage=$IMAGE_LABEL
 
-RUN sudo apt-get update && sudo apt-get install -y postgresql postgresql-contrib postgresql-client \
+RUN sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql postgresql-contrib postgresql-client \
     && sudo apt-get autoremove -y && sudo apt-get autoclean && sudo apt-get clean \
     && sudo rm -rf /var/lib/apt/lists/* /tmp/* /var/cache/apt
 
 # Named user so Docker loads supplementary groups (sudo, docker).
-USER $USER_NAME
-WORKDIR /home/$USER_NAME
+USER $DEV_USER
+WORKDIR /home/$DEV_USER
 SHELL ["/bin/bash", "-c"]
 
-COPY ./profile/ /home/$USER_NAME/
-COPY ./scripts/ /home/$USER_NAME/scripts
-RUN sudo chown -R $USER_UID:$USER_GID /home/$USER_NAME/
-
-# Non-secret git + SSH host config baked at build time. Operator SSH/GPG/PAT
-# credentials are NOT baked into the image — scripts/entry.sh sets them up at
-# container start from runtime bind-mounts / env (`make run-go`), so the image
-# filesystem stays credential-free and is safe to build anywhere.
-RUN git lfs install \
-    && git config --global user.name "$USER_NAME" \
-    && git config --global user.email "$USER_EMAIL" \
-    && mkdir -p /home/$USER_NAME/.ssh \
-    && ssh-keyscan -H github.com > /home/$USER_NAME/.ssh/known_hosts \
-    && printf 'Host github.com\n\tStrictHostKeyChecking no\n\tIdentityFile /home/%s/.ssh/id_ed25519\n\tIdentityFile /home/%s/.ssh/id_rsa\n\tUpdateHostKeys yes\n' "$USER_NAME" "$USER_NAME" >> /home/$USER_NAME/.ssh/config \
-    && chmod 700 /home/$USER_NAME/.ssh \
-    && chmod 644 /home/$USER_NAME/.ssh/config /home/$USER_NAME/.ssh/known_hosts \
-    && echo -e "\nexport TERM=$TERM" >> /home/$USER_NAME/.bashrc
+# Go settings every process needs (`docker run go go build` too, so ENV, not a
+# profile file): the pinned Go is the toolchain (no silent download of another
+# one from a go.mod `toolchain` line; override per run with GOTOOLCHAIN=auto);
+# `go install` binaries go to ~/go/bin, which survives Go version bumps (mise
+# would otherwise point GOBIN into its per-version install dir). No GOFLAGS:
+# `-mod=mod` (the old profile's) breaks every go.work workspace.
+ENV GOTOOLCHAIN=local \
+    MISE_GO_SET_GOBIN=false \
+    GOBIN="/home/$DEV_USER/go/bin" \
+    PATH="/home/$DEV_USER/go/bin:$PATH"
 
 # Go toolchain + Go dev CLIs + kubebuilder + goreleaser via mise.
 # Installed as a GLOBAL config fragment (~/.config/mise/conf.d/), merged with the base
 # image's global config, so the tools resolve from ANY working directory. A LOCAL
 # ~/.mise.toml is only read when the cwd is under $HOME, so `docker run -w /workspace`
 # would find no go toolchain (scripts/smoke-image.sh runs from /tmp to catch that).
-COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.config/mise/conf.d/go.toml
-RUN mise trust /home/$USER_NAME/.config/mise/conf.d/go.toml && mise install --yes && mise reshim
+COPY --chown=$DEV_UID:$DEV_GID .mise.toml /home/$DEV_USER/.config/mise/conf.d/go.toml
+RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/go.toml" && mise install --yes && mise reshim \
+    && mkdir -p "/home/$DEV_USER/go/bin" "/home/$DEV_USER/go/pkg/mod"
 
-CMD ["/bin/bash"]
-ENTRYPOINT bash -c "source $HOME/scripts/entry.sh && $0 $@"
+# CMD and the exec-form ENTRYPOINT are inherited from base.

@@ -12,25 +12,26 @@ Images publish to **GHCR** (`ghcr.io/andriykalashnykov/...`).
 All workflows go through the Makefile (`make help` lists every target):
 
 ```bash
-make check-env        # Verify docker is installed
-make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a CI smoke step and an `images` paths-filter entry)
+make check-env        # Verify docker is installed; .env/.env.example must parse as .env data and set no secret
+make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts
+make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a CI smoke step and an `images` paths-filter entry)
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
 make smoke-base|smoke-java|smoke-go|smoke-dotnet  # build the image, run every mise tool in it, assert its pinned version
 make smoke-image IMG=... MANIFESTS="..."  # same check on an already-built image (no build; CI uses this)
-make smoke-red        # RED-prove the smoke check on throwaway broken images (needs base+java+dotnet built)
+make smoke-red        # RED-prove the smoke check on throwaway broken images (needs base+java+dotnet built; local only: CI does not run it)
 make ci               # Local CI: lint + actionlint + renovate-validate + smoke-base/java/go/dotnet
-make login            # Log in to GHCR (needs GITHUB_PAT with write:packages)
+make login            # Log in to GHCR (needs GITHUB_PAT with write:packages, shell env)
 make build-base       # Build base; build-java/build-go/build-dotnet depend on this
 make build-java       # Build Java dev image (FROM base)
-make build-go         # Build Go dev image  (FROM base) — credential-free; creds injected at run time
+make build-go         # Build Go dev image  (FROM base)
 make build-dotnet     # Build .NET dev image (FROM base) — supported SDK lines, default = newest
 make check-dotnet-support [MODE=--pr]  # fail when pinned .NET majors differ from Microsoft's supported set (--pr: new GA line only warns)
-make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash (run-go bind-mounts the docker socket and CWD, joins the host docker group via --group-add — DooD)
+make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token (run-go: + docker socket and this checkout at ~/host_launchdir, --group-add docker GID — DooD); every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image), nothing else for run-base/java/dotnet
 make delete-base|delete-java|delete-go|delete-dotnet
 make build-all        # build-base + build-go + build-java + build-dotnet
-make build-push-all   # Build inline caches + images, push base + java + dotnet to GHCR (go is local-only)
-make cleanup          # Remove all images/layers/exited containers/dangling vols + prune buildx
+make build-push-all   # Build inline caches + images, push base + java + dotnet (CI publishes; locally needs ALLOW_LOCAL_PUSH=1)
+make cleanup          # HOST-WIDE: this repo's images, then EVERY <none> image, exited container, non-default bridge network and dangling volume on the host + builder prune -af
 ```
 
 `make lint`/`make ci` are the local quality gates (there is no app source / test suite —
@@ -49,12 +50,26 @@ entrypoint (as `docker exec` / CI `container:` steps do) and builds + runs a con
 app with EVERY pinned SDK (each pinned by a `global.json`, roll-forward disabled),
 offline, requiring one `ok` verdict per SDK; it catches a missing image-level
 `DOTNET_ROOT`, ICU, or an older SDK that is listed but cannot build. It needs Python 3.11+
-(`tomllib`) on the host. `make smoke-red` proves each of those failure modes. Lint tools
+(`tomllib`) on the host. `make smoke-red` (local only: CI does not run it) proves each of those failure modes.
+Its `expect` treats an empty pattern part, or a `leg=` scope whose leg is absent or
+empty, as a harness error, never a free match. Any SKIP makes the summary
+`SMOKE-RED: PASS WITH SKIPS (…)` and exits 3 unless `ALLOW_SKIP=1`; the
+`pi-trivy-secret` case skips unless trivy at `TRIVY_CLI_VERSION` is on PATH, so on a
+box without it run `ALLOW_SKIP=1 make smoke-red` (still reported as PASS WITH SKIPS).
+Besides the image and `pi-*` cases it has 16 shell-layer `s*` cases (s1–s16).
+Lint tools
 run as pinned container images (`HADOLINT_VERSION`/`ACTIONLINT_VERSION`/`RENOVATE_VERSION`
-in the Makefile, tag@digest, `--network none`), so local and CI use the same versions. `make delete-*` / `make cleanup` find images
-by the `LABEL stage=<IMAGE_LABEL>` set in each Dockerfile, so the build-arg `IMAGE_LABEL`
-is load-bearing for cleanup, not cosmetic. The registry is forced to `ghcr.io` with `:=`
-(env-pollution-proof); override per-invocation with `make IMAGE_REGISTRY=...`.
+in the Makefile, tag@digest, `--network none`), so local and CI use the same versions. `make delete-*` / `make cleanup` remove images
+by tag (`--filter=reference=`); the `--filter label=$(IMAGE)` layer step matches nothing
+(see BACKLOG.md), so `IMAGE_LABEL` is currently not load-bearing for cleanup. The registry is forced to `ghcr.io` with `:=`
+(env-pollution-proof); `make -e` / `MAKEFLAGS=e` is refused; override per-invocation on
+the command line only, `make IMAGE_REGISTRY=...` (a `.env` value is refused).
+`MAKEFILES` is refused too (any value, or an `override MAKEFILES` from a loaded
+file): it makes make read environment-named makefiles first. Residual: that code has
+already run when the refusal fires, and a file that `undefine`s `MAKEFILES` is not
+caught. Host requirements: bash ≥ 4 (`scripts/env-load.sh` checks it) and GNU make
+4.3 or newer in practice; the Makefile itself refuses a `.env` on make < 4.2 (no
+`.SHELLSTATUS`).
 
 ## Tool / version management (read TOOLING.md)
 
@@ -66,8 +81,11 @@ Key rules:
 
 - A tool version lives in exactly one place (its `.mise.toml` line, or a `# renovate:`-
   annotated pin: a Dockerfile `ARG`, a Makefile `:=` var, or a workflow `env:` value).
-  Never `latest`, never fetched-at-build-time (exceptions: Docker engine, below, and the
-  dotnet-install script mise fetches for the pinned .NET SDKs — TLS only, no checksum).
+  Never `latest`, never fetched-at-build-time (exceptions: Docker engine, below; the
+  dotnet-install script mise fetches for the pinned .NET SDKs — TLS only, no checksum;
+  the `mise.run` installer script, unpinned, while `MISE_VERSION` is pinned; and
+  `ssh-keyscan github.com`, checked against three pinned SHA256 fingerprints, a
+  mismatch fails the build).
 - Validate a manifest before building: `cd <img> && mise ls --current` resolves every
   tool identifier; `mise install` in an isolated `MISE_DATA_DIR` proves versions install.
 - mise configs MERGE: `base/.mise.toml` installs as the mise GLOBAL config
@@ -99,57 +117,204 @@ Key rules:
   docker-engine (UNPINNED — latest docker-ce from the `get.docker.com` script at
   build time; see TOOLING.md for why it is not pinned).
 
-## Secrets (runtime injection, not baked into the image)
+## Identity and credentials (runtime only, never in an image)
 
-**All four images are credential-free at build time** — base, java, go and dotnet build
-with no host secrets, so any of them can be built anywhere (including CI). base generates
-its own SSH key; java and dotnet reuse the inherited one. The **go** image's operator credentials
-(SSH/GPG/PAT) are injected **at container start** by `go/scripts/entry.sh`, from runtime
-bind-mounts / env supplied by `make run-go` — they never enter the image filesystem:
+**No image carries an identity or a credential.** Every image's git identity is the
+placeholder `user <user@test.com>`, every account is password-locked (`passwd -l`),
+and no build arg carries anything personal (build args: `UBUNTU_VERSION`,
+`IMAGE_LABEL`, `BASE_IMAGE`, `USER_UID`/`USER_GID`/`USER_NAME` only).
+`scripts/check-public-image.sh` enforces it: run by every smoke, and with `--secrets`
+(adds a Trivy secret scan of every layer and the image config) before every local
+push; `--secrets` refuses a trivy that is not the `TRIVY_CLI_VERSION` CI pins. It
+fails on an email (dotless too, in Env/Labels) or token-shaped string (`gh[pousr]_`,
+`github_pat_`, `glpat-`, `AKIA`, `npm_`, `pypi-`, `dckr_pat_`, `xox[baprs]-`, a PEM
+or PGP private-key header) in history/Env/Labels; a variable whose name contains, in
+any case, `TOKEN|PASSWORD|PASSWD|PASSPHRASE|PWD|SECRET|_KEY|APIKEY|AUTH|CREDENTIAL|_PAT`
+or ends in a whole-word `_PASS` (`DB_PASS`, not `BYPASS`), any name in the Makefile's
+`SECRET_VARS`, or an identity variable (`GITHUB_USER`/`GOPRIVATE`/`GONOPROXY`/
+`GONOSUMDB`/`GIT_USER_*`), with a value, quoted or not. `SECRET_VARS` is parsed
+read-only from `../Makefile`: the script exits 2 unless it reads exactly one
+`SECRET_VARS` line, so it needs the repo checkout next to it. `PWD`/`OLDPWD` are
+excluded by exact name (`NAME_EXCLUDE`), and `NAME_ALLOW` entries are
+`FILE|NAME|reason` (`SSH_AUTH_SOCK` only in `/home/<user>/.bashrc`); every exclusion
+is printed with its reason. Also: a non-placeholder `git var` identity, or any non-placeholder
+user.name/email, signingkey/gpgsign/insteadOf/credential, `core.askpass` or
+`http.*.extraheader`/`sslkey`/`cookiefile` config in any git scope as the image user
+OR root, probed from `/tmp` and from a fresh repo under `$HOME` (so `includeIf` is
+evaluated); credential files in `/root` or any `/home/*` (`.netrc`,
+`.git-credentials`, git/gh/kube/aws credentials, docker `config.json` with auths,
+containers `auth.json`, helm registry `config.json`, terraform
+`credentials.tfrc.json`, `.vault-token`, cargo credentials, `.npmrc` token,
+`.pypirc`, Maven/NuGet/Gradle passwords, a `GOPRIVATE` in `~/.config/go/env`, gnupg
+private keys, anything in `.ssh` but config/known_hosts/*.pub) and `/etc/ssh` host
+keys; an email, token shape or credential assignment in the CONTENTS of small config
+files (`find -maxdepth 4` from `/root`, `/home`, `/etc/skel`, `/etc/profile.d` — at
+most three levels below a home, e.g. `~/.config/go/env` — minus toolchain/cache trees
+and the shipped `scripts/`; plus `/etc/environment`, `/etc/gitconfig`; it prints how
+many files it scanned in all, in `/root` + `/home` and in `/etc`, and fails when the
+homes contribute fewer than `CONTENT_HOME_MIN=8`); a PEM or PGP private key in a
+small text file under `/etc`, `/root` or `/home` (the ssl-cert snakeoil key is
+allowed only at its exact path while `ssl-cert` is installed); an unlocked
+`/etc/shadow` account; or a bare run whose commit is not unsigned-placeholder.
+`make smoke-red` has a failing `pi-*` case (37, plus the `pi-healthy` and
+`pi-env-pwd-ok` pass controls) for 11 of check-public-image.sh's 23 `bad` sites —
+every content check; the real Trivy `--secrets` case runs only with the CI-pinned
+trivy on PATH (else it is a SKIP); the probe-did-not-run guards (including the
+homes floor), the bare-run commit checks (COMMIT/IDENT/GPGSIGN), the
+trivy-missing/unreadable-pin preconditions and the `SECRET_VARS` parse (exit 2) have
+no case.
 
-| Credential | Runtime source (mounted/passed by `make run-go`) | In-container target | Absent → |
-|-----------|--------|--------|----------|
-| SSH key | `~/.ssh/id_rsa{,.pub}` → `/run/host-ssh/` (ro bind) | `~/.ssh/id_rsa{,.pub}` + `authorized_keys` | a fresh per-container key is generated |
-| GPG key | `$GPG_SECRET_KEY_FILE` + `$GPG_OWNERTRUST_FILE` → `/run/host-gpg/` (ro bind) | imported into `~/.gnupg` | GPG import skipped |
-| GPG passphrase | `$GPG_PASSPHRASE` (`-e`, value from env) | used for the import | GPG import skipped |
-| GitHub PAT | `$GITHUB_PAT` (`-e`, value from env) | `~/.netrc` (0600) | `.netrc` not written |
+Identity and credentials are applied at container start by
+`base/scripts/setup-credentials.sh` (a child of `entry.sh`, so no umask/var leak),
+from inputs `make run-*` provides (one `run-image` define for every image):
 
-The Makefile builds the `GO_RUN_CREDS` mount/env list conditionally (`$(wildcard ...)` +
-`-e VAR` name-only, so secret VALUES never touch argv). Because the go image no longer
-contains operator credentials it is now safe to build/share, but it stays **local-only by
-policy** (a personal dev container, not part of the published base + java + dotnet set): CI builds and
-smoke-tests go but never pushes it, **`make push-go` is blocked unless `ALLOW_GO_PUSH=1`**,
-and `build-push-all` excludes it.
+| Input | How `run-*` passes it | Gate |
+|-------|-----------------------|------|
+| `GIT_USER_NAME`/`GIT_USER_EMAIL`/`GITHUB_USER` | `-e VAR` by NAME (exported make vars; values never pasted into the recipe) | each only when non-empty; defaults from host `git config --global` / `gh config get` |
+| `GOPRIVATE` | `-e GOPRIVATE` by NAME | `run-go` only, when non-empty; default `github.com/$GITHUB_USER` |
+| `GITHUB_PAT` | 0644 file in a 0700 tmpfs dir → `/run/secrets/github_pat` (ro); git credential helper reads it on demand | if exported; else `gh auth token` only with `TRUST_CONTAINER=1` |
+| `GPG_PASSPHRASE`, `USER_PWD`, `ROOT_PWD` | same file mechanism (`gpg_passphrase`, `user_password`, `root_password`) | if exported |
+| host ssh-agent | `$SSH_AUTH_SOCK` → `/run/host-ssh-agent.sock` | `TRUST_CONTAINER=1` |
+| `~/.ssh/id_{ed25519,ecdsa,rsa}[.pub]` | ro mounts at `/run/host-ssh/` (`$(wildcard)`-guarded), copied to tmpfs | `TRUST_CONTAINER=1` |
+| host gpg-agent | extra socket → `/run/host-gpg-agent.sock` + exported public key of `GPG_SIGNING_KEY` | `TRUST_CONTAINER=1`; signing on only after a real test signature (`--pinentry-mode error` is refused on the extra socket, so the test may prompt on the host; 60 s timeout) |
+| runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid from `docker image inspect`) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
+| `GPG_SECRET_KEY_FILE`/`GPG_OWNERTRUST_FILE` | ro mounts at `/run/host-gpg/`; passphrase preset; test-sign with `--pinentry-mode error` | if set (the setting is the opt-in) |
+| `SIGN_COMMITS=1` | literal `-e SIGN_COMMITS=1` (only for exactly `1`) | SSH-signs (`gpg.format=ssh`) with the throwaway key and prints its public key; only in the last arm of the signing chain (no forwarded agent, no key file) and only when SSH uses the throwaway key and the identity is real; idea-round chose SSH over a generated GPG key (no agent, no expiry; a GitHub *signing* key grants no repo access) |
+
+Runtime state lives at the fixed path `RT=/run/docker-ubuntu`, a tmpfs that
+`make run-*` mounts, private to this container unless you share it: a shared tmpfs
+volume, `--pid=container:` (same uid) and `--volumes-from` (which also carries
+`/run/secrets/*`) all expose it; each needs docker access, which is root on the host
+anyway. It holds `ssh/`, `gnupg/`, `gitconfig`. Nothing is written to
+`/dev/shm`, so `--ipc=host` or a shared IPC namespace changes nothing. setup first
+deletes `~/.gitconfig.d/runtime` and `~/.gitconfig.d/identity`, then applies ONE gate:
+`RT` is not a symlink, is a mountpoint, is a tmpfs, is owned by the image user and is
+mode 700 (`ssh/` and `gnupg/` re-verified: real dirs, ours). On failure (bare run,
+Docker's default 1777 `--tmpfs`, another uid) it writes only `GIT_USER_NAME`/
+`GIT_USER_EMAIL` to `~/.gitconfig.d/identity` (owner decision: identity only, no
+secrets) and prints the exact `--tmpfs` flag, but only when an input was offered and
+dropped (a secret file, a mounted key, a forwarded agent socket, `SIGN_COMMITS=1` or
+`GPG_SIGNING_KEY`): a plain bare `docker run IMG cmd` is silent on stderr. The gate's
+mountpoint and tmpfs-type arms each have a refuse leg (a dir baked into an image
+layer; a named local volume on the docker data-root filesystem, e.g. ext4). With the gate passed, identity and
+everything else go into `RT/gitconfig`, and `~/.gitconfig.d/runtime` (an include of
+it) is written only then. `.gitconfig` includes `~/.gitconfig.d/image`, `identity`,
+`runtime`, in that order. Readers use the static `RT` paths with ownership checks:
+`GNUPGHOME` is exported by `entry.sh` and `.bashrc` only when `RT` and `RT/gnupg` are
+ours and not symlinks (NOT an image ENV, which broke gpg under `-u 0`/`--entrypoint`);
+`.bashrc` `ssh-add`s only key files we own; `.ssh/config` names static `IdentityFile
+/run/docker-ubuntu/ssh/id_*`. The GPG arms set `gpg.program` to
+`~/scripts/gpg-rt` (gpg pinned to `RT/gnupg`), so `docker exec … bash -c 'git commit'`
+(IDEs, scripts) signs too; called by another uid (e.g. `docker exec -u 0`), gpg-rt
+says to run git as the image user. The throwaway SSH key is regenerated on every
+setup run (a restart means a new key). Smoke legs: gpg-exec-sign,
+ssh-exec-sign-rerun-restart, bare-identity-only, bare-noinput-silent,
+refuse-tmpfs-foreign-uid/default-1777, refuse-rt-volume, refuse-rt-layer-dir,
+ipc-peers, volumes-from-home. Exception: a runtime password's hash is
+written to `/etc/shadow` in the container layer. `TRUST_CONTAINER`
+is off by default because forwarded agents let ANY container process use the keys
+(measured: ssh-add -D emptied a host agent; the gpg extra socket decrypts).
+
+Secrets come from the shell env only: make itself `$(error)`s when a `SECRET_VARS`
+value (`GITHUB_PAT`, `GPG_PASSPHRASE`, `USER_PWD`, `ROOT_PWD`, `GH_TOKEN`,
+`GITHUB_TOKEN`) has `$(origin)` `file`, `override` or `command line`. `.env` is never
+included as make code: `scripts/env-load.sh` validates every line against `ENV_SPEC`
+(`KEY:class`) and prints nothing unless the whole file is valid. Grammar: `KEY=VALUE`,
+`KEY="…"`, `KEY='…'`, blank lines, `#` comments; refused: an `export` prefix, spaces
+around `=`, a duplicate key, control characters, NUL, a BOM. Value classes: `uint`,
+`user`, `login`, `one`, `goprivate`, `text`. Refusal classes: `secret` (`SECRET_VARS`),
+`shell` (`TRUST_CONTAINER`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE`,
+`ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH`), `cmdline` (`IMAGE_REGISTRY`, `REGISTRY_OWNER`);
+any other key is refused. `check-env` runs the loader over `.env.example` and `.env`
+(the repo's own, not the caller's cwd) and greps both for secrets with a pattern
+derived from `SECRET_VARS`. Every `run-*` first runs `check-host-paths`: it refuses a
+space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
+`GPG_OWNERTRUST_FILE` always, and in `SSH_AUTH_SOCK`, `HOST_GPG_AGENT_SOCK` and
+`HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
+the pattern unexpanded), printing the variable names only. `scripts/check-env-test.sh`
+(in `make lint`, 85 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
+`check-host-paths`, the derived grep), precedence and `make help` with a `.env`
+present.
+`make login` needs `GITHUB_PAT` (no gh fallback: that token lacks write:packages and
+would replace a working GHCR credential).
+
+Precedence: command line > shell env (an empty export counts) > `.env` > default. A
+`.env` value is assigned only when the variable's `$(origin)` is undefined or default;
+environment values are made simple variables via `$(value)`, byte-exact. `RUN_EXPORTS`
+is resolved into simple variables BEFORE `export`: an exported recursive `$(shell …)`
+variable is re-expanded inside every later `$(shell)` and recursed forever (measured
+hang). `unexport BASH_ENV ENV CDPATH` covers recipes always and `$(shell)` only on
+GNU make ≥ 4.4.
+
+**Publishing is CI-only.** `push-base|java|dotnet` and every `*-inline-cache` target
+start with `check-local-push` (needs `ALLOW_LOCAL_PUSH=1` from the command line or
+shell; a `.env` value is refused, as are `IMAGE_REGISTRY`/`REGISTRY_OWNER` there,
+refused by the .env loader at parse time), log in, and run `check-public-image.sh --secrets`
+before `docker push`. go is local-only: `push-go` starts with `check-go-push`
+(`ALLOW_GO_PUSH=1`) before it logs in.
+
+## Profiles and the layer rule
+
+`base/profile/` is the shared profile, `COPY --chown`'d into the image user's home:
+`.bashrc` (Ubuntu skel + interactive-only additions: `mise activate`, kubectl
+completion, vivid colors, one ssh-agent per container that never writes to a
+forwarded host agent, then `~/.bashrc.d/*.sh`), `.bash_aliases` (GNU `ls` flags),
+`.gitconfig` (placeholder identity, aliases, includes `~/.gitconfig.d/image`,
+`~/.gitconfig.d/identity` and `~/.gitconfig.d/runtime`, the last an include of
+`/run/docker-ubuntu/gitconfig`), `.gitignore_global` (editor/OS junk
+only), `.ssh/config`, `.stCommitMsg` (ships, but unused: `commit.template` is
+commented out in `.gitconfig`). A variant's `profile/` ADDS `.bashrc.d/<img>.sh` /
+`.gitconfig.d/image` / tool config files; it must not replace `.bashrc`.
+
+Each setting lives in exactly one layer: image `ENV` (anything `docker run IMG cmd`
+needs: `GOTOOLCHAIN=local`, `GOBIN`+PATH, `DOTNET_ROOT`, `~/.dotnet/tools` on PATH;
+never a path only the entrypoint creates), tool config files (gitconfig, `gradle.properties`), `.bashrc` after the
+interactive `return` (humans only), runtime (`setup-credentials.sh`: per person, per
+run, secrets), build (installs only). `scripts/smoke-image.sh` checks each layer: a
+non-interactive shell prints nothing, `-ic`/`-lic` have `MISE_SHELL` (an image ENV
+cannot fake it), umask 0022, quoting survives, `-u 0`/`-u 4242` still run the
+command, gpg works as root and without the entrypoint, global excludes load but do not hide `vendor/github.com`, plus per-language
+values (go env + a `go.work` build; gradle.properties; dotnet completion + PATH).
+No `GOFLAGS`: `-mod=mod` breaks every go.work workspace.
+
+A new image (rust, node, …) gets all of this by building `FROM` base; it adds only
+its `.mise.toml`, Dockerfile (with the `DEV_*` guard), optional `profile/`, and its
+Makefile/CI wiring (`check-image-wiring` fails until that is complete).
 
 ## Architecture
 
 Four independent build contexts, one per image, layered by `FROM`:
 
-```
+```text
 ubuntu:26.04 (UBUNTU_VERSION)
   └─ base/   → docker-ubuntu-base   (apt dev tools, Docker-in-Docker, mise + base toolchain)
        ├─ java/ → docker-ubuntu-java (Java 25 LTS / Maven / Gradle via mise)
-       ├─ go/   → docker-ubuntu-go   (Go toolchain & CLIs via mise, pinned in go/.mise.toml, kubebuilder, GPG, PostgreSQL)
+       ├─ go/   → docker-ubuntu-go   (Go toolchain & CLIs via mise, pinned in go/.mise.toml, kubebuilder, goreleaser, PostgreSQL)
        └─ dotnet/ → docker-ubuntu-dotnet (supported .NET SDK lines via mise, pinned in dotnet/.mise.toml, libicu78)
 ```
 
-Each `<context>/` directory holds a `Dockerfile` and a pinned `.mise.toml`; base and go
-also hold a small `scripts/` dir (java and dotnet use the `entry.sh` inherited from base).
-`entry.sh` activates mise at container start; the **go** `entry.sh` also
-runs `generate-ssh-keys.sh` / `generate-gpg-keys.sh` then, setting up credentials from
-runtime bind-mounts (`/run/host-ssh`, `/run/host-gpg`) + env — nothing is baked into the
-image. The old `install-*.sh` tool-fetch scripts were removed when mise took over.
+Each `<context>/` directory holds a `Dockerfile` and a pinned `.mise.toml`; base also
+holds `scripts/` (`entry.sh`, `setup-credentials.sh`, `gpg-rt`) and `profile/`, inherited by every
+variant; java and dotnet add a small `profile/`. The ENTRYPOINT (exec form, declared
+once in base) sources `/home/$DEV_USER/scripts/entry.sh` by absolute path and only
+when running as `DEV_UID`, then `exec "$@"` unconditionally, so `-u 0` or an
+arbitrary uid still runs the command.
 
 ### Cross-cutting build mechanics
 
-- **Named USER (load-bearing)**: all four Dockerfiles use `USER $USER_NAME` (not numeric
-  `1000:1000`). Numeric USER does NOT load supplementary groups, so passwordless `sudo`
+- **Named USER (load-bearing)**: base uses `USER $USER_NAME`, the variants `USER
+  $DEV_USER` (base records `ENV DEV_USER/DEV_UID/DEV_GID`; each variant's first `RUN`
+  fails the build when they are empty, i.e. on an older or foreign base), never numeric
+  `1000:1000`. Numeric USER does NOT load supplementary groups, so passwordless `sudo`
   (group `sudo`) and docker-socket access (group `docker`) would silently break in the
   java/go/dotnet builds. Keep it as the name.
-- **Base-image coupling**: `java/Dockerfile`, `go/Dockerfile` and `dotnet/Dockerfile` hardcode
-  `FROM ghcr.io/andriykalashnykov/docker-ubuntu-base:$UBUNTU_VERSION`. The Makefile's
-  `build-java`/`build-go`/`build-dotnet` depend on `build-base` to produce that tag locally; otherwise
-  they pull the published base from GHCR.
+- **Base-image coupling**: the variant Dockerfiles take `ARG BASE_IMAGE` with NO owner
+  default (`FROM ${BASE_IMAGE}:${UBUNTU_VERSION}`); the Makefile and CI pass
+  `<registry>/<REGISTRY_OWNER>/docker-ubuntu-base`, REGISTRY_OWNER derived from the
+  `origin` remote (`check-registry` validates it), so a fork builds on its own base.
+  `build-java`/`build-go`/`build-dotnet` depend on `build-base`. No Dockerfile carries a
+  `# syntax=` line: with it, BuildKit resolved a FROM tag that existed both locally and
+  remotely from the REGISTRY (measured), building a variant on the published base.
 - **Version pins**: only these live outside mise, each `# renovate:`-annotated:
   `UBUNTU_VERSION` (Makefile, passed `--build-arg`), `MISE_VERSION` (base Dockerfile
   `ARG`), the host-side lint images `HADOLINT_VERSION`/`ACTIONLINT_VERSION`/
@@ -166,27 +331,30 @@ image. The old `install-*.sh` tool-fetch scripts were removed when mise took ove
 `.github/workflows/main.yml` (`name: CI`) builds, smoke-tests, scans, signs and
 **publishes base + java + dotnet to GHCR**; go is built, smoke-tested and secret-scanned but never
 pushed. Jobs: `changes` (dorny/paths-filter: `images` =
-base/java/go/dotnet/scripts/Makefile/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml,
+base/java/go/dotnet/scripts/Makefile/.env.example/.gitignore/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml,
 `dotnet` = dotnet/**, scripts/check-dotnet-support.sh, Makefile, main.yml;
 `config` = renovate.json/Makefile/workflows; changes outside these paths (docs, LICENSE,
 …) skip every image/config gate; the secret scan always runs) → `static-check`
 (`make lint`, incl. the offline check-dotnet-support fixture tests; Trivy fs vuln scan), `secrets` (Trivy fs secret scan of the whole tree,
 all severities, NO path filter; `trivy.yaml` → `trivy-secret.yaml` disables Trivy's
 builtin `markdown` allow rule so *.md files are scanned too) and `config-check`
-(`make actionlint` + `make renovate-validate`) → `build` (build base+java → smoke →
-Trivy image scans → GHCR login → push (every non-PR event: main pushes and tags) → cosign keyless signing by digest → SBOM
+(`make actionlint` + `make renovate-validate`; needs only `changes` and gates only
+`ci-pass`) → `build` (needs `changes`, `static-check` AND `secrets`, by owner
+decision: nothing builds or publishes while the repo secret scan is red; build
+base+java → smoke → Trivy image scans, with `TRIVY_IMAGE_CONFIG_SCANNERS: secret`
+so the image config is scanned too → GHCR login → push (every non-PR event: main pushes and tags) → cosign keyless signing by digest → SBOM
 (base) → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live index; a new GA
 line only warns; placed here so an index outage stops only dotnet/go, never the base/java
 publish) → build dotnet → smoke dotnet → Trivy scan dotnet → push dotnet (non-PR) →
 cosign-sign dotnet (no SBOM, as java) → build go → smoke go → Trivy secret scan of go →
-disk usage) → `ci-pass` aggregator (the single required check). dotnet and go run after
+disk usage) → `ci-pass` aggregator (the single required check; needs all five jobs). dotnet and go run after
 the base/java publish so a dotnet- or go-only failure turns the job red without blocking
 that publish. `.github/workflows/dotnet-support.yml` runs `make check-dotnet-support`
 (strict) weekly (cron) and on `workflow_dispatch`; red means a .NET line must be added
 or dropped in `dotnet/.mise.toml`. The GHCR login comes after the
 base/java scans so those scanners never run with registry credentials on disk; the job
-token (packages: write, id-token: write) is still in-process for the whole job (see the
-backlog). `trivy-secret.yaml` also holds the image-only false-positive allows (Maven's
+token (packages: write, id-token: write) is still in-process for the whole job (see
+BACKLOG.md). `trivy-secret.yaml` also holds the image-only false-positive allows (Maven's
 stock settings.xml, Go stdlib test keys, the Go module cache, the ssl-cert snakeoil
 key). Trivy's CLI is pinned by `TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker
 layer cache on purpose: apt and get.docker.com are unpinned, so a replayed layer would
@@ -220,51 +388,4 @@ agent's prompt.
 
 ## Improvement Backlog
 
-- **Multi-arch (arm64)** — PREPARED but intentionally DISABLED; builds are `linux/amd64`
-  only for now (see the commented scaffold near `build-base` in the Makefile). All
-  asset-level blockers are cleared and a `linux/arm64` **base** build was confirmed to
-  succeed (the hard part: full apt list + entire mise toolchain): gcloud (the one
-  hardcoded `x86_64` asset) and cloud-sql-proxy were removed, the amd64-only `rar` package
-  was swapped for `unrar` (arm64-available; extraction kept, proprietary creation dropped),
-  and every mise-pinned tool has verified arm64 builds; `mise.run`, `get.docker.com`, and
-  apt are already arch-aware. java/go/dotnet add only arch-clean layers but are not individually
-  arm64-proven. To enable later: convert the build to `docker buildx --platform
-  linux/amd64,linux/arm64 --push` (Makefile + CI) with multi-arch cosign/SBOM and a
-  QEMU/native-arm-runner choice.
-- **Publish go from CI** — now *unblocked* (the go image is credential-free; see "Secrets"
-  above). Still local-only by policy; CI already builds, smoke-tests and secret-scans go,
-  so enabling CI publish would only require adding go to the push/sign steps — no
-  secret-surface decision remains.
-- **Split publish into its own job** — the `build` job currently holds `packages: write`
-  + `id-token: write` for every step, including the Trivy scans and the go build. Move
-  push/sign/SBOM to a `publish` job (needs: build; images handed over by digest or
-  artifact) that alone gets those permissions; `build` gets `contents: read`.
-- **java + dotnet image SBOM** — `main.yml` generates `sbom-base.spdx.json` for the base
-  image only; the **java** and **dotnet** images are published + cosign-signed identically
-  but get **no SBOM**. Close the asymmetry by mirroring the `Generate SBOM (base)` step
-  for both image refs. This
-  is an image-hardening change — apply via `/ship-it harden`, not the default pipeline.
-- **Scope `make delete-*` layer cleanup to this repo's own builds** — the `--filter
-  label=$(IMAGE)` there filters on a label KEY that never exists, so the "remove image
-  layers" step matches nothing. `label=stage=…` is NOT a safe fix: the label is
-  inherited, so it would also force-delete untagged images a user built FROM base
-  (measured). Record the built image id (`docker build --iidfile`) and remove only that.
-- **Shell-form `ENTRYPOINT` in every image** (`bash -c "… $0 $@"`, DL3025-ignored)
-  mangles complex multi-word `docker run … <cmd>` invocations (measured on base, java and
-  dotnet: `docker run IMG bash -c '…'` fails with `-c: option requires an argument`);
-  `make run-*` (bare `bash`) is unaffected. Latent ergonomics wart, not a bug.
-- **.NET SDK library CVEs are not gated** — the dotnet Trivy image scan is `vuln-type: os`
-  like base/java; a `--pkg-types library` scan found 61 `dotnet-core` targets under
-  `dotnet-root` (incl. a fixable HIGH in a 10.0.405 SDK tool whose fix needs a newer SDK
-  than Microsoft has shipped). Add an advisory library scan (`exit-code: '0'`, report
-  uploaded); gating it would go red with nothing actionable.
-- **Variant builds ignore `USER_NAME`/`USER_UID`/`USER_GID` overrides** — the Makefile
-  forwards them to base only; java/go/dotnet then `USER user` against a base built with
-  another name. Forward the `USER_*` build args in all three variant build targets.
-- **Per-image registry** — the image list is hand-edited in ~8 homes (Makefile vars and
-  smoke/build/push/delete targets, `build-all`/`build-push-all`/`cleanup`, `.PHONY`,
-  `main.yml` build steps + paths filter, `smoke-red-test.sh`, the docs). Adding dotnet
-  missed half of them on the first pass. Replace with `IMAGES := base java go dotnet` plus
-  per-image manifest lists, CI calling `make smoke-<img>`.
-- **`cleanup-runs.yml` prunes across all workflows**, not per workflow: a quiet weekly
-  workflow (`dotnet-support.yml`) can lose its run history. Keep the newest N per workflow.
+See [BACKLOG.md](./BACKLOG.md) (task state; read it when you pick up work).

@@ -3,12 +3,18 @@
 # renovate: datasource=docker depName=ubuntu versioning=ubuntu
 ARG UBUNTU_VERSION="26.04"
 
-FROM ghcr.io/andriykalashnykov/docker-ubuntu-base:$UBUNTU_VERSION
+# The base image to build on, WITHOUT an owner default: the Makefile and CI pass
+# <registry>/<owner>/docker-ubuntu-base, so a fork builds on its own base, never
+# silently on upstream's. A bare `docker build` without it fails loudly.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}:${UBUNTU_VERSION}
 
-ARG USER_UID="1000"
-ARG USER_GID="1000"
-ARG USER_NAME="user"
-ARG USER_EMAIL="user@test.com"
+# Fail fast on a base that does not record the image user (an older or foreign
+# base): `USER $DEV_USER` would silently become root and every path /home//.
+RUN if [ -z "${DEV_USER:-}" ] || [ -z "${DEV_UID:-}" ] || [ -z "${DEV_GID:-}" ]; then \
+        echo "ERROR: base image lacks DEV_USER/DEV_UID/DEV_GID; build it first: make build-base" >&2; exit 1; \
+    fi
+
 ARG IMAGE_LABEL="docker-ubuntu-java"
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -18,28 +24,23 @@ ENV TZ=America/New_York
 LABEL stage=$IMAGE_LABEL
 
 # Named user so Docker loads supplementary groups (sudo, docker).
-USER $USER_NAME
+USER $DEV_USER
 SHELL ["/bin/bash", "-c"]
-WORKDIR /home/$USER_NAME
+WORKDIR /home/$DEV_USER
 
-# git config + github known_hosts/ssh config. No private key is baked — the
-# IdentityFile is generated per-container at runtime (base scripts/entry.sh) or
-# mounted by the operator.
-RUN git config --global user.name $USER_NAME \
-    && git config --global user.email $USER_EMAIL \
-    && mkdir -p /home/$USER_NAME/.ssh \
-    && ssh-keyscan -H github.com > /home/$USER_NAME/.ssh/known_hosts \
-    && printf 'Host github.com\n\tStrictHostKeyChecking no\n\tIdentityFile /home/%s/.ssh/id_rsa\n\tUpdateHostKeys yes\n' "$USER_NAME" >> /home/$USER_NAME/.ssh/config \
-    && chmod 700 /home/$USER_NAME/.ssh \
-    && chmod 644 /home/$USER_NAME/.ssh/config /home/$USER_NAME/.ssh/known_hosts
+# Per-image profile drop-ins (Gradle defaults); the shared profile, git/SSH config
+# and runtime credentials come from base.
+COPY --chown=$DEV_UID:$DEV_GID ./profile/ /home/$DEV_USER/
+# Modes independent of the builder's umask; ~/.m2 pre-created as the user, so a named
+# volume mounted there starts out user-owned (Docker copies the image dir's owner).
+RUN chmod -R go-w "/home/$DEV_USER/.gradle" && mkdir -p "/home/$DEV_USER/.m2/repository"
 
 # JVM stack (java/maven/gradle) via mise — replaces SDKMAN.
 # Installed as a GLOBAL config fragment (~/.config/mise/conf.d/), merged with the base
 # image's global config, so the tools resolve from ANY working directory. A LOCAL
 # ~/.mise.toml is only read when the cwd is under $HOME, so `docker run -w /workspace`
 # would find no java toolchain (scripts/smoke-image.sh runs from /tmp to catch that).
-COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.config/mise/conf.d/java.toml
-RUN mise trust /home/$USER_NAME/.config/mise/conf.d/java.toml && mise install --yes && mise reshim
+COPY --chown=$DEV_UID:$DEV_GID .mise.toml /home/$DEV_USER/.config/mise/conf.d/java.toml
+RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/java.toml" && mise install --yes && mise reshim
 
-CMD ["/bin/bash"]
-ENTRYPOINT bash -c "source $HOME/scripts/entry.sh && $0 $@"
+# CMD and the exec-form ENTRYPOINT are inherited from base.

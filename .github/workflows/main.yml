@@ -59,6 +59,10 @@ jobs:
               - 'dotnet/**'
               - 'scripts/**'
               - 'Makefile'
+              # check-env (in make lint) refuses secrets here; a PR touching only these
+              # must still run static-check.
+              - '.env.example'
+              - '.gitignore'
               - '.hadolint.yaml'
               - '.trivyignore*'
               - 'trivy.y*ml'
@@ -147,7 +151,9 @@ jobs:
         run: make renovate-validate
 
   build:
-    needs: [changes, static-check]
+    # secrets: owner decision — no image publishes while the repo secret scan is red
+    # (a failed secrets job makes !failure() false, so build is skipped).
+    needs: [changes, static-check, secrets]
     if: |
       !failure() && !cancelled() &&
       needs.changes.outputs.images == 'true'
@@ -187,6 +193,7 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             -t "${BASE}:${UBUNTU_VERSION}" ./base
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${BASE}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
 
@@ -199,6 +206,11 @@ jobs:
           make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml java/.mise.toml"
 
       - name: Trivy image scan (base)
+        # The pinned trivy-action (v0.36.0) has no image-config-scanners input, so the
+        # CLI flag is set through its environment variable: scan the image CONFIG
+        # (Env, history, labels) for secrets too, not only the layer files.
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_CLI_VERSION }}
@@ -216,6 +228,11 @@ jobs:
           exit-code: '1'
 
       - name: Trivy image scan (java)
+        # The pinned trivy-action (v0.36.0) has no image-config-scanners input, so the
+        # CLI flag is set through its environment variable: scan the image CONFIG
+        # (Env, history, labels) for secrets too, not only the layer files.
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_CLI_VERSION }}
@@ -296,6 +313,7 @@ jobs:
       - name: Build dotnet image
         run: |
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
 
@@ -303,6 +321,11 @@ jobs:
         run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml dotnet/.mise.toml"
 
       - name: Trivy image scan (dotnet)
+        # The pinned trivy-action (v0.36.0) has no image-config-scanners input, so the
+        # CLI flag is set through its environment variable: scan the image CONFIG
+        # (Env, history, labels) for secrets too, not only the layer files.
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_CLI_VERSION }}
@@ -350,12 +373,18 @@ jobs:
       - name: Build go image
         run: |
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" ./go
 
       - name: Smoke-test tools in go
         run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml go/.mise.toml"
 
       - name: Trivy image scan (go, secrets)
+        # The pinned trivy-action (v0.36.0) has no image-config-scanners input, so the
+        # CLI flag is set through its environment variable: scan the image CONFIG
+        # (Env, history, labels) for secrets too, not only the layer files.
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_CLI_VERSION }}

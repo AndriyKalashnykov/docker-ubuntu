@@ -1,0 +1,51 @@
+# Shared git config (base/profile; every image). Identity, signing and the
+# HTTPS->SSH rewrite are NOT here: scripts/setup-credentials.sh sets them at container start
+# from runtime config (GIT_USER_NAME/GIT_USER_EMAIL, a mounted GPG key, a mounted
+# SSH key), so the published images carry only a placeholder identity.
+[user]
+	name = user
+	email = user@test.com
+[filter "lfs"]
+	clean = git-lfs clean -- %f
+	smudge = git-lfs smudge -- %f
+	process = git-lfs filter-process
+	required = true
+[alias]
+	c = "!git add -A && git commit -s -m \"$@\""
+	p = !git push origin $(git rev-parse --abbrev-ref HEAD)
+	cmp = "!f() { git add -A && git commit -s -m \"$@\" && git push; }; f"
+	changes = diff --name-status -r
+	diffstat = diff --stat -r
+	sortdiff = !sh -c 'git diff "$@" | grep "^[+-]" | sort --key=1.2 | uniq -u -s1'
+	llog = log --date=local
+	lg = log --graph --pretty=format:'%Cred%h%Creset -%C(yellow)%d%Creset %s %Cgreen(%cr) %C(bold blue)<%an>%Creset' --abbrev-commit --date=relative
+	new = !sh -c 'git log $1@{1}..$1@{0} "$@"'
+	whatis = show -s --pretty='tformat:%h (%s, %ad)' --date=short
+	undo = reset --soft HEAD^
+	prune-all = !git remote | xargs -n 1 git remote prune
+[core]
+	excludesfile = ~/.gitignore_global
+	autocrlf = input
+	editor = vim
+[commit]
+	# template = ~/.stCommitMsg
+[pull]
+	rebase = false
+[gpg]
+	program = gpg
+[init]
+	defaultBranch = main
+# Per-image additions (go/java/dotnet/... profile/.gitconfig.d/image), then what
+# scripts/setup-credentials.sh writes at container start. Later includes win; a
+# missing file is ignored by git. Neither file exists in an image.
+[include]
+	path = ~/.gitconfig.d/image
+	# Identity only (GIT_USER_NAME/GIT_USER_EMAIL), written when the private
+	# /run/docker-ubuntu tmpfs is NOT mounted (a bare `docker run`).
+	path = ~/.gitconfig.d/identity
+	# Written only after setup verified /run/docker-ubuntu (a tmpfs mountpoint,
+	# ours, mode 0700); it holds nothing but an include of
+	# /run/docker-ubuntu/gitconfig (identity, signing, insteadOf, credential
+	# helper), which `docker commit` never captures. Deleted at every start
+	# before that check, so a stale pointer never survives a failed gate.
+	path = ~/.gitconfig.d/runtime

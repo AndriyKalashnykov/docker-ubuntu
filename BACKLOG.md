@@ -24,15 +24,24 @@ a change must follow. Remove an item in the change that completes it.
   reason is that go is never published). Decide first: remove the key (and prove PostgreSQL still
   starts) or accept and document it; only then add go to the push/sign steps. Still
   local-only by policy; CI already builds, smoke-tests and secret-scans go.
-- **Split publish into its own job** — the `build` job currently holds `packages: write`
-  plus `id-token: write` for every step, including the Trivy scans and the go build. Move
-  push/sign/SBOM to a `publish` job (needs: build; images handed over by digest or
-  artifact) that alone gets those permissions; `build` gets `contents: read`.
-- **java + dotnet image SBOM** — `main.yml` generates `sbom-base.spdx.json` for the base
-  image only; the **java** and **dotnet** images are published + cosign-signed identically
-  but get **no SBOM**. Close the asymmetry by mirroring the `Generate SBOM (base)` step
-  for both image refs. This
-  is an image-hardening change — apply via `/ship-it harden`, not the default pipeline.
+- **Publish runs still hold write rights for the whole job** — PR runs now build with a
+  `contents: read` token (`build-pr` in `main.yml`), but on a push the single `build`
+  job of `build-images.yml` (called by `build-publish`) holds `packages: write` plus
+  `id-token: write` for every step, including the Trivy scans and the dotnet/go builds.
+  The remaining fix is a separate publish job that alone gets those permissions, with
+  the images handed over from a `contents: read` build job. Deferred: handing over by
+  artifact means `docker save` of the three published images (about 2.25 GB), a
+  publish job after the whole build breaks the rule that a dotnet- or go-only failure
+  never blocks the base/java publish, and the decisive path (push + sign from the
+  handed-over images) cannot run before merge.
+- **In-image SBOM via `docker build --sbom=true`** — the SBOMs are workflow artifacts
+  today (90-day retention, unsigned). A BuildKit SBOM is stored as a child of the image
+  index, so the existing cosign signature of the index covers it, it is subject to no
+  Rekor size limit, and it never expires. Not `cosign attest`: a keyless attestation is
+  uploaded to the public Rekor log, which rejects large entries, and the base SBOM is
+  about 24.5 MB. Done when: a local build shows the SBOM child in the index, `cosign
+  verify` still passes on the index, and the artifact SBOM steps in `build-images.yml`
+  are removed.
 - **Scope `make delete-*` layer cleanup to this repo's own builds** — the `--filter
   label=$(IMAGE)` there filters on a label KEY that never exists, so the "remove image
   layers" step matches nothing. `label=stage=…` is NOT a safe fix: the label is
@@ -45,8 +54,8 @@ a change must follow. Remove an item in the change that completes it.
   leave the rest of the host alone.
 - **`make smoke-red` does not run in CI** — no workflow calls it (it needs base, java
   and dotnet built), so a change that blinds a smoke or `check-public-image.sh` check
-  stays green until someone runs it by hand. Wire it into the `build` job after the
-  dotnet smoke, or a job of its own.
+  stays green until someone runs it by hand. Wire it into the `build` job of
+  `build-images.yml` after the dotnet smoke, or a job of its own.
 - **.NET SDK library CVEs are not gated** — the dotnet Trivy image scan is `vuln-type: os`
   like base/java; a `--pkg-types library` scan found 61 `dotnet-core` targets under
   `dotnet-root` (incl. a fixable HIGH in a 10.0.405 SDK tool whose fix needs a newer SDK
@@ -54,7 +63,8 @@ a change must follow. Remove an item in the change that completes it.
   uploaded); gating it would go red with nothing actionable.
 - **Per-image registry** — the image list is hand-edited in ~8 homes (Makefile vars and
   smoke/build/push/delete targets, `build-all`/`build-push-all`/`cleanup`, `.PHONY`,
-  `main.yml` build steps + paths filter, `smoke-red-test.sh`, the docs). Adding dotnet
+  `build-images.yml` build steps, the `main.yml` paths filter, `smoke-red-test.sh`,
+  the docs). Adding dotnet
   missed half of them on the first pass. Replace with `IMAGES := base java go dotnet` plus
   per-image manifest lists, CI calling `make smoke-<img>`.
 - **Widen the `check-public-image.sh` scans** — each is a place a credential can sit
@@ -70,17 +80,6 @@ a change must follow. Remove an item in the change that completes it.
     public key against the one `ssl-cert` generated, so another key planted at that
     path fails;
   - the Trivy `ssl-cert-snakeoil` allow rule in `trivy-secret.yaml` is path-only too.
-- **CI image scans drop MEDIUM/LOW secret findings** — the base, java and dotnet
-  Trivy image scan steps in `main.yml` run `scanners: vuln,secret` with
-  `severity: CRITICAL,HIGH`, and that filter applies to secret findings too: a secret
-  rule rated MEDIUM or LOW would not fail CI. `check-public-image.sh --secrets` (run
-  before every local push) has no severity filter and still catches it, and the go
-  step (`scanners: secret`, no `severity`) is unaffected. Fix: a separate secret-only
-  image scan step with no severity filter, or a severity list that includes
-  MEDIUM/LOW for secrets.
-- **`run-image` reads `DEV_UID`/`DEV_GID` by tag, then runs the tag** — a re-tag or
-  pull between the two makes the tmpfs owner come from a different image than the
-  one that runs; resolve the image ID once and use it for both.
 - **`--volumes-from` a `run-*` container carries `/run/secrets/*`** (pre-existing) —
   any container started with it reads the PAT and passwords; `run-go`'s fixed
   `--name docker-ubuntu-go` makes it easy to target. Needs docker access (root on
@@ -90,22 +89,6 @@ a change must follow. Remove an item in the change that completes it.
   `.bashrc` before `ssh-add`, `gpg-rt` before running gpg) are not RED-proven, so a
   regression there would stay green; add a leg that plants a foreign or symlinked
   `RT/gnupg` or key for each.
-- **Any Makefile variable can be overridden on the make command line**
-  (pre-existing), `SECRET_VARS` included: `make run-go SECRET_VARS=` would empty the
-  list the secret guards and the `check-env` grep read. Command-line access already
-  means the caller controls make, but pin the guard lists (`override`) so a typo
-  cannot switch them off.
-- **smoke-red `s13` regex also matches `s10`'s output** — its single pattern
-  (`bare-identity:[EMAIL=user@test.com|`) can be satisfied by another leg's failure,
-  so `s13` may pass for the wrong reason; add an `s13`-specific `&&&` part.
-- **Older smoke legs run unlabelled containers** — only the newer legs use the
-  labelled `dr` wrapper, so a container left behind by an interrupted smoke cannot
-  be found and removed by label. Route every `docker run` in
-  `scripts/smoke-image.sh` through `dr`.
-- **The hostile-value probe for `_shq` on the image name was never run** —
-  `run-image` now single-quotes the image name, but no case passes an image name with
-  `'`, `$(…)` or a space through it (check-env-test proves this only for a host key
-  path); add one with the stub docker.
 - **Stale `docker-ubuntu.*` secret dirs** after a SIGKILL/OOM of `make run-*` are not
   swept (0700, documented in README); a sweep of dirs owned by you whose container
   no longer exists would close it.
@@ -150,7 +133,19 @@ a change must follow. Remove an item in the change that completes it.
     `GRADLE_*` reuse the Maven repo, `NUGET_SOURCE_URL/NAME/USERNAME/PACKAGE_PATTERNS`;
     one token per server (`GITHUB_PAT` for `*.pkg.github.com`, needs a classic PAT
     with `read:packages`).
-- **The Makefile's parse-time `docker images` calls write CLI warnings to stderr** on
-  newer docker (seen on GitHub runners: "This output is designed for human
-  readability…"), which pollutes every `make` output; send their stderr to
-  `/dev/null` or move them into the recipes that use them.
+- **GHCR cleanups derive the keep set from references, never a count** — the #344
+  commit records the kept set per package as "5 versions" (the tagged index, its child
+  manifests, its cosign signature); any attestation, SBOM or other referrer adds
+  versions that a count would delete. Keep each kept tag's index, the children it
+  lists and everything under its `sha256-<digest>` referrers tag, delete only the
+  rest, then run `cosign verify` on each kept tag.
+- **`check-public-image.sh` starts 4 unlabelled containers** — its `docker run`
+  calls do not go through the smoke's labelled `dr` wrapper, and the smoke's interrupt
+  trap cleans up by that label, so an interrupt during the public-image step can leave
+  a container behind. Fix: pass the label in through the environment, give the script
+  its own `dr` wrapper, then extend `check-smoke-dr` to this file.
+- **Remaining raw recipe pastes** — `$(MANIFESTS)` (twice, smoke-image), `$(MODE)`
+  (check-dotnet-support), `"$(CURDIR)"` (three lint-image mounts: a `$` or `"` in
+  the checkout path expands) and `IMAGE_LABEL=$(IMAGE…)` in the seven `docker build`
+  recipes (plus the commented multi-arch scaffold) still reach the shell unquoted.
+  Operator-only inputs, not regressions; `_shq` each with a check-env-test case.

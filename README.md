@@ -15,9 +15,10 @@ are not) — see [TOOLING.md](./TOOLING.md).
 
 Images are hadolint-linted, smoke-tested offline (every pinned tool runs at its
 pinned version; a missing, wrong-version or unmapped tool fails the check),
-Trivy-scanned (filesystem + image OS packages, plus a secret scan of the whole repo;
-language packages inside images, e.g. the .NET SDK's own NuGet deps, are not gated), cosign
-keyless-signed (base also gets an SBOM artifact), and published to GHCR through a
+Trivy-scanned (filesystem + image OS packages, plus an all-severity secret scan of
+the whole repo and of every image; language packages inside images, e.g. the .NET
+SDK's own NuGet deps, are not gated), cosign keyless-signed (each published image
+also gets an SPDX SBOM workflow artifact), and published to GHCR through a
 Renovate-managed GitHub Actions pipeline.
 
 ## Image hierarchy
@@ -303,7 +304,7 @@ Run `make help` for the authoritative list.
 | `check-host-paths` | Fail when a host path run-* mounts has whitespace or a glob character |
 | `check-registry` | Fail unless the registry owner (derived from the origin remote) is usable |
 | `login` | Log in to GHCR (needs GITHUB_PAT with write:packages, exported in the shell) |
-| `lint` | Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (offline) |
+| `lint` | Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring + smoke dr wrapper (offline) |
 | `check-env-test` | RED-prove the .env loader and make's own guards (secrets, switches, selectors, -e, precedence, help) |
 | `actionlint` | Lint GitHub Actions workflows (actionlint + bundled shellcheck) |
 | `lint-scripts-exec` | Fail if any committed shell script lacks the +x bit |
@@ -316,6 +317,7 @@ Run `make help` for the authoritative list.
 | `smoke-dotnet` | Same check for the dotnet image (base + every pinned .NET SDK + default = newest) |
 | `check-dotnet-support` | Fail when the pinned .NET lines differ from Microsoft's supported set (MODE=--pr: new GA line only warns) |
 | `check-image-wiring` | Fail if an image dir (*/.mise.toml) lacks its smoke-DIR target (in ci), CI smoke step or images paths-filter entry (part of lint) |
+| `check-smoke-dr` | Fail if scripts/smoke-image.sh starts a container without its labelled dr wrapper (part of lint) |
 | `check-dotnet-support-test` | Offline fixture tests for check-dotnet-support (every pass/fail arm; part of lint) |
 | `smoke-red` | RED-prove the smoke check on throwaway broken images (needs base + java + dotnet built) |
 | `build-base-inline-cache` | Build remote cache for the base image |
@@ -386,18 +388,29 @@ marked in the table; [`.env.example`](.env.example) documents the runtime ones.
   `static-check` (`make lint`, which includes the offline `check-dotnet-support`
   fixture tests; Trivy filesystem vuln scan), `secrets` (Trivy
   secret scan of the whole tree, markdown included, on every push and PR) and
-  `config-check` (`make actionlint` + `make renovate-validate`) → `build`, which
-  waits for `static-check` and `secrets`, so nothing builds or publishes while the
-  secret scan is red (build base + java → offline smoke test → Trivy image scan
-  (OS-package CVEs, plus secrets in the layers and the image config) → push on every non-PR event (`:26.04` +
-  `:latest` + `:sha-…`) → cosign keyless signing by digest → SBOM generation (base) →
-  dotnet: when its inputs changed, `make check-dotnet-support MODE=--pr` (a new GA line
-  only warns; an index outage stops only dotnet/go, never the base/java publish) → build → smoke → Trivy image scan → push (every non-PR event) → cosign
-  keyless signing (no SBOM, same as java) → build, smoke-test and secret-scan go)
-  → `ci-pass` (single required status check). PRs build, smoke and scan but do not
-  push/sign. The **go** image is built and smoke-tested in CI but never published
-  (local-only by policy). dotnet and go run after the base/java publish, so a
-  dotnet- or go-only failure cannot block it.
+  `config-check` (`make actionlint` + `make renovate-validate`) → the image build,
+  which waits for `static-check` and `secrets`, so nothing builds or publishes while
+  the secret scan is red. The build steps live in the reusable
+  [`build-images.yml`](./.github/workflows/build-images.yml), called by `build-pr`
+  on pull requests (token `contents: read`: it cannot push or sign) or by
+  `build-publish` on pushes to `main` and `v*` tags (`packages: write`,
+  `id-token: write`). Steps: probe GHCR write access with the job token (a PR must
+  read DENIED, a publish run ALLOWED) → a secret-scan canary (a throwaway image
+  holding a random MEDIUM-rated JWT and Slack webhook, never pushed, that the image
+  secret scan must find) → build base + java → offline smoke test → Trivy image
+  scans (OS-package CVEs, CRITICAL/HIGH; then secrets in the layers and the image
+  config, all severities) → push (`:26.04` + `:latest` + `:sha-…`) → cosign keyless
+  signing by digest → SBOM artifacts (base, java) → dotnet: when its inputs changed,
+  `make check-dotnet-support MODE=--pr` (a new GA line only warns; an index outage
+  stops only dotnet/go, never the base/java publish) → build → smoke → Trivy scans →
+  push → sign → SBOM artifact → build, smoke-test and secret-scan go. Push, sign
+  and SBOM run only on a publish run in this repository
+  (`AndriyKalashnykov/docker-ubuntu`). `ci-pass` is the single required status check.
+  The **go** image is built and smoke-tested in CI but never published (local-only
+  by policy). dotnet and go run after the base/java publish, so a dotnet- or
+  go-only failure cannot block it. Each SBOM is a workflow artifact
+  (`sbom-base.spdx.json`, `sbom-java.spdx.json`, `sbom-dotnet.spdx.json`) kept 90
+  days on the publishing run.
 - **.NET support lines** ([`dotnet-support.yml`](./.github/workflows/dotnet-support.yml))
   — weekly cron + `workflow_dispatch`: `make check-dotnet-support` (strict). Red
   means a line must be added to or dropped from `dotnet/.mise.toml`.
@@ -421,9 +434,18 @@ Images are signed keyless via cosign (Sigstore OIDC). Verify with:
 
 ```bash
 cosign verify ghcr.io/andriykalashnykov/docker-ubuntu-base:26.04 \
-  --certificate-identity-regexp 'https://github.com/AndriyKalashnykov/docker-ubuntu/.github/workflows/main.yml@refs/.*' \
+  --certificate-identity-regexp '^https://github\.com/AndriyKalashnykov/docker-ubuntu/\.github/workflows/build-images\.yml@refs/(heads/main|tags/v.*)$' \
+  --certificate-github-workflow-repository AndriyKalashnykov/docker-ubuntu \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
+
+Keep `--certificate-github-workflow-repository`: the signing identity is the
+reusable `build-images.yml`, which any public repository can call, and this flag is
+what proves the signature came from a run in this repository.
+
+Images signed before the build moved into `build-images.yml` carry the `main.yml`
+identity; verify those with the same command and this regexp instead:
+`'^https://github\.com/AndriyKalashnykov/docker-ubuntu/\.github/workflows/main\.yml@refs/(heads/main|tags/v.*)$'`.
 
 ## License
 

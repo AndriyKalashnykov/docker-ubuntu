@@ -1,7 +1,9 @@
 # Builds, smoke-tests, scans, signs and publishes the docker-ubuntu base, java
 # and dotnet images to GHCR. The go image is built and smoke-tested here too (it
 # is credential-free) but never pushed: it stays local-only by policy.
-# SBOM: base only. java and dotnet are published + signed without one (backlog).
+# The image steps live in build-images.yml (reusable), called by build-pr
+# (contents: read, no publish) or build-publish (non-PR events). Each published
+# image (base, java, dotnet) gets an SPDX SBOM artifact.
 # The weekly .NET support-line check (strict) is dotnet-support.yml; this
 # workflow runs the same check in --pr mode when its inputs change.
 
@@ -43,6 +45,10 @@ jobs:
       # Inputs of `make check-dotnet-support` (the pinned SDK lines, the script,
       # the Makefile target). Forced true on tags so a release re-checks them.
       dotnet: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.dotnet }}
+      # The env context is not available in a reusable-workflow call's `with:`, so
+      # the single Renovate-tracked pin (TRIVY_CLI_VERSION above) reaches
+      # build-images.yml through this output.
+      trivy-version: ${{ env.TRIVY_CLI_VERSION }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -68,13 +74,15 @@ jobs:
               - 'trivy.y*ml'
               - 'trivy-secret.y*ml'
               - '.github/workflows/main.yml'
-            # Every entry here is also an `images` path, so `build` (which runs the
-            # dotnet check, after the base/java publish) always runs when this is true.
+              - '.github/workflows/build-images.yml'
+            # Every entry here is also an `images` path, so the build job (which runs
+            # the dotnet check, after the base/java publish) always runs when this is true.
             dotnet:
               - 'dotnet/**'
               - 'scripts/check-dotnet-support.sh'
               - 'Makefile'
               - '.github/workflows/main.yml'
+              - '.github/workflows/build-images.yml'
             config:
               - 'renovate.json'
               - 'Makefile'
@@ -150,270 +158,83 @@ jobs:
       - name: Validate renovate.json
         run: make renovate-validate
 
-  build:
-    # secrets: owner decision — no image publishes while the repo secret scan is red
-    # (a failed secrets job makes !failure() false, so build is skipped).
+  # The image build lives in build-images.yml (reusable), called from two jobs so
+  # the token's permissions follow the event: a PR build holds contents: read only
+  # and cannot push or sign; publish rights exist only on `push` (main and v* tags).
+  # An allow-list, not `!= 'pull_request'`: an event added to `on:` later must be
+  # mapped here and in ci-pass on purpose (ci-pass fails on an unmapped event).
+  # secrets: owner decision — no image publishes while the repo secret scan is red
+  # (a failed secrets job makes !failure() false, so both are skipped).
+  build-pr:
     needs: [changes, static-check, secrets]
     if: |
       !failure() && !cancelled() &&
+      github.event_name == 'pull_request' &&
       needs.changes.outputs.images == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-images.yml
+    with:
+      publish: false
+      trivy-version: ${{ needs.changes.outputs.trivy-version }}
+      check-dotnet: ${{ needs.changes.outputs.dotnet == 'true' }}
+
+  build-publish:
+    needs: [changes, static-check, secrets]
+    if: |
+      !failure() && !cancelled() &&
+      github.event_name == 'push' &&
+      needs.changes.outputs.images == 'true'
     permissions:
       contents: read
       packages: write
       id-token: write   # cosign keyless signing
-    env:
-      REGISTRY: ghcr.io
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Compute owner and version
-        run: |
-          echo "OWNER_LC=${OWNER,,}" >> "$GITHUB_ENV"
-          echo "UBUNTU_VERSION=$(awk -F':= ' '/^UBUNTU_VERSION/{print $2}' Makefile)" >> "$GITHUB_ENV"
-        env:
-          OWNER: ${{ github.repository_owner }}
-
-      # Build base, then java, with plain `docker build` (BuildKit). java's
-      # `FROM ghcr.io/.../docker-ubuntu-base:$UBUNTU_VERSION` resolves the just-built
-      # base from the local image store — no registry pull, so PRs build without auth.
-      # No layer cache on purpose: apt and get.docker.com are unpinned, and a replayed
-      # layer would ship stale packages behind a green Trivy scan.
-      # dotnet and go are built only AFTER base/java are scanned, pushed and signed
-      # (see below), so a dotnet- or go-only failure cannot block the base/java publish.
-      - name: Build base + java images
-        run: |
-          BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
-          JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
-          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            -t "${BASE}:${UBUNTU_VERSION}" ./base
-          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
-            --build-arg BASE_IMAGE="${BASE}" \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            -t "${JAVA}:${UBUNTU_VERSION}" ./java
-
-      # A green build only proves `mise install` exited 0; run every pinned tool
-      # inside each image (offline, no auto-install) and check it reports its pinned
-      # version. Fails on a missing, wrong-version or unmapped tool.
-      - name: Smoke-test tools in base + java
-        run: |
-          make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml"
-          make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml java/.mise.toml"
-
-      - name: Trivy image scan (base)
-        # The pinned trivy-action (v0.36.0) has no image-config-scanners input, so the
-        # CLI flag is set through its environment variable: scan the image CONFIG
-        # (Env, history, labels) for secrets too, not only the layer files.
-        env:
-          TRIVY_IMAGE_CONFIG_SCANNERS: secret
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: ${{ env.TRIVY_CLI_VERSION }}
-          cache: 'false'
-          # Secret-scanner rules (image-only false-positive allows) live in trivy-secret.yaml.
-          trivy-config: trivy.yaml
-          # Gate on OS-package CVEs (apt-controlled) + secret scanning. Pinned-latest
-          # third-party CLI tool binaries carry upstream transitive Go-dep CVEs that
-          # aren't fixable at build time, so vuln scanning is scoped to `os`.
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-base:${{ env.UBUNTU_VERSION }}
-          vuln-type: os
-          scanners: vuln,secret
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '1'
-
-      - name: Trivy image scan (java)
-        # The pinned trivy-action (v0.36.0) has no image-config-scanners input, so the
-        # CLI flag is set through its environment variable: scan the image CONFIG
-        # (Env, history, labels) for secrets too, not only the layer files.
-        env:
-          TRIVY_IMAGE_CONFIG_SCANNERS: secret
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: ${{ env.TRIVY_CLI_VERSION }}
-          cache: 'false'
-          trivy-config: trivy.yaml
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-java:${{ env.UBUNTU_VERSION }}
-          vuln-type: os
-          scanners: vuln,secret
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '1'
-
-      # Logged in only after the base/java scans, so those scanners never run with
-      # registry credentials on disk. The dotnet and go scans below DO run after the
-      # login, with the docker config credential on disk; and the job token
-      # (packages: write, id-token: write) is in-process for the whole job anyway. Splitting push/sign/SBOM into
-      # a separate `publish` job is a tracked follow-up (CLAUDE.md backlog).
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push images (tag + latest + sha)
-        if: github.event_name != 'pull_request'
-        run: |
-          BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
-          JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
-          SHA="sha-${GITHUB_SHA::7}"
-          for img in "$BASE" "$JAVA"; do
-            docker tag "${img}:${UBUNTU_VERSION}" "${img}:latest"
-            docker tag "${img}:${UBUNTU_VERSION}" "${img}:${SHA}"
-            docker push "${img}:${UBUNTU_VERSION}"
-            docker push "${img}:latest"
-            docker push "${img}:${SHA}"
-          done
-          {
-            echo "BASE_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${BASE}:${UBUNTU_VERSION}" | cut -d@ -f2)"
-            echo "JAVA_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${JAVA}:${UBUNTU_VERSION}" | cut -d@ -f2)"
-          } >> "$GITHUB_ENV"
-
-      - name: Install cosign
-        if: github.event_name != 'pull_request'
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Sign base + java by digest (keyless)
-        if: github.event_name != 'pull_request'
-        run: |
-          cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base@${BASE_DIGEST}"
-          cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java@${JAVA_DIGEST}"
-
-      - name: Generate SBOM (base)
-        if: github.event_name != 'pull_request'
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-base:${{ env.UBUNTU_VERSION }}
-          format: spdx-json
-          artifact-name: sbom-base.spdx.json
-
-      # dotnet: built, smoke-tested, scanned, pushed and signed exactly like java,
-      # but only after the base/java publish, so a dotnet-only failure turns the job
-      # red without blocking that publish. It runs before go because dotnet is
-      # published and go is not. Same `FROM` resolution as java: the just-built
-      # local base, no registry pull. No SBOM (java has none either; backlog).
-      # Pinned .NET SDK lines vs the supported channels in Microsoft's
-      # releases-index.json, --pr mode: an EOL/preview/duplicate pin, an unknown
-      # support-phase or a fetch failure fails; a newly supported line that is not
-      # pinned yet only warns (the strict weekly run in dotnet-support.yml fails on
-      # it). Here, AFTER the base/java publish and before the dotnet build, so an
-      # outage of the index (or an EOL line) stops only the dotnet/go steps — the
-      # same blast radius as a dotnet build failure — never the base/java publish.
-      - name: Check .NET SDK support lines
-        if: needs.changes.outputs.dotnet == 'true'
-        run: make check-dotnet-support MODE=--pr
-
-      - name: Build dotnet image
-        run: |
-          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
-            --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
-
-      - name: Smoke-test tools in dotnet
-        run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml dotnet/.mise.toml"
-
-      - name: Trivy image scan (dotnet)
-        # The pinned trivy-action (v0.36.0) has no image-config-scanners input, so the
-        # CLI flag is set through its environment variable: scan the image CONFIG
-        # (Env, history, labels) for secrets too, not only the layer files.
-        env:
-          TRIVY_IMAGE_CONFIG_SCANNERS: secret
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: ${{ env.TRIVY_CLI_VERSION }}
-          cache: 'false'
-          trivy-config: trivy.yaml
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-dotnet:${{ env.UBUNTU_VERSION }}
-          vuln-type: os
-          scanners: vuln,secret
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '1'
-
-      # Same tag set and gate as base/java: every non-PR event (main pushes and
-      # tags). GHCR login and cosign are already set up by the base/java steps.
-      - name: Push dotnet image (tag + latest + sha)
-        if: github.event_name != 'pull_request'
-        run: |
-          DOTNET="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet"
-          SHA="sha-${GITHUB_SHA::7}"
-          docker tag "${DOTNET}:${UBUNTU_VERSION}" "${DOTNET}:latest"
-          docker tag "${DOTNET}:${UBUNTU_VERSION}" "${DOTNET}:${SHA}"
-          docker push "${DOTNET}:${UBUNTU_VERSION}"
-          docker push "${DOTNET}:latest"
-          docker push "${DOTNET}:${SHA}"
-          echo "DOTNET_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${DOTNET}:${UBUNTU_VERSION}" | cut -d@ -f2)" >> "$GITHUB_ENV"
-
-      - name: Sign dotnet by digest (keyless)
-        if: github.event_name != 'pull_request'
-        run: cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${DOTNET_DIGEST}"
-
-      # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java
-      # (~5.8 GB) and dotnet (~6.1 GB) are done by now. Removes every java and dotnet
-      # tag (version, latest, sha-*); the base tag stays: go/Dockerfile builds FROM it.
-      - name: Free disk before go build
-        run: |
-          for img in docker-ubuntu-java docker-ubuntu-dotnet; do
-            docker image ls --format '{{.Repository}}:{{.Tag}}' "${REGISTRY}/${OWNER_LC}/${img}" | xargs -r docker rmi
-          done
-          docker image prune -f
-          df -h /
-
-      # go: built, smoke-tested and secret-scanned on every run, never pushed
-      # (local-only by policy). It runs after the base/java publish so a go-only
-      # failure still turns the job red without blocking that publish.
-      - name: Build go image
-        run: |
-          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
-            --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
-            -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" ./go
-
-      - name: Smoke-test tools in go
-        run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml go/.mise.toml"
-
-      - name: Trivy image scan (go, secrets)
-        # The pinned trivy-action (v0.36.0) has no image-config-scanners input, so the
-        # CLI flag is set through its environment variable: scan the image CONFIG
-        # (Env, history, labels) for secrets too, not only the layer files.
-        env:
-          TRIVY_IMAGE_CONFIG_SCANNERS: secret
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: ${{ env.TRIVY_CLI_VERSION }}
-          cache: 'false'
-          trivy-config: trivy.yaml
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-go:${{ env.UBUNTU_VERSION }}
-          scanners: secret
-          exit-code: '1'
-
-      - name: Disk usage
-        if: always()
-        run: |
-          df -h /
-          docker system df
+    uses: ./.github/workflows/build-images.yml
+    with:
+      publish: true
+      trivy-version: ${{ needs.changes.outputs.trivy-version }}
+      check-dotnet: ${{ needs.changes.outputs.dotnet == 'true' }}
 
   ci-pass:
     # Single required status check for branch protection / rulesets.
     if: always()
-    needs: [changes, static-check, secrets, config-check, build]
+    needs: [changes, static-check, secrets, config-check, build-pr, build-publish]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Verify required jobs passed
+        env:
+          EVENT: ${{ github.event_name }}
+          IMAGES: ${{ needs.changes.outputs.images }}
+          R_CHANGES: ${{ needs.changes.result }}
+          R_STATIC: ${{ needs.static-check.result }}
+          R_SECRETS: ${{ needs.secrets.result }}
+          R_CONFIG: ${{ needs.config-check.result }}
+          R_BUILD_PR: ${{ needs.build-pr.result }}
+          R_BUILD_PUBLISH: ${{ needs.build-publish.result }}
         run: |
-          results='${{ needs.changes.result }} ${{ needs.static-check.result }} ${{ needs.secrets.result }} ${{ needs.config-check.result }} ${{ needs.build.result }}'
-          echo "results: $results"
+          results="$R_CHANGES $R_STATIC $R_SECRETS $R_CONFIG $R_BUILD_PR $R_BUILD_PUBLISH"
+          echo "results (changes static-check secrets config-check build-pr build-publish): $results"
           for r in $results; do
             if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
               echo "A required job did not pass."; exit 1
             fi
           done
+          # Skipped is fine for every job EXCEPT the build job this event needs:
+          # when the images filter is true, exactly that one must have succeeded
+          # (a wrong `if:` that skips both would otherwise read as green).
+          if [ "$R_CHANGES" = success ]; then
+            case "$IMAGES" in
+              true|false) ;;
+              *) echo "changes succeeded but its images output is '$IMAGES', not true/false."; exit 1 ;;
+            esac
+          fi
+          case "$EVENT" in
+            push) want=build-publish; got="$R_BUILD_PUBLISH" ;;
+            pull_request) want=build-pr; got="$R_BUILD_PR" ;;
+            *) echo "event '$EVENT' is not mapped to a build job (main.yml build-pr/build-publish)."; exit 1 ;;
+          esac
+          if [ "$IMAGES" = true ] && [ "$got" != success ]; then
+            echo "images changed but $want is '$got', not success."; exit 1
+          fi
           echo "All required jobs passed (or were skipped)."

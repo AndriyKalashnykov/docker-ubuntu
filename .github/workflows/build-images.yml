@@ -1,0 +1,515 @@
+# Reusable build of the docker-ubuntu images, called by main.yml from two jobs:
+#   build-pr      (pull_request)  publish: false, token = contents: read
+#   build-publish (push)          publish: true,  token = contents: read,
+#                                 packages: write, id-token: write
+# This job declares NO `permissions:` on purpose: it inherits exactly the calling
+# job's token, and a called job that asks for more than its caller grants is a
+# startup failure. So a PR run builds, smokes and scans with a token that cannot
+# push or sign (the GHCR probe step below checks that against GHCR itself).
+# Every publish step (login, push, cosign, SBOM) gates on `inputs.publish`, never
+# on the event name, so the caller's permission split and the publish gate are one
+# decision.
+#
+# Cosign keyless signatures made here carry this file as their certificate identity
+# (the Fulcio SAN is the job_workflow_ref): .../.github/workflows/build-images.yml@<ref>.
+# This repo is public, so ANY repository can call this workflow, and the identity
+# alone no longer says which repo signed: verify with the source repository too
+# (cosign --certificate-github-workflow-repository). As a second guard every
+# publish step (and the publish leg of the probe) also requires
+# github.repository == 'AndriyKalashnykov/docker-ubuntu' (the CALLER's repo inside
+# a called workflow), so another repo calling it with publish: true pushes and
+# signs nothing.
+#
+# Build, smoke and scan base + java -> publish them -> dotnet -> go. dotnet and go
+# run after the base/java publish, so a dotnet- or go-only failure turns the run red
+# without blocking that publish. No Docker layer cache on purpose: apt and
+# get.docker.com are unpinned, so a replayed layer would ship stale packages behind
+# a green scan.
+
+name: Build images
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Log in to GHCR, push, cosign-sign and generate SBOMs (true only for non-PR events).
+        type: boolean
+        required: true
+      trivy-version:
+        description: Trivy CLI version for every trivy-action step (TRIVY_CLI_VERSION in main.yml, Renovate-tracked there).
+        type: string
+        required: true
+      check-dotnet:
+        description: Run `make check-dotnet-support MODE=--pr` (main.yml's `dotnet` paths filter).
+        type: boolean
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      REGISTRY: ghcr.io
+      TRIVY_CLI_VERSION: ${{ inputs.trivy-version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Compute owner and version
+        run: |
+          echo "OWNER_LC=${OWNER,,}" >> "$GITHUB_ENV"
+          echo "UBUNTU_VERSION=$(awk -F':= ' '/^UBUNTU_VERSION/{print $2}' Makefile)" >> "$GITHUB_ENV"
+        env:
+          OWNER: ${{ github.repository_owner }}
+
+      # Can this run's token write to GHCR? Measured: GHCR's /token endpoint
+      # answers 403 to a push-scoped request both anonymously and with a fake token,
+      # so a 403 alone cannot tell "denied" from "never authenticated". Hence one
+      # probe on BOTH legs: ask for a push-scoped registry token, then try to open a
+      # blob upload, and classify ALLOWED (202 on the upload POST; the session is
+      # DELETEd at once) / DENIED (401/403 at either stage) / UNKNOWN (anything
+      # else, fails). build-pr must be DENIED; build-publish must be ALLOWED, which
+      # is the positive control proving the request shape really authenticates. It
+      # runs before the login, so no docker credential is on disk yet. Tokens reach
+      # curl only through 0600 `-K` files in a private RUNNER_TEMP dir, after a
+      # shape check: never argv, never echoed.
+      - name: Probe GHCR write access of the job token
+        if: ${{ !inputs.publish || github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECT: ${{ inputs.publish && 'ALLOWED' || 'DENIED' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d -p "${RUNNER_TEMP:?}")"
+          trap 'rm -rf "$work"' EXIT
+          # The -K format is parsed: refuse any value that could break out of "...".
+          [[ $GH_TOKEN =~ ^[A-Za-z0-9_]+$ ]] || { echo "::error::unexpected token shape; not probing"; exit 1; }
+          [[ $GITHUB_ACTOR =~ ^[A-Za-z0-9._-]+(\[bot\])?$ ]] || { echo "::error::unexpected actor name shape; not probing"; exit 1; }
+          printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GH_TOKEN" > "$work/basic"
+          repo="${OWNER_LC}/docker-ubuntu-base"
+          verdict=UNKNOWN; detail=""
+          code="$(curl -sS -o "$work/token.json" -w '%{http_code}' --max-time 30 -K "$work/basic" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull,push" || true)"
+          case "$code" in
+            401|403) verdict=DENIED; detail="token endpoint HTTP $code" ;;
+            200)
+              reg="$(jq -r '.token // empty' "$work/token.json" 2>/dev/null || true)"
+              rm -f "$work/token.json"
+              if [[ $reg =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+                printf 'header = "Authorization: Bearer %s"\n' "$reg" > "$work/bearer"
+                code="$(curl -sS -o /dev/null -D "$work/hdr" -w '%{http_code}' --max-time 30 -K "$work/bearer" \
+                  -X POST "https://ghcr.io/v2/${repo}/blobs/uploads/" || true)"
+                case "$code" in
+                  202)
+                    verdict=ALLOWED; detail="blob upload POST HTTP 202"
+                    # Close the upload session we just opened (nothing is written).
+                    loc="$(tr -d '\r' < "$work/hdr" | sed -n 's/^[Ll]ocation: *//p' | head -1 || true)"
+                    case "$loc" in
+                      /*) curl -sS -o /dev/null --max-time 30 -K "$work/bearer" -X DELETE "https://ghcr.io${loc}" || true ;;
+                      https://ghcr.io/*) curl -sS -o /dev/null --max-time 30 -K "$work/bearer" -X DELETE "$loc" || true ;;
+                      *) echo "::warning::no Location header to close the upload session" ;;
+                    esac ;;
+                  401|403) verdict=DENIED; detail="blob upload POST HTTP $code" ;;
+                  *) detail="blob upload POST HTTP ${code:-none}" ;;
+                esac
+              else
+                detail="token endpoint 200 without a usable registry token"
+              fi ;;
+            *) detail="token endpoint HTTP ${code:-none}" ;;
+          esac
+          echo "GHCR write probe: $verdict ($detail); expected $EXPECT"
+          if [ "$verdict" != "$EXPECT" ]; then
+            echo "::error::GHCR write probe: got $verdict ($detail), expected $EXPECT"
+            exit 1
+          fi
+
+      # Self-test of the image secret scans below: plant a random JWT in a layer
+      # file and a random Slack webhook in the image config of a throwaway
+      # `FROM scratch` image, scan it with the SAME inputs as the secret steps, and
+      # require both findings. Both rules are rated MEDIUM, so a severity filter on
+      # those steps turns this red (RED-proven locally). It is NOT a test of the
+      # TRIVY_IMAGE_CONFIG_SCANNERS env var: at trivy 0.77.0 the config secret is
+      # found with or without it (measured); it does guard config secret scanning
+      # against a future trivy version that stops doing that. The values are made
+      # here, masked, never echoed, never committed; the build context and the
+      # report live under RUNNER_TEMP, outside the workspace, so no filesystem scan
+      # ever reads them. The image is local only (never tagged for a registry).
+      - name: Build the secret-scan canary image
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          # Under RUNNER_TEMP, never the workspace: no fs scan may ever read these.
+          dir="${RUNNER_TEMP:?}/secret-canary"
+          rm -rf "$dir"
+          mkdir -p "$dir/ctx"
+          hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+          b64url() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+          hdr="$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)"
+          payload="$(printf '{"sub":"canary-%s","iat":%s}' "$(hex 8)" "$(date +%s)" | b64url)"
+          sig="$(head -c 32 /dev/urandom | b64url)"
+          jwt="${hdr}.${payload}.${sig}"
+          a="$(hex 4)"; b="$(hex 5)"
+          webhook="https://hooks.slack.com/services/T${a^^}/B${b^^}/$(hex 12)"
+          if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::add-mask::${jwt}"; echo "::add-mask::${webhook}"; fi
+          printf '%s\n' "$jwt" > "$dir/ctx/token"
+          printf 'FROM scratch\nCOPY token /home/user/.config/canary/token\nENV CANARY_WEBHOOK_URL=%s\n' "$webhook" > "$dir/ctx/Dockerfile"
+          docker build -q -t local/secret-canary "$dir/ctx" > /dev/null
+          rm -f "$dir/ctx/token" "$dir/ctx/Dockerfile"
+
+      - name: Trivy secret scan (canary)
+        timeout-minutes: 5
+        # Same inputs as the image secret steps below, plus a JSON report. exit-code
+        # 0: findings are expected here; the next step asserts them.
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: local/secret-canary
+          scanners: secret
+          format: json
+          output: ${{ runner.temp }}/secret-canary/canary.json
+          exit-code: '0'
+
+      - name: Assert the canary secrets were found
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          f="${RUNNER_TEMP:?}/secret-canary/canary.json"
+          [ -s "$f" ] || { echo "::error::canary report missing or empty: $f"; exit 1; }
+          # Print only targets and rule IDs, never Match/Code (they hold the canary values).
+          jq -r '.Results[]? | select(.Class=="secret") | "\(.Target): \([.Secrets[]?.RuleID] | join(","))"' "$f"
+          if jq -e '
+              any(.Results[]?; .Class == "secret"
+                  and (.Target | startswith("/home/user/.config/"))
+                  and any(.Secrets[]?; .RuleID == "jwt-token"))
+              and
+              any(.Results[]?; .Class == "secret"
+                  and .Target == "local/secret-canary"
+                  and any(.Secrets[]?; .RuleID == "slack-web-hook"))
+            ' "$f" > /dev/null; then
+            echo "secret canary: PASS (jwt-token in a layer file, slack-web-hook in the image config)"
+          else
+            echo "::error::secret canary: the image secret scan missed a planted MEDIUM secret (needs jwt-token in /home/user/.config/* AND slack-web-hook in the config target). The secret steps below would be blind to it."
+            exit 1
+          fi
+
+      - name: Remove the secret-scan canary
+        if: always()
+        run: |
+          docker rmi -f local/secret-canary > /dev/null 2>&1 || true
+          rm -rf "${RUNNER_TEMP:?}/secret-canary"
+
+      # Build base, then java, with plain `docker build` (BuildKit). java's
+      # `FROM ghcr.io/.../docker-ubuntu-base:$UBUNTU_VERSION` resolves the just-built
+      # base from the local image store — no registry pull, so PRs build without auth.
+      # dotnet and go are built only AFTER base/java are scanned, pushed and signed
+      # (see below), so a dotnet- or go-only failure cannot block the base/java publish.
+      - name: Build base + java images
+        run: |
+          BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
+          JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
+          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "${BASE}:${UBUNTU_VERSION}" ./base
+          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${BASE}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "${JAVA}:${UBUNTU_VERSION}" ./java
+
+      # A green build only proves `mise install` exited 0; run every pinned tool
+      # inside each image (offline, no auto-install) and check it reports its pinned
+      # version. Fails on a missing, wrong-version or unmapped tool.
+      - name: Smoke-test tools in base + java
+        run: |
+          make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml"
+          make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml java/.mise.toml"
+
+      # Vulnerability gate: OS-package CVEs (apt-controlled), CRITICAL/HIGH, fixed
+      # only. Pinned-latest third-party CLI tool binaries carry upstream transitive
+      # Go-dep CVEs that aren't fixable at build time, so it is scoped to `os`.
+      # Secrets are the separate step after it, with no severity filter.
+      - name: Trivy image scan (base)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-base:${{ env.UBUNTU_VERSION }}
+          vuln-type: os
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      # Secret gate, ALL severities (no `severity` input: the action then leaves
+      # Trivy's default, every severity), layers and image config. At trivy 0.77.0
+      # `--scanners secret` already reports config secrets with or without
+      # TRIVY_IMAGE_CONFIG_SCANNERS (measured); the env var (the pinned
+      # trivy-action v0.36.0 has no input for that flag) is kept as a belt in case
+      # a later version stops. Image-only false-positive allows live in
+      # trivy-secret.yaml. The canary above proves these inputs find a MEDIUM
+      # secret in a layer file and in the image config.
+      - name: Trivy image secret scan (base)
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-base:${{ env.UBUNTU_VERSION }}
+          scanners: secret
+          exit-code: '1'
+
+      - name: Trivy image scan (java)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-java:${{ env.UBUNTU_VERSION }}
+          vuln-type: os
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Trivy image secret scan (java)
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-java:${{ env.UBUNTU_VERSION }}
+          scanners: secret
+          exit-code: '1'
+
+      # Logged in only after the base/java scans, so those scanners never run with
+      # registry credentials on disk. The dotnet and go scans below DO run after the
+      # login, with the docker config credential on disk; and on a publish run the
+      # job token (packages: write, id-token: write) is in-process for the whole job.
+      # PR runs never log in and hold a contents: read token (build-pr in main.yml).
+      - name: Log in to GHCR
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push images (tag + latest + sha)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        run: |
+          BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
+          JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
+          SHA="sha-${GITHUB_SHA::7}"
+          for img in "$BASE" "$JAVA"; do
+            docker tag "${img}:${UBUNTU_VERSION}" "${img}:latest"
+            docker tag "${img}:${UBUNTU_VERSION}" "${img}:${SHA}"
+            docker push "${img}:${UBUNTU_VERSION}"
+            docker push "${img}:latest"
+            docker push "${img}:${SHA}"
+          done
+          {
+            echo "BASE_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${BASE}:${UBUNTU_VERSION}" | cut -d@ -f2)"
+            echo "JAVA_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${JAVA}:${UBUNTU_VERSION}" | cut -d@ -f2)"
+          } >> "$GITHUB_ENV"
+
+      - name: Install cosign
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign base + java by digest (keyless)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        run: |
+          cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base@${BASE_DIGEST}"
+          cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java@${JAVA_DIGEST}"
+
+      # SBOMs: one SPDX artifact per published image. Retention is explicit (90 days,
+      # the GitHub maximum for a public repo) rather than inherited from the repo
+      # setting, so a lowered repo default cannot silently shorten how long a
+      # published image's SBOM stays downloadable. Each is also written under
+      # RUNNER_TEMP so the check below can read it.
+      - name: Generate SBOM (base)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-base:${{ env.UBUNTU_VERSION }}
+          format: spdx-json
+          artifact-name: sbom-base.spdx.json
+          output-file: ${{ runner.temp }}/sbom-base.spdx.json
+          upload-artifact-retention: 90
+
+      - name: Generate SBOM (java)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-java:${{ env.UBUNTU_VERSION }}
+          format: spdx-json
+          artifact-name: sbom-java.spdx.json
+          output-file: ${{ runner.temp }}/sbom-java.spdx.json
+          upload-artifact-retention: 90
+
+      # An SBOM that names the wrong image or is nearly empty (a scan of an empty or
+      # wrong source) still uploads green. Require the image name and > 100 packages
+      # (measured: syft 1.57.2 lists 3972 for base).
+      - name: Check SBOMs (base, java)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        run: |
+          set -euo pipefail
+          for img in base java; do
+            f="${RUNNER_TEMP}/sbom-${img}.spdx.json"
+            repo="${REGISTRY}/${OWNER_LC}/docker-ubuntu-${img}"
+            n="$(jq -r --arg r "$repo" 'if (.name == $r or (.name | startswith($r + ":"))) then (.packages | length) else "wrong-name:\(.name)" end' "$f")"
+            case "$n" in
+              ''|*[!0-9]*) echo "::error::SBOM $f does not describe $repo ($n)"; exit 1 ;;
+            esac
+            [ "$n" -gt 100 ] || { echo "::error::SBOM $f lists only $n packages (want > 100)"; exit 1; }
+            echo "SBOM ${img}: ${repo}, ${n} packages"
+          done
+
+      # dotnet: built, smoke-tested, scanned, pushed, signed and SBOM'd exactly like
+      # java, but only after the base/java publish, so a dotnet-only failure turns
+      # the run red without blocking that publish. It runs before go because dotnet
+      # is published and go is not. Same `FROM` resolution as java: the just-built
+      # local base, no registry pull.
+      # Pinned .NET SDK lines vs the supported channels in Microsoft's
+      # releases-index.json, --pr mode: an EOL/preview/duplicate pin, an unknown
+      # support-phase or a fetch failure fails; a newly supported line that is not
+      # pinned yet only warns (the strict weekly run in dotnet-support.yml fails on
+      # it). Here, AFTER the base/java publish and before the dotnet build, so an
+      # outage of the index (or an EOL line) stops only the dotnet/go steps — the
+      # same blast radius as a dotnet build failure — never the base/java publish.
+      - name: Check .NET SDK support lines
+        if: ${{ inputs.check-dotnet }}
+        run: make check-dotnet-support MODE=--pr
+
+      - name: Build dotnet image
+        run: |
+          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
+
+      - name: Smoke-test tools in dotnet
+        run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml dotnet/.mise.toml"
+
+      - name: Trivy image scan (dotnet)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-dotnet:${{ env.UBUNTU_VERSION }}
+          vuln-type: os
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Trivy image secret scan (dotnet)
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-dotnet:${{ env.UBUNTU_VERSION }}
+          scanners: secret
+          exit-code: '1'
+
+      # Same tag set and gate as base/java. GHCR login and cosign are already set up
+      # by the base/java steps.
+      - name: Push dotnet image (tag + latest + sha)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        run: |
+          DOTNET="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet"
+          SHA="sha-${GITHUB_SHA::7}"
+          docker tag "${DOTNET}:${UBUNTU_VERSION}" "${DOTNET}:latest"
+          docker tag "${DOTNET}:${UBUNTU_VERSION}" "${DOTNET}:${SHA}"
+          docker push "${DOTNET}:${UBUNTU_VERSION}"
+          docker push "${DOTNET}:latest"
+          docker push "${DOTNET}:${SHA}"
+          echo "DOTNET_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${DOTNET}:${UBUNTU_VERSION}" | cut -d@ -f2)" >> "$GITHUB_ENV"
+
+      - name: Sign dotnet by digest (keyless)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        run: cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${DOTNET_DIGEST}"
+
+      # Must stay before "Free disk before go build", which removes the dotnet tags.
+      - name: Generate SBOM (dotnet)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-dotnet:${{ env.UBUNTU_VERSION }}
+          format: spdx-json
+          artifact-name: sbom-dotnet.spdx.json
+          output-file: ${{ runner.temp }}/sbom-dotnet.spdx.json
+          upload-artifact-retention: 90
+
+      - name: Check SBOM (dotnet)
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        run: |
+          set -euo pipefail
+          f="${RUNNER_TEMP}/sbom-dotnet.spdx.json"
+          repo="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet"
+          n="$(jq -r --arg r "$repo" 'if (.name == $r or (.name | startswith($r + ":"))) then (.packages | length) else "wrong-name:\(.name)" end' "$f")"
+          case "$n" in
+            ''|*[!0-9]*) echo "::error::SBOM $f does not describe $repo ($n)"; exit 1 ;;
+          esac
+          [ "$n" -gt 100 ] || { echo "::error::SBOM $f lists only $n packages (want > 100)"; exit 1; }
+          echo "SBOM dotnet: ${repo}, ${n} packages"
+
+      # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java
+      # (~5.8 GB) and dotnet (~6.1 GB) are done by now. Removes every java and dotnet
+      # tag (version, latest, sha-*); the base tag stays: go/Dockerfile builds FROM it.
+      - name: Free disk before go build
+        run: |
+          echo "before:"; df -h /
+          for img in docker-ubuntu-java docker-ubuntu-dotnet; do
+            docker image ls --format '{{.Repository}}:{{.Tag}}' "${REGISTRY}/${OWNER_LC}/${img}" | xargs -r docker rmi
+          done
+          docker image prune -f
+          echo "after:"; df -h /
+
+      # go: built, smoke-tested and secret-scanned on every run, never pushed
+      # (local-only by policy). It runs after the base/java publish so a go-only
+      # failure still turns the run red without blocking that publish.
+      - name: Build go image
+        run: |
+          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+            --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
+            -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" ./go
+
+      - name: Smoke-test tools in go
+        run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml go/.mise.toml"
+
+      - name: Trivy image scan (go, secrets)
+        # Same secret gate as base/java/dotnet (all severities, layers + config).
+        env:
+          TRIVY_IMAGE_CONFIG_SCANNERS: secret
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_CLI_VERSION }}
+          cache: 'false'
+          trivy-config: trivy.yaml
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-go:${{ env.UBUNTU_VERSION }}
+          scanners: secret
+          exit-code: '1'
+
+      - name: Disk usage
+        if: always()
+        run: |
+          df -h /
+          docker system df

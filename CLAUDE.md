@@ -14,7 +14,7 @@ All workflows go through the Makefile (`make help` lists every target):
 ```bash
 make check-env        # Verify docker is installed; .env/.env.example must parse as .env data and set no secret
 make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts
-make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a CI smoke step and an `images` paths-filter entry)
+make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml and an `images` paths-filter entry in main.yml) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see)
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
 make smoke-base|smoke-java|smoke-go|smoke-dotnet  # build the image, run every mise tool in it, assert its pinned version
@@ -60,8 +60,10 @@ Besides the image and `pi-*` cases it has 16 shell-layer `s*` cases (s1–s16).
 Lint tools
 run as pinned container images (`HADOLINT_VERSION`/`ACTIONLINT_VERSION`/`RENOVATE_VERSION`
 in the Makefile, tag@digest, `--network none`), so local and CI use the same versions. `make delete-*` / `make cleanup` remove images
-by tag (`--filter=reference=`); the `--filter label=$(IMAGE)` layer step matches nothing
-(see BACKLOG.md), so `IMAGE_LABEL` is currently not load-bearing for cleanup. The registry is forced to `ghcr.io` with `:=`
+by tag (`--filter=reference=`), looked up when the recipe runs (`_rmi_ref`/`_rmi_label`;
+make itself makes no docker call at parse time, `make help` included; with the daemon
+down, delete-* prints docker's error, removes nothing and exits 0); the
+`--filter label=$(IMAGE)` layer step matches nothing (see BACKLOG.md), so `IMAGE_LABEL` is currently not load-bearing for cleanup. The registry is forced to `ghcr.io` with `:=`
 (env-pollution-proof); `make -e` / `MAKEFLAGS=e` is refused; override per-invocation on
 the command line only, `make IMAGE_REGISTRY=...` (a `.env` value is refused).
 `MAKEFILES` is refused too (any value, or an `override MAKEFILES` from a loaded
@@ -177,7 +179,7 @@ from inputs `make run-*` provides (one `run-image` define for every image):
 | host ssh-agent | `$SSH_AUTH_SOCK` → `/run/host-ssh-agent.sock` | `TRUST_CONTAINER=1` |
 | `~/.ssh/id_{ed25519,ecdsa,rsa}[.pub]` | ro mounts at `/run/host-ssh/` (`$(wildcard)`-guarded), copied to tmpfs | `TRUST_CONTAINER=1` |
 | host gpg-agent | extra socket → `/run/host-gpg-agent.sock` + exported public key of `GPG_SIGNING_KEY` | `TRUST_CONTAINER=1`; signing on only after a real test signature (`--pinentry-mode error` is refused on the extra socket, so the test may prompt on the host; 60 s timeout) |
-| runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid from `docker image inspect`) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
+| runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid/user and the image ID from ONE `docker image inspect`; the ID is validated (`sha256:<64 hex>`, or bare hex as podman-docker answers) and `docker run` starts that ID, so a re-tag in between cannot mismatch them; run-go mounts under that same user) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
 | `GPG_SECRET_KEY_FILE`/`GPG_OWNERTRUST_FILE` | ro mounts at `/run/host-gpg/`; passphrase preset; test-sign with `--pinentry-mode error` | if set (the setting is the opt-in) |
 | `SIGN_COMMITS=1` | literal `-e SIGN_COMMITS=1` (only for exactly `1`) | SSH-signs (`gpg.format=ssh`) with the throwaway key and prints its public key; only in the last arm of the signing chain (no forwarded agent, no key file) and only when SSH uses the throwaway key and the identity is real; idea-round chose SSH over a generated GPG key (no agent, no expiry; a GitHub *signing* key grants no repo access) |
 
@@ -232,9 +234,13 @@ space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
 `GPG_OWNERTRUST_FILE` always, and in `SSH_AUTH_SOCK`, `HOST_GPG_AGENT_SOCK` and
 `HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
 the pattern unexpanded), printing the variable names only. `scripts/check-env-test.sh`
-(in `make lint`, 85 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
-`check-host-paths`, the derived grep), precedence and `make help` with a `.env`
-present.
+(in `make lint`, 106 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
+`check-host-paths`, the derived grep), precedence, `make help` with a `.env`
+present, `run-*` starting the container by image ID (`sha256:` and bare hex), zero
+docker calls at parse time, `delete-*` with the image present and absent, hostile
+`REGISTRY_OWNER`, `IMAGE_NAME` and `GITHUB_USER` values staying data (one literal
+word through smoke-base, smoke-image, build-base, delete and smoke-red too), and the
+newline refusal.
 `make login` needs `GITHUB_PAT` (no gh fallback: that token lacks write:packages and
 would replace a working GHCR credential).
 
@@ -252,6 +258,13 @@ shell; a `.env` value is refused, as are `IMAGE_REGISTRY`/`REGISTRY_OWNER` there
 refused by the .env loader at parse time), log in, and run `check-public-image.sh --secrets`
 before `docker push`. go is local-only: `push-go` starts with `check-go-push`
 (`ALLOW_GO_PUSH=1`) before it logs in.
+Image, registry and build values reach recipes only `_shq`-quoted, so a backtick or
+`$(…)` in them is data: `check-registry` validates a quoted copy of `REGISTRY_OWNER`
+(command line or a crafted `origin` URL) and prints it with `%q`; `login` quotes
+`REGISTRY_USER`. A newline in `REGISTRY_OWNER`, `IMAGE_REGISTRY`, `UBUNTU_VERSION`,
+`IMAGE_*_NAME`, `*_INLINE_CACHE_NAME`, `BASE_IMAGE` or `IMG` is refused at parse time
+(`_NL_VARS`; the message names the variable, never the value), since `_shq` cannot
+quote across it. Remaining raw pastes are in BACKLOG.md.
 
 ## Profiles and the layer rule
 
@@ -319,7 +332,7 @@ arbitrary uid still runs the command.
   `UBUNTU_VERSION` (Makefile, passed `--build-arg`), `MISE_VERSION` (base Dockerfile
   `ARG`), the host-side lint images `HADOLINT_VERSION`/`ACTIONLINT_VERSION`/
   `RENOVATE_VERSION` (Makefile, tag@digest), and the CI Trivy CLI `TRIVY_CLI_VERSION`
-  (`main.yml` `env:`). The lint tools are not in mise because the `.mise.toml` files are
+  (`main.yml` `env:`, handed to `build-images.yml` as an input). The lint tools are not in mise because the `.mise.toml` files are
   image manifests installed INTO the images. Java/Maven/Go/.NET and every other in-image tool
   version live in the `.mise.toml` files — do NOT add language version vars back to the
   Makefile.
@@ -331,35 +344,58 @@ arbitrary uid still runs the command.
 `.github/workflows/main.yml` (`name: CI`) builds, smoke-tests, scans, signs and
 **publishes base + java + dotnet to GHCR**; go is built, smoke-tested and secret-scanned but never
 pushed. Jobs: `changes` (dorny/paths-filter: `images` =
-base/java/go/dotnet/scripts/Makefile/.env.example/.gitignore/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml,
-`dotnet` = dotnet/**, scripts/check-dotnet-support.sh, Makefile, main.yml;
+base/java/go/dotnet/scripts/Makefile/.env.example/.gitignore/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml/build-images.yml,
+`dotnet` = dotnet/**, scripts/check-dotnet-support.sh, Makefile, main.yml, build-images.yml;
 `config` = renovate.json/Makefile/workflows; changes outside these paths (docs, LICENSE,
 …) skip every image/config gate; the secret scan always runs) → `static-check`
 (`make lint`, incl. the offline check-dotnet-support fixture tests; Trivy fs vuln scan), `secrets` (Trivy fs secret scan of the whole tree,
 all severities, NO path filter; `trivy.yaml` → `trivy-secret.yaml` disables Trivy's
 builtin `markdown` allow rule so *.md files are scanned too) and `config-check`
 (`make actionlint` + `make renovate-validate`; needs only `changes` and gates only
-`ci-pass`) → `build` (needs `changes`, `static-check` AND `secrets`, by owner
-decision: nothing builds or publishes while the repo secret scan is red; build
-base+java → smoke → Trivy image scans, with `TRIVY_IMAGE_CONFIG_SCANNERS: secret`
-so the image config is scanned too → GHCR login → push (every non-PR event: main pushes and tags) → cosign keyless signing by digest → SBOM
-(base) → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live index; a new GA
-line only warns; placed here so an index outage stops only dotnet/go, never the base/java
-publish) → build dotnet → smoke dotnet → Trivy scan dotnet → push dotnet (non-PR) →
-cosign-sign dotnet (no SBOM, as java) → build go → smoke go → Trivy secret scan of go →
-disk usage) → `ci-pass` aggregator (the single required check; needs all five jobs). dotnet and go run after
+`ci-pass`) → `build-pr` (pull_request; token `contents: read`) OR `build-publish`
+(push to main or a `v*` tag; `packages: write` + `id-token: write`). Both need
+`changes`, `static-check` AND `secrets` (owner decision: nothing builds or publishes
+while the repo secret scan is red) and call the reusable
+`.github/workflows/build-images.yml` (input `publish: false|true`; it declares no
+`permissions:`, so it inherits exactly the caller's token). Its single `build` job:
+GHCR write probe with the job token (push-scoped token request + blob-upload POST:
+build-pr must read DENIED, build-publish ALLOWED, the opened upload session is
+DELETEd; runs before any login) → secret-scan canary (a `FROM scratch` image, never
+pushed, with a random JWT in a layer file and a random Slack webhook in `ENV`, both
+MEDIUM-rated; scanned with the same inputs as the image secret steps and both must be
+found by RuleID `jwt-token`/`slack-web-hook`, so a severity filter on those steps turns
+it red) → build base+java → smoke → per image a vuln scan (`vuln-type: os`,
+CRITICAL,HIGH) and a separate secret scan (all severities, layers + image config) →
+GHCR login → push → cosign keyless signing by digest → SBOM artifacts (base, java)
+→ SBOM check → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live
+index; a new GA line only warns; placed here so an index outage stops only dotnet/go,
+never the base/java publish) → build dotnet → smoke dotnet → Trivy vuln + secret
+scans dotnet → push dotnet → cosign-sign dotnet → SBOM artifact + check dotnet → free
+disk (`df -h /` before and after) → build go → smoke go → Trivy secret scan of go →
+disk usage. Login, push, sign and SBOM steps run only when `inputs.publish` AND
+`github.repository == 'AndriyKalashnykov/docker-ubuntu'`: the workflow is public and
+callable from any repo. SBOMs: `sbom-{base,java,dotnet}.spdx.json`, SPDX, artifact
+retention 90 days, each checked with jq to name its image and list > 100 packages.
+At trivy 0.77.0 `--scanners secret` reports image-config secrets with or without
+`TRIVY_IMAGE_CONFIG_SCANNERS: secret` (measured); the env var stays on every image
+secret step as a belt, and the canary does not test it. `ci-pass` (the single
+required check) needs all six jobs, fails on any failure/cancel, requires
+`changes.outputs.images` to be `true`/`false`, maps push → `build-publish` and
+pull_request → `build-pr` (that one must have succeeded when `images` is true), and
+fails on any other event. dotnet and go run after
 the base/java publish so a dotnet- or go-only failure turns the job red without blocking
 that publish. `.github/workflows/dotnet-support.yml` runs `make check-dotnet-support`
 (strict) weekly (cron) and on `workflow_dispatch`; red means a .NET line must be added
 or dropped in `dotnet/.mise.toml`. The GHCR login comes after the
-base/java scans so those scanners never run with registry credentials on disk; the job
-token (packages: write, id-token: write) is still in-process for the whole job (see
-BACKLOG.md). `trivy-secret.yaml` also holds the image-only false-positive allows (Maven's
+base/java scans so those scanners never run with registry credentials on disk; the
+dotnet and go scans run after it. On a publish run the token (packages: write,
+id-token: write) is in-process for the whole job (see BACKLOG.md); PR runs never hold
+it. `trivy-secret.yaml` also holds the image-only false-positive allows (Maven's
 stock settings.xml, Go stdlib test keys, the Go module cache, the ssl-cert snakeoil
 key). Trivy's CLI is pinned by `TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker
 layer cache on purpose: apt and get.docker.com are unpinned, so a replayed layer would
-ship stale packages behind a green scan. Push happens on every non-PR event (main pushes
-and tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. Renovate
+ship stale packages behind a green scan. Push happens on every `push` event (main and `v*`
+tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. Renovate
 (`renovate.json`) updates the Ubuntu tag (+ its pinned digest), Action SHAs, the mise
 ARG, every mise-pinned tool, the Makefile lint images (tag + digest) and the CI Trivy
 CLI (`TRIVY_CLI_VERSION`). java has its own Renovate group (`java temurin`), separate

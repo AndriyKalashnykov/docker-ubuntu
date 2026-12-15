@@ -186,12 +186,32 @@ export DOCKER_BUILDKIT=1
 # path with whitespace or a glob character would be silently skipped or reach docker
 # unexpanded. check-host-paths (a prerequisite of every run-*) refuses those first.
 _shq = '$(subst ','\'',$(1))'
+# _shq_mk: the same, for a value handed to a sub-make as VAR=value on its command
+# line (that make expands a `$` in it again, so each `$` is doubled first).
+_shq_mk = $(call _shq,$(subst $$,$$$$,$(1)))
+# Recipe-time image lookups for delete-*/cleanup. Nothing asks docker at PARSE time:
+# a parse-time $(shell docker ...) ran ~22 docker calls on every make invocation
+# (`make help` included) and pasted IMAGE_NAME/REGISTRY_OWNER into a shell unquoted.
+# _rmi_ref REF: remove every local image REF matches (the command is echoed).
+_rmi_ref = ids="$$(docker images --filter=reference=$(call _shq,$(1)) --format '{{.ID}}')"; [ -z "$$ids" ] || { echo docker rmi -f $$ids; docker rmi -f $$ids; }
+# _rmi_label KEY: remove the images carrying label KEY. No image sets a label with
+# this KEY today, so it removes nothing (kept as-is; see the backlog in CLAUDE.md).
+_rmi_label = ids="$$(docker images -q --filter label=$(call _shq,$(1)))"; [ -z "$$ids" ] || docker rmi -f $$ids
 HOST_GPG_AGENT_SOCK := $(shell gpgconf --list-dirs agent-extra-socket 2>/dev/null)
 tab := $(shell printf '\t')
 define _nl
 
 
 endef
+# A newline in a registry/image selector would split a recipe's shell command (and
+# _shq cannot quote across it): refused at parse time, naming the variable only.
+_NL_VARS := REGISTRY_OWNER IMAGE_REGISTRY UBUNTU_VERSION IMAGE_NAME IMAGE_INLINE_CACHE_NAME \
+            IMAGE_JAVA_NAME IMAGE_JAVA_INLINE_CACHE_NAME IMAGE_GO_NAME IMAGE_DOTNET_NAME \
+            IMAGE_DOTNET_INLINE_CACHE_NAME BASE_IMAGE IMG
+_NL_BAD := $(strip $(foreach v,$(_NL_VARS),$(if $(findstring $(_nl),$($(v))),$(v))))
+ifneq ($(_NL_BAD),)
+$(error $(_NL_BAD): contains a newline; a registry or image name must be a single line)
+endif
 _bad_path = $(or $(findstring $(space),$(1)),$(findstring $(tab),$(1)),$(findstring $(_nl),$(1)),$(findstring *,$(1)),$(findstring ?,$(1)),$(findstring [,$(1)))
 # Every host path that goes through $(wildcard) below (the agent sockets and ~/.ssh
 # only matter with TRUST_CONTAINER=1).
@@ -232,13 +252,23 @@ RUN_CREDS += $(if $(GIT_USER_NAME),-e GIT_USER_NAME) \
 # say what the NEXT build would use. TRUST_CONTAINER is decided here, at make time
 # ($(filter 1,...)), never pasted raw into the shell. $(comma) keeps the Docker-
 # socket warning one $(if) argument.
+# The image is resolved ONCE, by one `docker image inspect` that returns its id and
+# its DEV_UID/DEV_GID/DEV_USER, and `docker run` starts that id (sha256:<hex>, or the
+# bare <hex> podman-docker returns): a tag re-pointed
+# between the inspect and the run (a concurrent build or pull) cannot hand the
+# container a uid/user read from a different image. $(2) (extra docker args) may use
+# the shell variables rt_user/rt_uid/rt_gid set here (run-go mounts under rt_user).
 comma := ,
 define run-image
 	@set -euo pipefail; \
-	env_of_img="$$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $(call _shq,$(1)) 2>/dev/null || true)"; \
-	rt_uid="$$(sed -n 's/^DEV_UID=//p' <<< "$$env_of_img")"; rt_gid="$$(sed -n 's/^DEV_GID=//p' <<< "$$env_of_img")"; \
-	if ! [[ "$$rt_uid" =~ ^[0-9]+$$ && "$$rt_gid" =~ ^[0-9]+$$ ]]; then \
-		echo "ERROR: cannot read DEV_UID/DEV_GID from image "$(call _shq,$(1))" (not built, or built from an older base); build it first" >&2; exit 1; fi; \
+	meta="$$(docker image inspect -f '{{println .Id}}{{range .Config.Env}}{{println .}}{{end}}' $(call _shq,$(1)) 2>/dev/null || true)"; \
+	rt_id="$$(sed -n 1p <<< "$$meta")"; \
+	rt_uid="$$(sed -n '2,$$ {/^DEV_UID=/{s///p;q;}}' <<< "$$meta")"; rt_gid="$$(sed -n '2,$$ {/^DEV_GID=/{s///p;q;}}' <<< "$$meta")"; \
+	rt_user="$$(sed -n '2,$$ {/^DEV_USER=/{s///p;q;}}' <<< "$$meta")"; \
+	if ! [[ "$$rt_id" =~ ^(sha256:)?[0-9a-f]{64}$$ ]]; then \
+		echo "ERROR: cannot resolve image "$(call _shq,$(1))" to an image id (not built?); build it first" >&2; exit 1; fi; \
+	if ! [[ "$$rt_uid" =~ ^[0-9]+$$ && "$$rt_gid" =~ ^[0-9]+$$ && "$$rt_user" =~ ^[a-z_][a-z0-9_-]*$$ ]]; then \
+		echo "ERROR: cannot read DEV_UID/DEV_GID/DEV_USER from image "$(call _shq,$(1))" (built from an older base?); build it first" >&2; exit 1; fi; \
 	trust=$(if $(filter 1,$(TRUST_CONTAINER)),1,0); \
 	sec="$$(mktemp -d -p "$${XDG_RUNTIME_DIR:-/dev/shm}" docker-ubuntu.XXXXXX)"; \
 	trap 'rm -rf "$$sec"' EXIT; chmod 700 "$$sec"; m=(); \
@@ -256,7 +286,7 @@ define run-image
 	if [ "$$trust" != 1 ]; then echo "run: host ssh/gpg agents, ~/.ssh keys and the gh token are NOT forwarded (TRUST_CONTAINER=1 forwards them; see README)" >&2; fi; \
 	$(if $(findstring docker.sock,$(2)),echo "run: the host Docker socket is mounted$(comma) which gives this container root on the host$(comma) with or without TRUST_CONTAINER=1" >&2;) \
 	$(if $(and $(SIGN_COMMITS),$(filter-out 1,$(SIGN_COMMITS))),echo "run: SIGN_COMMITS is set but not 1; ignored (only exactly 1 enables it)" >&2;) \
-	docker run -it --rm --tmpfs "/run/docker-ubuntu:uid=$$rt_uid,gid=$$rt_gid,mode=0700,size=16m" $(RUN_CREDS) "$${m[@]}" $(2) $(call _shq,$(1)) bash
+	docker run -it --rm --tmpfs "/run/docker-ubuntu:uid=$$rt_uid,gid=$$rt_gid,mode=0700,size=16m" $(RUN_CREDS) "$${m[@]}" $(2) "$$rt_id" bash
 endef
 
 # make sure docker is installed
@@ -295,20 +325,24 @@ check-host-paths:
 	@$(if $(_BAD_HOST_PATHS),printf '%s\n' 'ERROR: $(_BAD_HOST_PATHS): a host path for run-* may not contain whitespace or a glob character (* ? [): make'\''s $$(wildcard) would skip the mount or pass the pattern to docker unexpanded; move/rename the file' >&2; exit 1,:)
 
 #check-registry: @ Fail unless the registry owner (derived from the origin remote) is usable
+# The value reaches the shell only _shq-quoted (one literal word: a backtick, `$(...)`
+# or quote in it is data, never code) and is validated from that copy; the error
+# prints it with printf %q, never pasted into the message text.
 check-registry:
-	@[ -n "$(REGISTRY_OWNER)" ] || { echo "ERROR: REGISTRY_OWNER is empty: no GitHub 'origin' remote to derive it from. Pass it: make <target> REGISTRY_OWNER=<github-owner>"; exit 1; }
-	@[[ "$(REGISTRY_OWNER)" =~ ^[a-z0-9][a-z0-9-]*$$ ]] || { echo "ERROR: REGISTRY_OWNER '$(REGISTRY_OWNER)' is not a valid lowercase GHCR namespace"; exit 1; }
+	@o=$(call _shq,$(REGISTRY_OWNER)); \
+	[ -n "$$o" ] || { echo "ERROR: REGISTRY_OWNER is empty: no GitHub 'origin' remote to derive it from. Pass it: make <target> REGISTRY_OWNER=<github-owner>"; exit 1; }; \
+	[[ $$o =~ ^[a-z0-9][a-z0-9-]*$$ ]] || { printf 'ERROR: REGISTRY_OWNER %q is not a valid lowercase GHCR namespace\n' "$$o"; exit 1; }
 
 #login: @ Log in to GHCR (needs GITHUB_PAT with write:packages, exported in the shell)
 login: check-env check-registry
-	@[ -n "$(REGISTRY_USER)" ] || { echo "ERROR: set GITHUB_USER (or REGISTRY_USER) to the token's GitHub login"; exit 1; }
+	@[ -n $(call _shq,$(REGISTRY_USER)) ] || { echo "ERROR: set GITHUB_USER (or REGISTRY_USER) to the token's GitHub login"; exit 1; }
 	@# No `gh auth token` fallback: that token has no write:packages, and logging in with it
 	@# would replace a working GHCR credential in ~/.docker/config.json. Piped, never argv.
-	@[ -n "$${GITHUB_PAT:-}" ] || { echo "ERROR: export GITHUB_PAT (a PAT with write:packages) to log in to $(IMAGE_REGISTRY)"; exit 1; }
-	@printf '%s' "$$GITHUB_PAT" | docker login $(IMAGE_REGISTRY) -u "$(REGISTRY_USER)" --password-stdin
+	@[ -n "$${GITHUB_PAT:-}" ] || { echo "ERROR: export GITHUB_PAT (a PAT with write:packages) to log in to "$(call _shq,$(IMAGE_REGISTRY)); exit 1; }
+	@printf '%s' "$$GITHUB_PAT" | docker login $(call _shq,$(IMAGE_REGISTRY)) -u $(call _shq,$(REGISTRY_USER)) --password-stdin
 
-#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (offline)
-lint: check-env lint-scripts-exec check-env-test check-dotnet-support-test check-image-wiring
+#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring + smoke dr wrapper (offline)
+lint: check-env lint-scripts-exec check-env-test check-dotnet-support-test check-image-wiring check-smoke-dr
 	@FILES="$$(git ls-files '*Dockerfile')"; \
 		N=$$(printf '%s\n' "$$FILES" | grep -c . || true); \
 		if [ "$$N" -eq 0 ]; then echo "ERROR: lint found no tracked Dockerfiles"; exit 1; fi; \
@@ -346,25 +380,25 @@ renovate-validate: check-env
 
 #smoke-image: @ Smoke-test an already-built image (IMG=... MANIFESTS=...)
 smoke-image: check-env
-	@if [ -z "$(IMG)" ] || [ -z "$(MANIFESTS)" ]; then \
+	@if [ -z $(call _shq,$(IMG)) ] || [ -z "$(MANIFESTS)" ]; then \
 		echo 'usage: make smoke-image IMG=<image> MANIFESTS="base/.mise.toml [java/.mise.toml]"'; exit 2; fi
-	@./scripts/smoke-image.sh "$(IMG)" $(MANIFESTS)
+	@./scripts/smoke-image.sh $(call _shq,$(IMG)) $(MANIFESTS)
 
 #smoke-base: @ Run every base mise tool inside the built base image and check its pinned version
 smoke-base: build-base
-	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_NAME) MANIFESTS="base/.mise.toml"
+	@$(MAKE) --no-print-directory smoke-image IMG=$(call _shq_mk,$(IMAGE_NAME)) MANIFESTS="base/.mise.toml"
 
 #smoke-java: @ Same check for the java image (base + java tools)
 smoke-java: build-java
-	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_JAVA_NAME) MANIFESTS="base/.mise.toml java/.mise.toml"
+	@$(MAKE) --no-print-directory smoke-image IMG=$(call _shq_mk,$(IMAGE_JAVA_NAME)) MANIFESTS="base/.mise.toml java/.mise.toml"
 
 #smoke-go: @ Same check for the go image (base + go tools)
 smoke-go: build-go
-	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_GO_NAME) MANIFESTS="base/.mise.toml go/.mise.toml"
+	@$(MAKE) --no-print-directory smoke-image IMG=$(call _shq_mk,$(IMAGE_GO_NAME)) MANIFESTS="base/.mise.toml go/.mise.toml"
 
 #smoke-dotnet: @ Same check for the dotnet image (base + every pinned .NET SDK + default = newest)
 smoke-dotnet: build-dotnet
-	@$(MAKE) --no-print-directory smoke-image IMG=$(IMAGE_DOTNET_NAME) MANIFESTS="base/.mise.toml dotnet/.mise.toml"
+	@$(MAKE) --no-print-directory smoke-image IMG=$(call _shq_mk,$(IMAGE_DOTNET_NAME)) MANIFESTS="base/.mise.toml dotnet/.mise.toml"
 
 #check-dotnet-support: @ Fail when the pinned .NET lines differ from Microsoft's supported set (MODE=--pr: new GA line only warns)
 check-dotnet-support:
@@ -374,13 +408,17 @@ check-dotnet-support:
 check-image-wiring:
 	@./scripts/check-image-wiring.sh
 
+#check-smoke-dr: @ Fail if scripts/smoke-image.sh starts a container without its labelled dr wrapper (part of lint)
+check-smoke-dr:
+	@./scripts/check-smoke-dr.sh
+
 #check-dotnet-support-test: @ Offline fixture tests for check-dotnet-support (every pass/fail arm; part of lint)
 check-dotnet-support-test:
 	@./scripts/check-dotnet-support-test.sh
 
 #smoke-red: @ RED-prove the smoke check on throwaway broken images (needs base + java + dotnet built)
 smoke-red: check-env
-	@./scripts/smoke-red-test.sh $(IMAGE_NAME) $(IMAGE_JAVA_NAME) $(IMAGE_DOTNET_NAME)
+	@./scripts/smoke-red-test.sh $(call _shq,$(IMAGE_NAME)) $(call _shq,$(IMAGE_JAVA_NAME)) $(call _shq,$(IMAGE_DOTNET_NAME))
 
 # --- Multi-arch (arm64): PREPARED but DISABLED — builds are amd64-only for now ---
 # The images are arm64-ready: no arch-specific assets remain (gcloud removed,
@@ -399,13 +437,13 @@ smoke-red: check-env
 
 #build-base-inline-cache: @ Build remote cache for the base image
 build-base-inline-cache: check-local-push check-env check-registry login
-	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) --build-arg USER_UID=$(USER_UID) --build-arg USER_GID=$(USER_GID) --build-arg USER_NAME=$(USER_NAME) -t $(IMAGE_INLINE_CACHE_NAME) ./base
-	@./scripts/check-public-image.sh --secrets $(IMAGE_INLINE_CACHE_NAME)
-	@docker push $(IMAGE_INLINE_CACHE_NAME)
+	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) --build-arg USER_UID=$(call _shq,$(USER_UID)) --build-arg USER_GID=$(call _shq,$(USER_GID)) --build-arg USER_NAME=$(call _shq,$(USER_NAME)) -t $(call _shq,$(IMAGE_INLINE_CACHE_NAME)) ./base
+	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_INLINE_CACHE_NAME))
+	@docker push $(call _shq,$(IMAGE_INLINE_CACHE_NAME))
 
 #build-base: @ Build base image
 build-base: check-env check-registry
-	@docker build --build-arg IMAGE_LABEL=$(IMAGE) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) --build-arg USER_UID=$(USER_UID) --build-arg USER_GID=$(USER_GID) --build-arg USER_NAME=$(USER_NAME) -t $(IMAGE_NAME) ./base
+	@docker build --build-arg IMAGE_LABEL=$(IMAGE) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) --build-arg USER_UID=$(call _shq,$(USER_UID)) --build-arg USER_GID=$(call _shq,$(USER_GID)) --build-arg USER_NAME=$(call _shq,$(USER_NAME)) -t $(call _shq,$(IMAGE_NAME)) ./base
 
 #run-base: @ Run base image
 run-base: check-env check-registry check-host-paths
@@ -413,48 +451,24 @@ run-base: check-env check-registry check-host-paths
 
 #push-base: @ Push base image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image)
 push-base: check-local-push login build-base
-	@./scripts/check-public-image.sh --secrets $(IMAGE_NAME)
-	@docker push $(IMAGE_NAME)
-
-IMAGE_CMD := docker images --filter=reference=$(IMAGE_NAME) --format "{{.ID}}" | awk '{print $$1}'
-IMAGE_ID  := $(shell $(IMAGE_CMD))
-IMAGE_CNT := $(shell $(IMAGE_CMD) | wc -l)
-
-IMAGE_CACHE_CMD := docker images --filter=reference=$(IMAGE_INLINE_CACHE_NAME) --format "{{.ID}}" | awk '{print $$1}'
-IMAGE_CACHE_ID  := $(shell $(IMAGE_CACHE_CMD))
-IMAGE_CACHE_CNT := $(shell $(IMAGE_CACHE_CMD) | wc -l)
-
-IMAGE_LAYER_CMD := docker images -q --filter label=$(IMAGE)
-IMAGE_LAYER_CNT := $(shell $(IMAGE_LAYER_CMD) | wc -l)
+	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_NAME))
+	@docker push $(call _shq,$(IMAGE_NAME))
 
 #delete-base: @ Delete base image locally
 delete-base: check-env
-
-ifeq ($(shell test $(IMAGE_CNT) -gt 0; echo $$?),0)
-# remove image
-	docker rmi -f $(IMAGE_ID)
-endif
-
-ifeq ($(shell test $(IMAGE_LAYER_CNT) -gt 0; echo $$?),0)
-# remove image layers
-	@docker rmi -f $$($(IMAGE_LAYER_CMD))
-endif
-
-ifeq ($(shell test $(IMAGE_CACHE_CNT) -gt 0; echo $$?),0)
-# remove image inline cache
-	docker rmi -f $(IMAGE_CACHE_ID)
-endif
-
+	@$(call _rmi_ref,$(IMAGE_NAME))
+	@$(call _rmi_label,$(IMAGE))
+	@$(call _rmi_ref,$(IMAGE_INLINE_CACHE_NAME))
 
 #build-java-inline-cache: @ Build remote cache for the java dev image
 build-java-inline-cache: check-local-push check-env build-base login
-	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE_JAVA) --build-arg BASE_IMAGE=$(BASE_IMAGE) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) -t $(IMAGE_JAVA_INLINE_CACHE_NAME) ./java
-	@./scripts/check-public-image.sh --secrets $(IMAGE_JAVA_INLINE_CACHE_NAME)
-	@docker push $(IMAGE_JAVA_INLINE_CACHE_NAME)
+	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE_JAVA) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_JAVA_INLINE_CACHE_NAME)) ./java
+	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_JAVA_INLINE_CACHE_NAME))
+	@docker push $(call _shq,$(IMAGE_JAVA_INLINE_CACHE_NAME))
 
 #build-java: @ Build java dev image
 build-java: check-env build-base
-	@docker build --build-arg IMAGE_LABEL=$(IMAGE_JAVA) --build-arg BASE_IMAGE=$(BASE_IMAGE) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) -t $(IMAGE_JAVA_NAME) ./java
+	@docker build --build-arg IMAGE_LABEL=$(IMAGE_JAVA) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_JAVA_NAME)) ./java
 
 #run-java: @ Run java dev image
 run-java: check-env check-registry check-host-paths
@@ -462,47 +476,24 @@ run-java: check-env check-registry check-host-paths
 
 #push-java: @ Push java dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image)
 push-java: check-local-push login build-java
-	@./scripts/check-public-image.sh --secrets $(IMAGE_JAVA_NAME)
-	@docker push $(IMAGE_JAVA_NAME)
-
-IMAGE_JAVA_CMD := docker images --filter=reference=$(IMAGE_JAVA_NAME) --format "{{.ID}}" | awk '{print $$1}'
-IMAGE_JAVA_ID  := $(shell $(IMAGE_JAVA_CMD))
-IMAGE_JAVA_CNT := $(shell $(IMAGE_JAVA_CMD) | wc -l)
-
-IMAGE_JAVA_CACHE_CMD := docker images --filter=reference=$(IMAGE_JAVA_INLINE_CACHE_NAME) --format "{{.ID}}" | awk '{print $$1}'
-IMAGE_JAVA_CACHE_ID  := $(shell $(IMAGE_JAVA_CACHE_CMD))
-IMAGE_JAVA_CACHE_CNT := $(shell $(IMAGE_JAVA_CACHE_CMD) | wc -l)
-
-IMAGE_JAVA_LAYER_CMD := docker images -q --filter label=$(IMAGE_JAVA)
-IMAGE_JAVA_LAYER_CNT := $(shell $(IMAGE_JAVA_LAYER_CMD) | wc -l)
+	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_JAVA_NAME))
+	@docker push $(call _shq,$(IMAGE_JAVA_NAME))
 
 #delete-java: @ Delete java dev image locally
 delete-java: check-env
-
-ifeq ($(shell test $(IMAGE_JAVA_CNT) -gt 0; echo $$?),0)
-# remove image
-	docker rmi -f $(IMAGE_JAVA_ID)
-endif
-
-ifeq ($(shell test $(IMAGE_JAVA_LAYER_CNT) -gt 0; echo $$?),0)
-# remove image layers
-	@docker rmi -f $$($(IMAGE_JAVA_LAYER_CMD))
-endif
-
-ifeq ($(shell test $(IMAGE_JAVA_CACHE_CNT) -gt 0; echo $$?),0)
-# remove image inline cache
-	docker rmi -f $(IMAGE_JAVA_CACHE_ID)
-endif
+	@$(call _rmi_ref,$(IMAGE_JAVA_NAME))
+	@$(call _rmi_label,$(IMAGE_JAVA))
+	@$(call _rmi_ref,$(IMAGE_JAVA_INLINE_CACHE_NAME))
 
 #build-dotnet-inline-cache: @ Build remote cache for the dotnet dev image
 build-dotnet-inline-cache: check-local-push check-env build-base login
-	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg BASE_IMAGE=$(BASE_IMAGE) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) -t $(IMAGE_DOTNET_INLINE_CACHE_NAME) ./dotnet
-	@./scripts/check-public-image.sh --secrets $(IMAGE_DOTNET_INLINE_CACHE_NAME)
-	@docker push $(IMAGE_DOTNET_INLINE_CACHE_NAME)
+	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_DOTNET_INLINE_CACHE_NAME)) ./dotnet
+	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_DOTNET_INLINE_CACHE_NAME))
+	@docker push $(call _shq,$(IMAGE_DOTNET_INLINE_CACHE_NAME))
 
 #build-dotnet: @ Build dotnet dev image (supported .NET SDK lines, default = newest)
 build-dotnet: check-env build-base
-	@docker build --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg BASE_IMAGE=$(BASE_IMAGE) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) -t $(IMAGE_DOTNET_NAME) ./dotnet
+	@docker build --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_DOTNET_NAME)) ./dotnet
 
 #run-dotnet: @ Run dotnet dev image
 run-dotnet: check-env check-registry check-host-paths
@@ -510,83 +501,32 @@ run-dotnet: check-env check-registry check-host-paths
 
 #push-dotnet: @ Push dotnet dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image)
 push-dotnet: check-local-push login build-dotnet
-	@./scripts/check-public-image.sh --secrets $(IMAGE_DOTNET_NAME)
-	@docker push $(IMAGE_DOTNET_NAME)
-
-IMAGE_DOTNET_CMD := docker images --filter=reference=$(IMAGE_DOTNET_NAME) --format "{{.ID}}" | awk '{print $$1}'
-IMAGE_DOTNET_ID  := $(shell $(IMAGE_DOTNET_CMD))
-IMAGE_DOTNET_CNT := $(shell $(IMAGE_DOTNET_CMD) | wc -l)
-
-IMAGE_DOTNET_CACHE_CMD := docker images --filter=reference=$(IMAGE_DOTNET_INLINE_CACHE_NAME) --format "{{.ID}}" | awk '{print $$1}'
-IMAGE_DOTNET_CACHE_ID  := $(shell $(IMAGE_DOTNET_CACHE_CMD))
-IMAGE_DOTNET_CACHE_CNT := $(shell $(IMAGE_DOTNET_CACHE_CMD) | wc -l)
-
-IMAGE_DOTNET_LAYER_CMD := docker images -q --filter label=$(IMAGE_DOTNET)
-IMAGE_DOTNET_LAYER_CNT := $(shell $(IMAGE_DOTNET_LAYER_CMD) | wc -l)
+	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_DOTNET_NAME))
+	@docker push $(call _shq,$(IMAGE_DOTNET_NAME))
 
 #delete-dotnet: @ Delete dotnet dev image locally
 delete-dotnet: check-env
-
-ifeq ($(shell test $(IMAGE_DOTNET_CNT) -gt 0; echo $$?),0)
-# remove image
-	docker rmi -f $(IMAGE_DOTNET_ID)
-endif
-
-ifeq ($(shell test $(IMAGE_DOTNET_LAYER_CNT) -gt 0; echo $$?),0)
-# remove image layers
-	@docker rmi -f $$($(IMAGE_DOTNET_LAYER_CMD))
-endif
-
-ifeq ($(shell test $(IMAGE_DOTNET_CACHE_CNT) -gt 0; echo $$?),0)
-# remove image inline cache
-	docker rmi -f $(IMAGE_DOTNET_CACHE_ID)
-endif
-
-CNT_TAG_CMD     := docker images | grep '<none>' | awk '{print $$3}'
-CNT_TAG         := $(shell $(CNT_TAG_CMD) | wc -l)
-
-CNT_EXITED_CMD  := docker ps -qa --no-trunc --filter 'status=exited'
-CNT_EXITED      := $(shell $(CNT_EXITED_CMD) | wc -l)
-
-CNT_NETWORK_CMD := docker network ls | awk '$$3 == "bridge" && $$2 != "bridge" { print $$1 }'
-CNT_NETWORK     := $(shell $(CNT_NETWORK_CMD) | wc -l)
-
-CNT_DANGLING_CMD := docker volume ls -qf dangling=true
-CNT_DANGLING     := $(shell $(CNT_DANGLING_CMD) | wc -l)
-
+	@$(call _rmi_ref,$(IMAGE_DOTNET_NAME))
+	@$(call _rmi_label,$(IMAGE_DOTNET))
+	@$(call _rmi_ref,$(IMAGE_DOTNET_INLINE_CACHE_NAME))
 
 #build-go: @ Build go dev image (no secrets — image is credential-free)
 build-go: check-env build-base
-	@docker build --build-arg IMAGE_LABEL=$(IMAGE_GO) --build-arg BASE_IMAGE=$(BASE_IMAGE) --build-arg UBUNTU_VERSION=$(UBUNTU_VERSION) -t $(IMAGE_GO_NAME) ./go
+	@docker build --build-arg IMAGE_LABEL=$(IMAGE_GO) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_GO_NAME)) ./go
 
 #run-go: @ Run go dev image (DooD socket + cwd mount + the same runtime credentials as every run-*)
 run-go: check-env check-registry check-host-paths
-	$(call run-image,$(IMAGE_GO_NAME),--group-add "$$(stat -c '%g' /var/run/docker.sock)" -v /var/run/docker.sock:/var/run/docker.sock -v "$$(pwd):/home/$$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $(call _shq,$(IMAGE_GO_NAME)) | sed -n 's/^DEV_USER=//p')/host_launchdir" $(if $(GOPRIVATE),-e GOPRIVATE) --name docker-ubuntu-go)
+	$(call run-image,$(IMAGE_GO_NAME),--group-add "$$(stat -c '%g' /var/run/docker.sock)" -v /var/run/docker.sock:/var/run/docker.sock -v "$$(pwd):/home/$$rt_user/host_launchdir" $(if $(GOPRIVATE),-e GOPRIVATE) --name docker-ubuntu-go)
 
 #push-go: @ Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1)
 push-go: check-go-push login build-go
-	@./scripts/check-public-image.sh --secrets $(IMAGE_GO_NAME)
-	@docker push $(IMAGE_GO_NAME)
-
-IMAGE_GO_CMD := docker images --filter=reference=$(IMAGE_GO_NAME) --format "{{.ID}}" | awk '{print $$1}'
-IMAGE_GO_ID  := $(shell $(IMAGE_GO_CMD))
-IMAGE_GO_CNT := $(shell $(IMAGE_GO_CMD) | wc -l)
-
-IMAGE_GO_LAYER_CMD := docker images -q --filter label=$(IMAGE_GO)
-IMAGE_GO_LAYER_CNT := $(shell $(IMAGE_GO_LAYER_CMD) | wc -l)
+	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_GO_NAME))
+	@docker push $(call _shq,$(IMAGE_GO_NAME))
 
 #delete-go: @ Delete go dev image locally
 delete-go: check-env
-
-ifeq ($(shell test $(IMAGE_GO_CNT) -gt 0; echo $$?),0)
-# remove image
-	docker rmi -f $(IMAGE_GO_ID)
-endif
-
-ifeq ($(shell test $(IMAGE_GO_LAYER_CNT) -gt 0; echo $$?),0)
-# remove image layers
-	@docker rmi -f $$($(IMAGE_GO_LAYER_CMD))
-endif
+	@$(call _rmi_ref,$(IMAGE_GO_NAME))
+	@$(call _rmi_label,$(IMAGE_GO))
 
 #build-all: @ Build base + go + java + dotnet images
 build-all: check-env build-base build-go build-java build-dotnet
@@ -611,30 +551,15 @@ build-push-all: check-env build-base-inline-cache build-base push-base build-jav
 
 #cleanup: @ Cleanup docker images, containers, volumes, networks, build cache
 cleanup: delete-go delete-dotnet delete-java delete-base
-
-ifeq ($(shell test $(CNT_TAG) -gt 0; echo $$?),0)
-# remove tagged <none>
-	@docker rmi -f $$($(CNT_TAG_CMD))
-endif
-
-ifeq ($(shell test $(CNT_EXITED) -gt 0; echo $$?),0)
-# remove docker containers exited
-	@docker rm $$($(CNT_EXITED_CMD))
-endif
-
-ifeq ($(shell test $(CNT_NETWORK) -gt 0; echo $$?),0)
-# remove networks
-	@docker network rm -q $$($(CNT_NETWORK_CMD))
-endif
-
-ifeq ($(shell test $(CNT_DANGLING) -gt 0; echo $$?),0)
-# remove volumes
-	@docker volume rm $$($(CNT_DANGLING_CMD))
-endif
-
+	@# Each list is read when the recipe runs: untagged <none> images, exited
+	@# containers, user-defined bridge networks, dangling volumes; then the build cache.
+	@ids="$$(docker images | awk '/<none>/ {print $$3}')"; [ -z "$$ids" ] || docker rmi -f $$ids
+	@ids="$$(docker ps -qa --no-trunc --filter 'status=exited')"; [ -z "$$ids" ] || docker rm $$ids
+	@ids="$$(docker network ls | awk '$$3 == "bridge" && $$2 != "bridge" { print $$1 }')"; [ -z "$$ids" ] || docker network rm -q $$ids
+	@ids="$$(docker volume ls -qf dangling=true)"; [ -z "$$ids" ] || docker volume rm $$ids
 	@docker builder prune -af
 
-.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring \
+.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-smoke-dr \
 	build-base-inline-cache build-base run-base push-base delete-base \
 	build-java-inline-cache build-java run-java push-java delete-java \
 	build-go run-go push-go delete-go \

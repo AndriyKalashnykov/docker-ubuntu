@@ -13,6 +13,7 @@
 #
 # PASS requires all of: docker rc 0, last output line exactly `SMOKE-PASS`, and a
 # `checked=N` line with N >= MIN_TOOLS. A truncated or swallowed verdict fails.
+# shellcheck disable=SC2016  # the single-quoted bodies run in the container shell, not here
 set -euo pipefail
 [ "$#" -ge 2 ] || { echo "usage: $0 IMAGE MISE_TOML [MISE_TOML...]" >&2; exit 2; }
 img="$1"; shift
@@ -61,6 +62,10 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+# EVERY container this script starts goes through dr, so the trap finds them by label;
+# `make lint` (scripts/check-smoke-dr.sh) fails on a raw one. NOT covered: the 4
+# unlabelled `docker run --rm` containers check-public-image.sh (called at the end)
+# starts itself, so an interrupt during that step can still leave one behind.
 dr() { docker run --label "$smoke_label" "$@"; }
 
 # A variant pins its tools in a GLOBAL conf.d fragment, and mise lets the base
@@ -111,7 +116,7 @@ for wd in /tmp ""; do
   label="${wd:-WORKDIR}"
   wd_args=(); [ -z "$wd" ] || wd_args=(-w "$wd")
   rc=0
-  out="$(docker run --rm -i --network none "${wd_args[@]}" \
+  out="$(dr --rm -i --network none "${wd_args[@]}" \
     -e MISE_NOT_FOUND_AUTO_INSTALL=false -e MIN_TOOLS="$min_tools" -e EXPECT_MULTI="$expect_multi" \
     "$img_id" bash -s < "$(dirname "$0")/smoke-in-image.sh" 2>&1)" || rc=$?
   echo "smoke: --- cwd=$label ---"
@@ -149,7 +154,7 @@ print(" ".join(sorted(set(map(str, v)), key=lambda s: tuple(int(x) for x in s.sp
 if [ -n "$dotnet_versions" ]; then
   n_want=$(wc -w <<< "$dotnet_versions")
   rc=0
-  out="$(docker run --rm -i --network none -w /tmp --entrypoint bash \
+  out="$(dr --rm -i --network none -w /tmp --entrypoint bash \
     -e SDKS="$dotnet_versions" "$img_id" -s <<'APP' 2>&1
 set -uo pipefail
 ok=0
@@ -196,24 +201,24 @@ for f in sys.argv[1:]:
     with open(f, "rb") as fh: t.update(tomllib.load(fh).get("tools", {}))
 print(" ".join(sorted(t)))' "$@")" || true
 sh_fail=""
-o="$(docker run --rm --network none -w /tmp "$img_id" bash -c 'printf "%s|" "a b" c' 2>/dev/null)" || true
+o="$(dr --rm --network none -w /tmp "$img_id" bash -c 'printf "%s|" "a b" c' 2>/dev/null)" || true
 [ "$o" = "a b|c|" ] || sh_fail="$sh_fail quoting/stdout:[${o:0:80}]"
-o="$(docker run --rm --network none -w /tmp "$img_id" bash -c umask 2>/dev/null)" || true
+o="$(dr --rm --network none -w /tmp "$img_id" bash -c umask 2>/dev/null)" || true
 [ "$o" = "0022" ] || sh_fail="$sh_fail umask:[$o]"
 # BASH_ENV makes a non-interactive bash read ~/.bashrc (plain `bash -c` never does),
 # so this leg can actually fail when .bashrc prints before its interactive guard.
-o="$(docker run --rm --network none --entrypoint bash -e BASH_ENV=/home/"$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$img_id" | sed -n 's/^DEV_USER=//p')"/.bashrc "$img_id" -c true 2>&1)" || true
+o="$(dr --rm --network none --entrypoint bash -e BASH_ENV=/home/"$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$img_id" | sed -n 's/^DEV_USER=//p')"/.bashrc "$img_id" -c true 2>&1)" || true
 [ -z "$o" ] || sh_fail="$sh_fail noninteractive-output:[${o:0:80}]"
-o="$(docker run --rm --network none --entrypoint bash "$img_id" -lc true 2>&1)" || true
+o="$(dr --rm --network none --entrypoint bash "$img_id" -lc true 2>&1)" || true
 [ -z "$o" ] || sh_fail="$sh_fail login-noninteractive-output:[${o:0:80}]"
-o="$(docker run --rm --network none -w /tmp --entrypoint bash "$img_id" -ic \
+o="$(dr --rm --network none -w /tmp --entrypoint bash "$img_id" -ic \
   'echo "MS=$MISE_SHELL"; alias k >/dev/null 2>&1 && echo K=1; git config --get alias.lg >/dev/null && echo LG=1' 2>/dev/null)" || true
 for want in MS=bash K=1 LG=1; do grep -qx "$want" <<< "$o" || sh_fail="$sh_fail interactive:$want"; done
-o="$(docker run --rm --network none -w /tmp --entrypoint bash "$img_id" -lic 'echo "MS=$MISE_SHELL"' 2>/dev/null)" || true
+o="$(dr --rm --network none -w /tmp --entrypoint bash "$img_id" -lic 'echo "MS=$MISE_SHELL"' 2>/dev/null)" || true
 grep -qx 'MS=bash' <<< "$o" || sh_fail="$sh_fail login:MS=bash"
 # check-ignore exits 0 = ignored, 1 = not ignored, 128 = error; setup is checked on
 # its own so a failed setup cannot read as "not ignored".
-o="$(docker run --rm --network none -w /tmp "${RTMNT[@]}" "$img_id" bash -c 'pgrep -c gpg-agent || true
+o="$(dr --rm --network none -w /tmp "${RTMNT[@]}" "$img_id" bash -c 'pgrep -c gpg-agent || true
   mkdir -p v/vendor/github.com/x && cd v && git init -q && touch vendor/github.com/x/a.go .DS_Store && echo SETUP=ok
   git check-ignore -q vendor/github.com/x/a.go; echo "VENDOR_RC=$?"
   git check-ignore -q .DS_Store; echo "DSSTORE_RC=$?"' 2>/dev/null)" || true
@@ -474,32 +479,32 @@ fi
 # gpg works where the entrypoint never runs (-u 0, --entrypoint, as `docker exec`,
 # CI `container:` steps and k8s `command:` do): no image ENV may point it at a
 # directory only the entrypoint creates.
-o="$(docker run --rm --network none -u 0 "$img_id" gpg --batch --list-keys 2>&1 >/dev/null; echo "RC=$?")" || true
+o="$(dr --rm --network none -u 0 "$img_id" gpg --batch --list-keys 2>&1 >/dev/null; echo "RC=$?")" || true
 grep -qx 'RC=0' <<< "$o" || sh_fail="$sh_fail gpg-as-root:[$(head -1 <<< "$o")]"
-o="$(docker run --rm --network none --entrypoint gpg "$img_id" --batch --list-keys 2>&1 >/dev/null; echo "RC=$?")" || true
+o="$(dr --rm --network none --entrypoint gpg "$img_id" --batch --list-keys 2>&1 >/dev/null; echo "RC=$?")" || true
 grep -qx 'RC=0' <<< "$o" || sh_fail="$sh_fail gpg-no-entrypoint:[$(head -1 <<< "$o")]"
 for u in 0 4242; do
-  o="$(docker run --rm --network none -u "$u" -w /tmp "$img_id" sh -c 'echo "UID=$(id -u)"' 2>/dev/null)" || true
+  o="$(dr --rm --network none -u "$u" -w /tmp "$img_id" sh -c 'echo "UID=$(id -u)"' 2>/dev/null)" || true
   [ "$o" = "UID=$u" ] || sh_fail="$sh_fail entrypoint-as-uid-$u:[${o:0:80}]"
 done
 # Per-language settings that must reach `docker run IMG cmd` (image ENV layer).
 case " $tools " in *" go "*)
-  o="$(docker run --rm --network none -w /tmp "$img_id" bash -c 'echo "$(go env GOTOOLCHAIN)|$(go env GOBIN)|$(go env GOFLAGS)|$HOME"' 2>/dev/null)" || true
+  o="$(dr --rm --network none -w /tmp "$img_id" bash -c 'echo "$(go env GOTOOLCHAIN)|$(go env GOBIN)|$(go env GOFLAGS)|$HOME"' 2>/dev/null)" || true
   h="${o##*|}"
   [ -n "$h" ] && [ "$o" = "local|$h/go/bin||$h" ] || sh_fail="$sh_fail go-env:[$o]"
   # A go.work workspace must build (GOFLAGS=-mod=mod would break it).
-  o="$(docker run --rm --network none -w /tmp "$img_id" bash -c 'set -e; mkdir -p w/m && cd w/m && go mod init example.com/m >/dev/null 2>&1
+  o="$(dr --rm --network none -w /tmp "$img_id" bash -c 'set -e; mkdir -p w/m && cd w/m && go mod init example.com/m >/dev/null 2>&1
     printf "package main\nfunc main() {}\n" > main.go && cd .. && go work init ./m && go build -o /dev/null ./m && echo WS=ok' 2>&1)" || true
   grep -qx 'WS=ok' <<< "$o" || sh_fail="$sh_fail go-workspace:[$(tail -1 <<< "$o")]"
-  o="$(docker run --rm --network none -w /tmp --entrypoint bash "$img_id" -ic 'echo "GR=$GOROOT"' 2>/dev/null)" || true
+  o="$(dr --rm --network none -w /tmp --entrypoint bash "$img_id" -ic 'echo "GR=$GOROOT"' 2>/dev/null)" || true
   grep -q '^GR=/' <<< "$o" || sh_fail="$sh_fail go-interactive-GOROOT";;
 esac
 case " $tools " in *" java "*)
-  o="$(docker run --rm --network none -w /tmp --entrypoint bash "$img_id" -c 'grep -c "^org.gradle.caching=true" ~/.gradle/gradle.properties' 2>/dev/null)" || true
+  o="$(dr --rm --network none -w /tmp --entrypoint bash "$img_id" -c 'grep -c "^org.gradle.caching=true" ~/.gradle/gradle.properties' 2>/dev/null)" || true
   [ "$o" = "1" ] || sh_fail="$sh_fail java-gradle-properties";;
 esac
 case " $tools " in *" dotnet "*)
-  o="$(docker run --rm --network none -w /tmp --entrypoint bash "$img_id" -ic 'complete -p dotnet >/dev/null 2>&1 && echo C=1; case ":$PATH:" in *":$HOME/.dotnet/tools:"*) echo P=1;; esac' 2>/dev/null)" || true
+  o="$(dr --rm --network none -w /tmp --entrypoint bash "$img_id" -ic 'complete -p dotnet >/dev/null 2>&1 && echo C=1; case ":$PATH:" in *":$HOME/.dotnet/tools:"*) echo P=1;; esac' 2>/dev/null)" || true
   for want in C=1 P=1; do grep -qx "$want" <<< "$o" || sh_fail="$sh_fail dotnet:$want"; done;;
 esac
 echo "smoke: --- shell contexts: ${sh_fail:-all ok} ---"

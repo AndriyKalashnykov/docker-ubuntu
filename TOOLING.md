@@ -26,7 +26,7 @@ reproducible and dependency bumps are automated. There is one rule:
 | Docker engine (docker-ce, containerd, plugins) | `get.docker.com` script, UNPINNED | `base/Dockerfile` | — (latest from download.docker.com at build time) |
 | .NET SDK installer | mise's core dotnet backend fetches the current `dotnet-install` script from dot.net at build time; the SDK VERSIONS are pinned, but the script is not, and the SDK tarball is checked by TLS only (no checksum) | `dotnet/.mise.toml` (versions) | versions: Renovate; script: — |
 | Lint tools (hadolint, actionlint, renovate validator) | pinned container images (tag@digest, run with `--network none`); not mise, because the `.mise.toml` files are image manifests installed INTO the images | `Makefile` (`*_VERSION`) | Renovate (`# renovate:`, tag + digest) |
-| Trivy CLI used in CI | trivy-action `version:` | `main.yml` (`TRIVY_CLI_VERSION`) | Renovate (`customManagers:githubActionsVersions`, 7-day hold) |
+| Trivy CLI used in CI | trivy-action `version:` | `main.yml` (`TRIVY_CLI_VERSION`, passed to `build-images.yml` as an input) | Renovate (`customManagers:githubActionsVersions`, 7-day hold) |
 
 ## Why mise for "everything possible"
 
@@ -95,9 +95,11 @@ The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and
   manifest parses and all tool identifiers resolve.
 - `make lint` — pinned hadolint image over every tracked Dockerfile, the
   committed-mode +x check on every tracked `*.sh`, the offline
-  `check-dotnet-support` fixture tests, `check-env-test` (the `.env` loader and make's own guards) and
+  `check-dotnet-support` fixture tests, `check-env-test` (the `.env` loader and make's own guards),
   `check-image-wiring` (every `*/.mise.toml` image dir has its `smoke-DIR` target in
-  `ci`, a CI smoke step and an `images` paths-filter entry). Needs Python 3.11+; the
+  `ci`, a smoke-image step in `build-images.yml` and an `images` paths-filter entry in
+  `main.yml`) and `check-smoke-dr` (every container `scripts/smoke-image.sh` starts
+  or creates goes through its labelled `dr` wrapper). Needs Python 3.11+; the
   first run pulls the pinned hadolint image, after that no network.
 - `make actionlint` — pinned actionlint image over the workflows.
 - `make smoke-base` / `smoke-java` / `smoke-go` / `smoke-dotnet` — build the image, then run every

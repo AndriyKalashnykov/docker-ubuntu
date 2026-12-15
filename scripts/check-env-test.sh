@@ -17,7 +17,15 @@
 #     a host key path with ' and $(...) reaches docker as ONE literal argument and
 #     runs nothing; whitespace or a glob character in it is refused (check-host-paths);
 #   - check-env greps for every SECRET_VARS name (derived, not a copied list) and
-#     checks the ROOT-anchored .env/.env.example, not the caller's cwd.
+#     checks the ROOT-anchored .env/.env.example, not the caller's cwd;
+#   - run-* resolves the image ONCE (one inspect) and runs it by its sha256 id; a
+#     non-id answer is refused; make parses with ZERO docker calls; delete-* asks
+#     docker at recipe time; a hostile REGISTRY_OWNER, IMAGE_NAME or GITHUB_USER
+#     reaches docker as one literal word and runs nothing; so does an image name
+#     in smoke-base (through its sub-make), smoke-image, build-base, delete-base
+#     (reference and label filters) and smoke-red (stub scripts log their argv);
+#     a bare-hex image id (podman-docker) is accepted; a newline in a registry or
+#     image selector is refused at parse time.
 # The .env fixtures are literal make/shell text on purpose (single-quoted).
 # shellcheck disable=SC2016
 set -uo pipefail
@@ -44,18 +52,36 @@ mver="$(cd "$tmp" && env -i PATH="$PATH" make -s -f probe.mk __ver 2>/dev/null |
 printf 'USER_PWD := x\n' > "$tmp/extra.mk"
 printf 'override IMAGE_REGISTRY := evil.example\n' > "$tmp/evil.mk"
 printf 'override IMAGE_REGISTRY := evil.example\noverride MAKEFILES :=\n' > "$tmp/evil-hide.mk"
-# A stub docker (first on PATH only in the cases that set envs=(PATH=...)): image
-# inspect answers DEV_UID/DEV_GID, run prints its argv one ARG= line per argument.
+# A stub docker (first on PATH only in the cases that set envs=(PATH=...)). Every
+# call is logged to $DOCKER_LOG (a CALL line, then one A= line per argument). image
+# inspect answers as `-f '{{println .Id}}{{range .Config.Env}}...'` would: the id
+# ($STUB_ID, default a well-formed sha256 id), then DEV_UID/DEV_GID/DEV_USER; images
+# prints $STUB_IMAGE_ID only for --filter=reference=$STUB_REF; run and login print
+# their argv one ARG= line per argument.
 mkdir -p "$tmp/bin" "$tmp/keys" "$tmp/sub" "$tmp/rt"
+GOOD_ID="sha256:$(printf '0123456789abcdef%.0s' 1 2 3 4)"
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
+if [ -n "${DOCKER_LOG:-}" ]; then { echo CALL; printf 'A=%s\n' "$@"; } >> "$DOCKER_LOG"; fi
 case "${1:-}" in
-    image) printf 'DEV_UID=1000\nDEV_GID=1000\n' ;;
-    run) printf 'ARG=%s\n' "$@" ;;
+    image) printf '%s\nDEV_UID=1000\nDEV_GID=1000\nDEV_USER=user\n' "$STUB_ID" ;;
+    images) for a in "$@"; do
+                if [ -n "${STUB_REF:-}" ] && [ "$a" = "--filter=reference=$STUB_REF" ]; then printf '%s\n' "$STUB_IMAGE_ID"; fi
+            done ;;
+    run|login) printf 'ARG=%s\n' "$@" ;;
 esac
 EOF
 chmod +x "$tmp/bin/docker"
-STUB=(PATH="$tmp/bin:$PATH" XDG_RUNTIME_DIR="$tmp/rt")
+# Stub smoke-image.sh / smoke-red-test.sh in the throwaway tree: log their argv (S= lines)
+# to the same log, so a case can assert the image name arrived as one literal word.
+for s in smoke-image.sh smoke-red-test.sh; do
+    printf '#!/usr/bin/env bash\n{ echo "CALL %s"; printf "S=%%s\\n" "$@"; } >> "$DOCKER_LOG"\n' "$s" > "$tmp/scripts/$s"
+    chmod +x "$tmp/scripts/$s"
+done
+DLOG="$tmp/docker.log"
+STUB=(PATH="$tmp/bin:$PATH" XDG_RUNTIME_DIR="$tmp/rt" DOCKER_LOG="$DLOG" STUB_ID="$GOOD_ID")
+UBV="$(sed -n 's/^UBUNTU_VERSION := //p' "$here/Makefile")"
+[ -n "$UBV" ] || { echo "harness: no UBUNTU_VERSION in the Makefile" >&2; exit 2; }
 # A key file whose name would run `touch pwned` if the shell ever saw it unquoted.
 evil_key="$tmp/keys/k\$(touch\${IFS}pwned)'q'.key"
 : > "$evil_key"
@@ -77,7 +103,7 @@ envs=() args=() not='' example='' dir='' post=''
 case_() {
     local name="$1" want="$2" reason="$3" out rc got why=""
     n=$((n + 1))
-    rm -f "$tmp/.env" "$tmp/.env.example" "$tmp/pwned" "$tmp/sub/pwned"
+    rm -f "$tmp/.env" "$tmp/.env.example" "$tmp/pwned" "$tmp/sub/pwned" "$DLOG"
     cat > "$tmp/.env"
     if [ -n "$example" ]; then printf '%s\n' "$example" > "$tmp/.env.example"
     else cp "$here/.env.example" "$tmp/.env.example"; fi
@@ -256,8 +282,7 @@ args=(help)
 case_ help-with-env            pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
 args=(check-env)
 case_ healthy                  pass 'docker'                              <<< 'USER_UID=1000'
-# Any output may appear (docker CLI warnings from the Makefile's parse-time `docker
-# images` calls on GitHub runners); the contract is rc 0 and no ERROR line.
+# The contract is rc 0 and no ERROR line (other output may appear).
 args=(check-registry) not='ERROR'
 case_ registry-healthy         pass ''                                    <<< 'USER_UID=1000'
 
@@ -281,6 +306,75 @@ envs=(GPG_OWNERTRUST_FILE="$tmp/keys/[g]lob.key") args=(check-host-paths)
 case_ host-path-bracket        fail "ERROR: GPG_OWNERTRUST_FILE: a host path for run-\* $HP" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" SSH_AUTH_SOCK="$tmp/keys/a?ent") args=(run-base)
 case_ ssh-sock-unused-ok       pass '^ARG=run$'                           <<< 'USER_UID=1000'
+
+# --- run-* resolves the image once and runs it by id; parse makes no docker call --
+# docker run ends with the inspected id, then bash; the tag never reaches docker run.
+envs=("${STUB[@]}") args=(run-base) not='^ARG=.*docker-ubuntu-base'
+post='[ "$(tail -n 2 <<< "$out" | tr "\n" " ")" = "ARG=$GOOD_ID ARG=bash " ]'
+case_ run-by-image-id          pass "^ARG=$GOOD_ID\$"                      <<< 'USER_UID=1000'
+envs=("${STUB[@]}" STUB_ID=not-an-id) args=(run-base) not='^ARG=run$'
+case_ run-refuses-non-id       fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
+# run-go mounts the launch dir under the DEV_USER of that same single inspect.
+envs=("${STUB[@]}") args=(run-go) post='[ "$(grep -cx "A=inspect" "$DLOG")" = 1 ]'
+case_ run-go-one-inspect       pass '^ARG=.*:/home/user/host_launchdir$'  <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(help) post='[ ! -e "$DLOG" ]'
+case_ help-zero-docker-calls   pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
+envs=("${STUB[@]}" STUB_REF="ghcr.io/example-owner/docker-ubuntu-base:$UBV" STUB_IMAGE_ID=feedface0001) args=(delete-base)
+post='[ "$(grep -cx "A=rmi" "$DLOG")" = 1 ] && grep -qx "A=feedface0001" "$DLOG"'
+case_ delete-base-present      pass '^docker rmi -f feedface0001$'        <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(delete-base)
+post='[ "$(grep -cx "A=images" "$DLOG")" = 3 ] && ! grep -qx "A=rmi" "$DLOG"'
+case_ delete-base-absent       pass ''                                    <<< 'USER_UID=1000'
+
+# --- hostile registry/image values are data, never code (marker: $tmp/pwned) -----
+RO='ERROR: REGISTRY_OWNER .* is not a valid lowercase GHCR namespace'
+envs=("${STUB[@]}") args=(check-registry 'REGISTRY_OWNER=x$$(touch pwned)') post='[ ! -e "$tmp/pwned" ]'
+case_ owner-dollar-paren       fail "$RO"                                 <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(check-registry 'REGISTRY_OWNER=x`touch pwned`') post='[ ! -e "$tmp/pwned" ]'
+case_ owner-backtick           fail "$RO"                                 <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(check-registry "REGISTRY_OWNER=x'\$\$(touch pwned)'") post='[ ! -e "$tmp/pwned" ]'
+case_ owner-squote-dollar      fail "$RO"                                 <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(help 'REGISTRY_OWNER=x;touch pwned;') post='[ ! -e "$tmp/pwned" ]'
+case_ owner-help-parse         pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
+# shellcheck disable=SC2034  # H_IMG and H_USER are read by the eval'd post check
+H_IMG="a b'c\$(touch pwned)"
+envs=("${STUB[@]}") args=(run-base "IMAGE_NAME=a b'c\$\$(touch pwned)")
+post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=$H_IMG" "$DLOG"'
+case_ image-name-one-word      pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+H_USER='a$(touch pwned)`touch pwned`'
+envs=("${STUB[@]}" GITHUB_PAT=fake "GITHUB_USER=$H_USER") args=(login)
+post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=$H_USER" "$DLOG"'
+case_ login-user-one-word      pass '^ARG=--password-stdin$'              <<< 'USER_UID=1000'
+# Every other recipe paste of an image name: one literal word, nothing run. `$b` must
+# survive the sub-make that smoke-base calls (it expands a `$` again).
+envs=("${STUB[@]}") args=(smoke-base 'IMAGE_NAME=a$$b')
+post='grep -qxF "S=a\$b" "$DLOG"'
+case_ smoke-base-dollar        pass ''                                    <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(smoke-base 'IMAGE_NAME=x$$(touch pwned)')
+post='[ ! -e "$tmp/pwned" ] && grep -qxF "S=x\$(touch pwned)" "$DLOG"'
+case_ smoke-base-cmdsubst      pass ''                                    <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(smoke-image 'IMG=x$$(touch pwned)' MANIFESTS=base/.mise.toml)
+post='[ ! -e "$tmp/pwned" ] && grep -qxF "S=x\$(touch pwned)" "$DLOG"'
+case_ smoke-image-img          pass ''                                    <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(build-base 'IMAGE_NAME=x$$(touch pwned)')
+post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=x\$(touch pwned)" "$DLOG"'
+case_ build-base-tag           pass ''                                    <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(delete-base 'IMAGE_NAME=x$$(touch pwned)')
+post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=--filter=reference=x\$(touch pwned)" "$DLOG"'
+case_ delete-ref-literal       pass ''                                    <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(delete-base 'IMAGE=x$$(touch pwned)' IMAGE_NAME=n IMAGE_INLINE_CACHE_NAME=c)
+post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=label=x\$(touch pwned)" "$DLOG"'
+case_ delete-label-literal     pass ''                                    <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(smoke-red 'IMAGE_NAME=x$$(touch pwned)')
+post='[ ! -e "$tmp/pwned" ] && grep -qxF "S=x\$(touch pwned)" "$DLOG"'
+case_ smoke-red-args           pass ''                                    <<< 'USER_UID=1000'
+# podman-docker answers .Id as bare hex: accepted, and that id is what runs.
+envs=("${STUB[@]}" STUB_ID="${GOOD_ID#sha256:}") args=(run-base)
+post='[ "$(tail -n 2 <<< "$out" | tr "\n" " ")" = "ARG=${GOOD_ID#sha256:} ARG=bash " ]'
+case_ run-bare-hex-id          pass "^ARG=${GOOD_ID#sha256:}\$"            <<< 'USER_UID=1000'
+# A newline in an image/registry selector is refused at parse time, by name only.
+envs=("${STUB[@]}") args=(help "IMAGE_REGISTRY=a"$'\n'"touch pwned") not='touch pwned' post='[ ! -e "$tmp/pwned" ]'
+case_ newline-selector         fail 'IMAGE_REGISTRY IMAGE_NAME .*: contains a newline' <<< 'USER_UID=1000'
 
 # --- .env.example: check-env greps it for secrets and runs the loader over it -----
 for line in 'GITHUB_PAT=x' 'run-go: GITHUB_PAT = x' 'define USER_PWD' '  export  ROOT_PWD ?= x'; do

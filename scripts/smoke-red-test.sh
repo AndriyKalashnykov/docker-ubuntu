@@ -198,8 +198,14 @@ grep -q "\"$DOTNET_TOP\"" "$tmp/dotnet-one-line.toml" || { echo "ERROR (harness)
 # having run nothing: the leg must fail on the missing positive verdicts.
 mkdir -p "$tmp/noi"
 cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$here/check-public-image.sh" "$tmp/noi/"
-sed -i 's/docker run --rm -i --network none -w \/tmp --entrypoint bash/docker run --rm --network none -w \/tmp --entrypoint bash/' "$tmp/noi/smoke-image.sh"
-if grep -q -- '--rm -i --network none -w /tmp --entrypoint bash' "$tmp/noi/smoke-image.sh"; then
+sed -i 's/dr --rm -i --network none -w \/tmp --entrypoint bash/dr --rm --network none -w \/tmp --entrypoint bash/' "$tmp/noi/smoke-image.sh"
+# The edit must have landed exactly once: the -i form gone AND one more line of the
+# dropped form than the original has (other legs already use that form without -i).
+q_new='dr --rm --network none -w /tmp --entrypoint bash'
+q_before="$(grep -c -- "$q_new" "$here/smoke-image.sh" || true)"
+q_after="$(grep -c -- "$q_new" "$tmp/noi/smoke-image.sh" || true)"
+if grep -q -- 'dr --rm -i --network none -w /tmp --entrypoint bash' "$tmp/noi/smoke-image.sh" \
+   || [ "$q_after" != "$((q_before + 1))" ]; then
   echo "ERROR (harness): could not drop -i from the copied app leg" >&2; exit 2
 fi
 
@@ -363,7 +369,7 @@ expect s9-no-gpg-rt     fail '\[shell\].* gpg-exec-not-signed:\[SIG=N\]' "$SMOKE
 expect s10-no-gate      fail '\[shell\].* tmpfs-foreign-uid-pointer:\[PTR=present\].* tmpfs-default-1777-written:\[RTFILES=[1-9]' "$SMOKE" "${tag_prefix}-s10-no-gate" "$BASE_TOML"
 expect s11-ssh-shm      fail '\[shell\].* shm-ssh-identityfile:\[SSHID=[1-9]' "$SMOKE" "${tag_prefix}-s11-ssh-shm" "$BASE_TOML"
 expect s12-key-reuse    fail '\[shell\].* rerun-key-reused:\[SHA256:' "$SMOKE" "${tag_prefix}-s12-key-reuse" "$BASE_TOML"
-expect s13-identity-in-run fail '\[shell\].* bare-identity:\[EMAIL=user@test\.com\|' "$SMOKE" "${tag_prefix}-s13-identity-in-run" "$BASE_TOML"
+expect s13-identity-in-run fail '\[shell\].* bare-identity:\[EMAIL=user@test\.com\| &&& tmpfs-default-1777-identity:\[EMAIL=user@test\.com\] &&& tmpfs-foreign-uid-identity:\[EMAIL=user@test\.com\]' "$SMOKE" "${tag_prefix}-s13-identity-in-run" "$BASE_TOML"
 expect s14-shm-copy     fail '\[shell\].* peer-same-uid-sees-victim-files:\[PEERSHM=[1-9]' "$SMOKE" "${tag_prefix}-s14-shm-copy" "$BASE_TOML"
 expect s15-no-mount-check fail '\[shell\].* rt-volume-written:\[RTFILES=[1-9].* rt-volume-pointer:\[PTR=present\].* rt-layer-written:\[RTFILES=[1-9].* rt-layer-pointer:\[PTR=present\]' "$SMOKE" "${tag_prefix}-s15-no-mount-check" "$BASE_TOML"
 expect s16-noisy-bare   fail '\[shell\].* bare-noinput-stderr:\[[1-9][0-9]* bytes: setup-credentials: /run/docker-ubuntu is not mounted' "$SMOKE" "${tag_prefix}-s16-noisy-bare" "$BASE_TOML"

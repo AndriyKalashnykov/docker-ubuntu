@@ -6,8 +6,9 @@
 #
 # For each DIR/.mise.toml (tracked or new, not gitignored):
 #   - Makefile has a `smoke-DIR:` target, and `ci:` lists it;
-#   - .github/workflows/main.yml has a NON-comment `make smoke-image` line for the
-#     image docker-ubuntu-DIR whose MANIFESTS include DIR/.mise.toml;
+#   - .github/workflows/build-images.yml (the reusable workflow holding the build
+#     steps) has a NON-comment `make smoke-image` line for the image
+#     docker-ubuntu-DIR whose MANIFESTS include DIR/.mise.toml;
 #   - the `images:` block of main.yml's paths filter lists `DIR/**` (other filter
 #     outputs, e.g. `dotnet:`, do not count: build/static-check key on `images`).
 # Each arm matches the specific structure, not the text anywhere in the file: an
@@ -18,7 +19,10 @@ set -euo pipefail
 root="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 mk="$root/Makefile"
 wf="$root/.github/workflows/main.yml"
+bw="$root/.github/workflows/build-images.yml"
 [ -f "$mk" ] && [ -f "$wf" ] || { echo "check-image-wiring: ERROR: Makefile or main.yml missing under $root" >&2; exit 2; }
+# Fail closed: without the file that holds the smoke steps nothing can be checked.
+[ -f "$bw" ] || { echo "check-image-wiring: ERROR: $bw missing (the smoke-image steps live there)" >&2; exit 2; }
 
 # --others --exclude-standard: a brand-new image dir is checked before its first commit.
 dirs="$(git -C "$root" ls-files --cached --others --exclude-standard '*/.mise.toml' \
@@ -31,10 +35,10 @@ while IFS= read -r d; do
   ci_line="$(grep -E '^ci:' "$mk" || true)"
   grep -qE "[[:space:]]smoke-${d}([[:space:]]|$)" <<< "$ci_line" \
     || { echo "FAIL $d: Makefile ci: does not run smoke-${d}"; bad=$((bad+1)); }
-  smoke_lines="$(grep -vE '^[[:space:]]*#' "$wf" | grep -E 'make smoke-image ' \
+  smoke_lines="$(grep -vE '^[[:space:]]*#' "$bw" | grep -E 'make smoke-image ' \
     | grep -F "docker-ubuntu-${d}:" | grep -F "${d}/.mise.toml" || true)"
   [ -n "$smoke_lines" ] \
-    || { echo "FAIL $d: main.yml has no smoke-image step for docker-ubuntu-${d} with ${d}/.mise.toml"; bad=$((bad+1)); }
+    || { echo "FAIL $d: build-images.yml has no smoke-image step for docker-ubuntu-${d} with ${d}/.mise.toml"; bad=$((bad+1)); }
   images_block="$(awk '/^[[:space:]]*images:[[:space:]]*$/{f=1;next} f&&/^[[:space:]]*[A-Za-z_-]+:[[:space:]]*$/{f=0} f' "$wf")"
   grep -qE "^[[:space:]]*- '${d}/\*\*'" <<< "$images_block" \
     || { echo "FAIL $d: main.yml paths filter 'images:' lacks '${d}/**'"; bad=$((bad+1)); }

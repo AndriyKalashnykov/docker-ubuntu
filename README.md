@@ -181,7 +181,12 @@ image user's uid/gid) and `docker commit` does not capture. It is private to thi
 container unless you share it: a shared tmpfs volume, `--pid=container:` (same uid)
 and `--volumes-from` (which also carries `/run/secrets/*`) all expose it; each needs
 docker access, which is root on the host anyway. Commit signing set up there also
-works from `docker exec` shells. Identity
+works from `docker exec` shells. The tmpfs owner was measured to map to the image
+user under a rootless Docker daemon and under `userns-remap` too (full setup, signing
+included). Host caveat, not specific to these images: where
+`kernel.apparmor_restrict_unprivileged_userns=1`, the stock `docker:dind-rootless`
+daemon image needs `rootlesskit` at `/usr/bin` (the path Ubuntu's AppArmor profile
+covers). Identity
 settings can come from the command line, the shell env (an empty export switches
 one off) or a gitignored `.env` (see [`.env.example`](.env.example)); secrets come
 from the shell env only: make refuses one in `.env` (the whole file is rejected) or

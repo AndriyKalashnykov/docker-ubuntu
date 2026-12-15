@@ -57,12 +57,6 @@ a change must follow. Remove an item in the change that completes it.
   `main.yml` build steps + paths filter, `smoke-red-test.sh`, the docs). Adding dotnet
   missed half of them on the first pass. Replace with `IMAGES := base java go dotnet` plus
   per-image manifest lists, CI calling `make smoke-<img>`.
-- **`--tmpfs uid=` under rootless Docker or userns-remap is UNVERIFIED** — `make run-*`
-  mounts `/run/docker-ubuntu` with `uid=`/`gid=` taken from the image; whether those
-  map to the image user inside the container (so setup's ownership gate passes) on a
-  rootless daemon or with `userns-remap` has not been measured. If the gate fails
-  there, the container degrades to identity only (setup prints the reason and the flag on
-  stderr).
 - **Widen the `check-public-image.sh` scans** — each is a place a credential can sit
   unseen today:
   - content scan only to `find -maxdepth 4` and only `/root`, `/home`, `/etc/skel`,
@@ -76,10 +70,14 @@ a change must follow. Remove an item in the change that completes it.
     public key against the one `ssl-cert` generated, so another key planted at that
     path fails;
   - the Trivy `ssl-cert-snakeoil` allow rule in `trivy-secret.yaml` is path-only too.
-- **Prove `TRIVY_IMAGE_CONFIG_SCANNERS: secret` takes effect** — the image scan steps
-  set it because the pinned trivy-action has no input for it; that the CLI (pinned
-  `v0.77.0`) honours the variable is unmeasured: RED-prove it locally on that version
-  (an image whose config carries a token) and confirm it in a real CI run's log.
+- **CI image scans drop MEDIUM/LOW secret findings** — the base, java and dotnet
+  Trivy image scan steps in `main.yml` run `scanners: vuln,secret` with
+  `severity: CRITICAL,HIGH`, and that filter applies to secret findings too: a secret
+  rule rated MEDIUM or LOW would not fail CI. `check-public-image.sh --secrets` (run
+  before every local push) has no severity filter and still catches it, and the go
+  step (`scanners: secret`, no `severity`) is unaffected. Fix: a separate secret-only
+  image scan step with no severity filter, or a severity list that includes
+  MEDIUM/LOW for secrets.
 - **`run-image` reads `DEV_UID`/`DEV_GID` by tag, then runs the tag** — a re-tag or
   pull between the two makes the tmpfs owner come from a different image than the
   one that runs; resolve the image ID once and use it for both.
@@ -111,11 +109,6 @@ a change must follow. Remove an item in the change that completes it.
 - **Stale `docker-ubuntu.*` secret dirs** after a SIGKILL/OOM of `make run-*` are not
   swept (0700, documented in README); a sweep of dirs owned by you whose container
   no longer exists would close it.
-- **Old GHCR image versions** published before this work still carry the old default
-  user and root passwords, in their history (build args) and as live passwords
-  (default values, not personal). List with
-  `gh api /users/<owner>/packages/container/docker-ubuntu-base/versions` and delete
-  or document them.
 - **`gitleaks`/Trivy on an armored PGP private key** in the tree is UNVERIFIED;
   `.gitignore` now blocks `*.key`/`*ownertrust*.txt`.
 - **`cleanup-runs.yml` prunes across all workflows**, not per workflow: a quiet weekly

@@ -38,7 +38,7 @@ HADOLINT_VERSION := v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19
 # renovate: datasource=docker depName=rhysd/actionlint
 ACTIONLINT_VERSION := 1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
 # renovate: datasource=docker depName=renovate/renovate
-RENOVATE_VERSION := 45.20.4@sha256:ad8bb4207f4e621e6077643fdd2c303bd3fd45b81d66653f08f28fa865ce0c17
+RENOVATE_VERSION := 45.20.7@sha256:890afa9d11dd76392a6c145c58ad953b169710b164d3d925c6b74c36ad8aaeae
 
 # Image OS user, built into base and inherited by java/go/dotnet (base records it
 # as ENV DEV_USER/DEV_UID/DEV_GID). Non-secret; set via shell env, .env or the

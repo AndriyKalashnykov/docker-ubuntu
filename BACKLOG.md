@@ -157,3 +157,7 @@ a change must follow. Remove an item in the change that completes it.
     `GRADLE_*` reuse the Maven repo, `NUGET_SOURCE_URL/NAME/USERNAME/PACKAGE_PATTERNS`;
     one token per server (`GITHUB_PAT` for `*.pkg.github.com`, needs a classic PAT
     with `read:packages`).
+- **The Makefile's parse-time `docker images` calls write CLI warnings to stderr** on
+  newer docker (seen on GitHub runners: "This output is designed for human
+  readability…"), which pollutes every `make` output; send their stderr to
+  `/dev/null` or move them into the recipes that use them.

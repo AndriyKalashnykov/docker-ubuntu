@@ -256,8 +256,10 @@ args=(help)
 case_ help-with-env            pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
 args=(check-env)
 case_ healthy                  pass 'docker'                              <<< 'USER_UID=1000'
-args=(check-registry)
-case_ registry-healthy         pass '^$'                                  <<< 'USER_UID=1000'
+# Any output may appear (docker CLI warnings from the Makefile's parse-time `docker
+# images` calls on GitHub runners); the contract is rc 0 and no ERROR line.
+args=(check-registry) not='ERROR'
+case_ registry-healthy         pass ''                                    <<< 'USER_UID=1000'
 
 # --- run-* host paths (stub docker; real docker never runs) ----------------------
 # _shq: the evil name reaches docker as ONE argument, byte-exact, and runs nothing.

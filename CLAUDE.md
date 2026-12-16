@@ -449,8 +449,11 @@ arbitrary uid still runs the command.
   404), and a snapshot pin was rejected: do not add them back. A 404 from ONE bad
   backend (security.ubuntu.com 91.189.91.83, 2026-12-16) is retried only because
   each attempt is a new apt-get that resolves the host again: apt does not try the
-  next address on a 404 (measured, apt 3.2.1), so a resolver that always answers
-  the bad backend first defeats the loop (runner rotation unmeasured, BACKLOG.md). Worst case 4 RUNs ×
+  next address on a 404 (measured, apt 3.2.1), so a resolver that always answered
+  the bad backend first would defeat the loop. GitHub runners rotate (measured
+  2026-12-16, PR #367: 16 lookups gave 9 distinct first addresses on the host,
+  91.189.91.83 first in 3; 9 distinct and 0 in a container), so a per-retry
+  backend pin is not needed. Worst case 4 RUNs ×
   210 s = 14 min of sleep; the build job's `timeout-minutes: 60` covers it (longest
   measured green job 21m48s). The get.docker.com download also has curl's own
   `--retry 3 --retry-all-errors` (a curl error has no mirror pattern, so the loop

@@ -14,6 +14,16 @@ a change must follow. Remove an item in the change that completes it.
   needed, and change the smoke's `podman-nested` leg from `NET=slirp4netns` to
   `NET=pasta` (it already runs a container, so a broken network fails it).
 
+- **`PUBLISHED_IMAGES` is mirrored in CI with no alignment gate** — the set of
+  published images (base, java, dotnet; go is local-only) lives in three homes: the
+  Makefile's `PUBLISHED_IMAGES` (drives `build-push-all` and the run-* failed-pull
+  "use the upstream images" hint), and `.github/workflows/build-images.yml`'s
+  "Push images (tag + latest + sha)" step (`for img in "$BASE" "$JAVA"`) and
+  "Push dotnet image (tag + latest + sha)" step. Publishing a fourth image (or go)
+  in CI without editing the Makefile leaves the hint and `build-push-all` wrong,
+  silently. Fix: a check (e.g. in `check-image-wiring`) that the images the push
+  steps push equal `PUBLISHED_IMAGES`, RED-proven by a fixture that drops one.
+
 - **`-v` host paths are not checked for `:`** — `docker run -v SRC:DST[:OPTS]` splits
   on `:`, so a host path containing one mounts the wrong source or fails. 0 of the 7
   older bind sites in `run-image` refuse it: `SSH_AUTH_SOCK`, `~/.ssh/id_*`,

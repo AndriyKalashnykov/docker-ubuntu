@@ -85,8 +85,8 @@ unlocked account. Your identity and credentials are applied **at container start
 ## Quick start
 
 ```bash
-make run-java                   # pulls the published image (base, java, dotnet) from your origin's namespace; your git identity applied
-                                # (a fork without published images: build first, or add REGISTRY_OWNER=andriykalashnykov)
+make run-java                   # pulls the image if it is not local (base, java, dotnet are published); your git identity applied
+                                # a local image is never re-pulled: `docker pull ghcr.io/<owner>/docker-ubuntu-java:26.04` updates it
 make run-java TRUST_CONTAINER=1 # + your ssh-agent, gpg-agent signing, ~/.ssh keys and gh token
 make build-go && make run-go    # go is not published: build it first
 make build-dotnet               # build any image locally from this checkout
@@ -180,8 +180,10 @@ the container could already reach them.
   nested ones are untested there.
 - `has no DEV_NESTED_OPTINS=1 (built before the nested opt-ins)`: the image
   predates `DOCKER_NESTED`/`PODMAN_NESTED` (it has no dockerd start-up and no
-  podman storage set-up), so they would silently do nothing. Rebuild it
-  (`make build-java`, …) or pull a newer published one.
+  podman storage set-up), so they would silently do nothing. The error prints
+  both fixes: rebuild it (`make build-java`, …) or update it
+  (`docker pull -- ghcr.io/<owner>/docker-ubuntu-java:26.04`). If `run-*` has just
+  pulled it, the published image lacks the marker: build it locally.
 - `DOCKER_NESTED=1` but `docker info` fails inside: the start-up line says
   `dockerd exited before it was ready` or `did not come up within Ns`, followed by
   the tail of `/var/log/dockerd-nested.log`; it needs the `--privileged` the opt-in

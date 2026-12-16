@@ -27,7 +27,7 @@ make build-java       # Build Java dev image (FROM base)
 make build-go         # Build Go dev image  (FROM base)
 make build-dotnet     # Build .NET dev image (FROM base) — supported SDK lines, default = newest
 make check-dotnet-support [MODE=--pr]  # fail when pinned .NET majors differ from Microsoft's supported set (--pr: new GA line only warns)
-make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token; container opt-ins on every run-*: DOCKER_SOCKET=1 / PODMAN_SOCKET=1 / DOCKER_NESTED=1 / PODMAN_NESTED=1 (see "Containers inside run-*" below); run-go adds this checkout at ~/host_launchdir and NO docker socket unless DOCKER_SOCKET=1; every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image)
+make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token; container opt-ins on every run-*: DOCKER_SOCKET=1 / PODMAN_SOCKET=1 / DOCKER_NESTED=1 / PODMAN_NESTED=1 (see "Containers inside run-*" below); run-go adds this checkout at ~/host_launchdir and NO docker socket unless DOCKER_SOCKET=1; every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image); an image is ABSENT only when `docker image ls -q -- <ref>` exits 0 and prints nothing (a failed ls, e.g. the daemon down, is refused without a pull; an inspect failure is never read as absent: podman-docker fails `{{println .Id}}` with rc 125 on a present image, so the format uses `.ID`); an absent image is pulled once (`docker pull -- <ref>`, docker's output and error on stderr, before the secret dir exists), then inspected once and its RepoDigest printed; a present image is never re-pulled (`docker pull <ref>` updates it), and a present image whose inspect fails or answers a non-id is refused without a pull; a failed pull names `make build-<img>` and is cause-neutral (no "not published" guess); the upstream-namespace hint is offered only for `PUBLISHED_IMAGES` (go is not); every refusal that needs nothing from the image (opt-in values/pairs, DOCKERD_WAIT_SECONDS, sockets/context/docker info/XDG_RUNTIME_DIR) runs before the inspect; smoke-image never pulls (it tests the local build)
 make delete-base|delete-java|delete-go|delete-dotnet
 make build-all        # build-base + build-go + build-java + build-dotnet
 make build-push-all   # Build inline caches + images, push base + java + dotnet (CI publishes; locally needs ALLOW_LOCAL_PUSH=1)
@@ -179,7 +179,7 @@ from inputs `make run-*` provides (one `run-image` define for every image):
 | host ssh-agent | `$SSH_AUTH_SOCK` → `/run/host-ssh-agent.sock` | `TRUST_CONTAINER=1` |
 | `~/.ssh/id_{ed25519,ecdsa,rsa}[.pub]` | ro mounts at `/run/host-ssh/` (`$(wildcard)`-guarded), copied to tmpfs | `TRUST_CONTAINER=1` |
 | host gpg-agent | extra socket → `/run/host-gpg-agent.sock` + exported public key of `GPG_SIGNING_KEY` | `TRUST_CONTAINER=1`; signing on only after a real test signature (`--pinentry-mode error` is refused on the extra socket, so the test may prompt on the host; 60 s timeout) |
-| runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid/user and the image ID from ONE `docker image inspect`; the ID is validated (`sha256:<64 hex>`, or bare hex as podman-docker answers) and `docker run` starts that ID, so a re-tag in between cannot mismatch them; run-go mounts under that same user) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
+| runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid/user and the image ID from ONE `docker image inspect -f '{{println .ID}}…'`, after a `docker image ls -q` that decides absent/present (and the pull, if absent); the ID is validated (`sha256:<64 hex>`, or bare hex as podman-docker answers `.ID`) and `docker run` starts that ID, so a re-tag in between cannot mismatch them; run-go mounts under that same user) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
 | `GPG_SECRET_KEY_FILE`/`GPG_OWNERTRUST_FILE` | ro mounts at `/run/host-gpg/`; passphrase preset; test-sign with `--pinentry-mode error` | if set (the setting is the opt-in) |
 | container opt-ins | `DOCKER_SOCKET`/`PODMAN_SOCKET`/`DOCKER_NESTED`/`PODMAN_NESTED` (+ `*_SOCKET_PATH`, `DOCKERD_WAIT_SECONDS`): see "Containers inside run-*" below | each only for exactly `1`; shell/command line only |
 | `SIGN_COMMITS=1` | literal `-e SIGN_COMMITS=1` (only for exactly `1`) | SSH-signs (`gpg.format=ssh`) with the throwaway key and prints its public key; only in the last arm of the signing chain (no forwarded agent, no key file) and only when SSH uses the throwaway key and the identity is real; idea-round chose SSH over a generated GPG key (no agent, no expiry; a GitHub *signing* key grants no repo access) |
@@ -229,7 +229,7 @@ added. `DOCKER_SOCKET` + `DOCKER_NESTED` is refused (both own the socket), and
 `PODMAN_SOCKET` + `PODMAN_NESTED` (`CONTAINER_HOST` makes podman `--remote`, so the
 nested one would silently run on the host). The nested opt-ins need the image's
 support: base sets `ENV DEV_NESTED_OPTINS=1`, and run-* refuses them on an image
-whose Env (same single inspect) lacks it: rebuild or pull. Each active opt-in prints
+whose Env (same single inspect) lacks it: the error names `make build-<img>` and `docker pull -- <ref>` (only the build when run-* has just pulled it). Each active opt-in prints
 one stderr warning ending in what it grants, keyed on the same `_opt_on` that adds
 the flags, and the "NOT forwarded" notice (TRUST_CONTAINER off) appends `, but
 <OPT>=1 can read them from the host` for every active opt-in (`_OPT_ON_LIST`). No
@@ -293,9 +293,9 @@ space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
 `HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
 the pattern unexpanded), and in `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` only while
 that opt-in is on, printing the variable names only. `scripts/check-env-test.sh`
-(in `make lint`, 188 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
+(in `make lint`, 215 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
 `check-host-paths`, the derived grep), precedence, `make help` with a `.env`
-present, `run-*` starting the container by image ID (`sha256:` and bare hex), zero
+present, `run-*` starting the container by image ID (`sha256:` and bare hex), the pull of an absent image (argv, call order `image ls`, pull, `image inspect`, run; one inspect; failure messages; pull before the secret dir; pull progress off stdout; no pull in any present-image case, on a podman-docker that rejects `.Id`, when ls fails, or before a pre-image refusal), zero
 docker calls at parse time, every container opt-in on every `run-*` (exact flags +
 warning and what it grants, refusals incl. both refused pairs, an image without the
 nested marker, `docker info` failing, `DOCKERD_WAIT_SECONDS`, the "NOT forwarded"

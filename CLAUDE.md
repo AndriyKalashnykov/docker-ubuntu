@@ -14,12 +14,13 @@ All workflows go through the Makefile (`make help` lists every target):
 ```bash
 make check-env        # Verify docker is installed; .env/.env.example must parse as .env data and set no secret
 make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts
-make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see) + docker-pull-retry-test (stub-docker fixtures of the lint-image pull retry)
+make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see) + docker-pull-retry-test (stub-docker fixtures of the lint-image pull retry) + check-apt-retry (every RUN that runs apt/aptitude/add-apt-repository, `sudo`, option values and absolute paths included, or get.docker.com sources base/build/apt-retry.sh and runs the step inside its loop; an exec-form apt RUN fails; also `--no-install-recommends`, the apt-lists `rm`, and `-o pipefail` for a piped RUN; prints `checked N apt RUN(s) of M RUN(s)`, fails closed on 0) + check-apt-retry-test (fixture tests incl. the real tree reverted)
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
 make smoke-base|smoke-java|smoke-go|smoke-dotnet  # build the image, run every mise tool in it, assert its pinned version
 make smoke-image IMG=... MANIFESTS="..."  # same check on an already-built image (no build; CI uses this)
 make smoke-red        # RED-prove the smoke check on throwaway broken images (needs base+java+dotnet built; local only: CI does not run it)
+make apt-retry-test   # behaviour-test base/build/apt-retry.sh against a fake signed mirror (mid-publish index, .deb 404, never-heals, healthy, deterministic error) under bash -o pipefail, bash -c and sh, in the image base/Dockerfile's FROM resolves to (local only: CI does not run it; needs docker --network host, python3, gpg, dpkg-deb)
 make ci               # Local CI: lint + actionlint + renovate-validate + smoke-base/java/go/dotnet
 make login            # Log in to GHCR (needs GITHUB_PAT with write:packages, shell env)
 make build-base       # Build base; build-java/build-go/build-dotnet depend on this
@@ -372,7 +373,8 @@ A new image (rust, node, …) gets all of this by building `FROM` base; it adds 
 its `.mise.toml`, Dockerfile (with the `DEV_*` guard; it needs
 `# check=skip=InvalidDefaultArgInFrom` in its leading parser-directive block, canonical:
 line 1, when a FROM uses an ARG without a non-empty default), optional `profile/`, and
-its Makefile/CI wiring (`check-image-wiring` fails until all of that is complete).
+its Makefile/CI wiring (`check-image-wiring` fails until all of that is complete). Any
+apt RUN it adds goes inside the apt-retry loop (`check-apt-retry` fails otherwise).
 
 ## Architecture
 
@@ -387,7 +389,8 @@ ubuntu:26.04 (UBUNTU_VERSION; pulled as mirror.gcr.io/library/ubuntu@UBUNTU_DIGE
 ```
 
 Each `<context>/` directory holds a `Dockerfile` and a pinned `.mise.toml`; base also
-holds `scripts/` (`entry.sh`, `setup-credentials.sh`, `gpg-rt`, `start-dockerd.sh`) and `profile/`, inherited by every
+holds `scripts/` (`entry.sh`, `setup-credentials.sh`, `gpg-rt`, `start-dockerd.sh`), `profile/` and
+`build/apt-retry.sh` (build-time only, installed outside the home), inherited by every
 variant; java and dotnet add a small `profile/`. The ENTRYPOINT (exec form, declared
 once in base) sources `/home/$DEV_USER/scripts/entry.sh` by absolute path and only
 when running as `DEV_UID`, then `exec "$@"` unconditionally, so `-u 0` or an
@@ -412,6 +415,8 @@ arbitrary uid still runs the command.
   (Google's Docker Hub mirror; Docker Hub refused anonymous GitHub-runner pulls on
   2026-12-16). The digest is the docker.io manifest list (measured equal on the
   mirror), so the image is the same; a digest the mirror lacks fails the build.
+  mirror.gcr.io answers a tag/digest it has not cached with a 429, so a future
+  `UBUNTU_DIGEST` bump can fail build-base with a 429 that is not a rate limit.
   Renovate reads only the `ARG UBUNTU_VERSION`/`ARG UBUNTU_DIGEST` lines (custom
   regex managers; `dockerfile` is not an enabled manager), so the FROM prefix is
   invisible to it.
@@ -424,6 +429,34 @@ arbitrary uid still runs the command.
   image manifests installed INTO the images. Java/Maven/Go/.NET and every other in-image tool
   version live in the `.mise.toml` files — do NOT add language version vars back to the
   Makefile.
+- **apt-retry (mirror mid-publish)**: `base/build/apt-retry.sh` is COPYed (0644, sourced,
+  never executed) to `/usr/local/lib/docker-ubuntu/apt-retry.sh` before base's first apt
+  RUN, into a dir a RUN creates 0755 first (`COPY --chmod` gives the dirs it creates
+  the file's mode: measured 0644, untraversable by the image user that sources it in
+  go/dotnet); java/go/dotnet inherit it. Every RUN that runs apt or get.docker.com is
+  `. <helper> && until { <step>; } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done && apt_retry_done`:
+  the loop is written out (a wrapper command would hide apt-get from hadolint's
+  DL3009/DL3015), output goes to a file (no `| tee`: a SHELL without pipefail loses the
+  status) and is printed after every attempt. Only a log with `Failed to fetch`,
+  `Hash Sum mismatch`, `Mirror sync in progress` or `unexpected size` is retried
+  (`APT_RETRY_ATTEMPTS`, default 4; `APT_RETRY_BASE_DELAY`, default 30 s, doubling:
+  sleeps 30/60/120 = 210 s per RUN); anything else fails at once; exhaustion exits 100 with
+  "re-run later". Shell defaults only (no ARG/ENV), so a build cannot change them
+  without editing the RUN. `Acquire::Retries` and `Acquire::By-Hash force` were
+  measured NOT to recover from the CI failure (stale by-path index after a by-hash
+  404), and a snapshot pin was rejected: do not add them back. A 404 from ONE bad
+  backend (security.ubuntu.com 91.189.91.83, 2026-12-16) is retried only because
+  each attempt is a new apt-get that resolves the host again: apt does not try the
+  next address on a 404 (measured, apt 3.2.1), so a resolver that always answers
+  the bad backend first defeats the loop (runner rotation unmeasured, BACKLOG.md). Worst case 4 RUNs ×
+  210 s = 14 min of sleep; the build job's `timeout-minutes: 60` covers it (longest
+  measured green job 21m48s). The get.docker.com download also has curl's own
+  `--retry 3 --retry-all-errors` (a curl error has no mirror pattern, so the loop
+  would not retry it). `check-apt-retry` also requires, per apt RUN: the exec form
+  refused (no shell to wrap); `--no-install-recommends` on every `apt-get`/`apt
+  install` and `rm -rf /var/lib/apt/lists/*` after the loop of a RUN that updates
+  the lists (hadolint's DL3015/DL3009 do not fire behind `sudo`); and a piped RUN
+  under a same-stage `SHELL` with `-o pipefail` (an inherited SHELL counts as none).
 - **Reproducible caching**: pinned tools make builds reproducible, so the old `random.org`
   cache-busting `ADD`s were removed; `build-*-inline-cache` targets push a `-cache` tag.
 - **No build leftovers in a layer**: every `mise install` RUN (base, java, go,

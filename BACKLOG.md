@@ -4,6 +4,38 @@ Open work for this repository: what is not done yet, why, and what a fix must
 respect. This file holds task state; [CLAUDE.md](./CLAUDE.md) holds the conventions
 a change must follow. Remove an item in the change that completes it.
 
+- **apt-retry fallback to snapshot.ubuntu.com** — when the loop exhausts, a
+  fallback to `snapshot.ubuntu.com` (a consistent, dated archive) would build
+  instead of failing. Blocked by a CA bootstrap problem: the bare `ubuntu` image
+  has no `ca-certificates`, and snapshot is https-only, so the first apt run cannot
+  reach it. A pin to a snapshot was rejected for the main path (stale security
+  updates); a fallback-only use still needs the CA problem solved (e.g. a COPY of
+  a pinned CA bundle) and a RED-proven test against the fake mirror
+  (`scripts/apt-retry-test.sh`).
+
+- **apt `mirror+file:` source list** — apt's `mirror+file:` method takes a list of
+  mirrors and moves to the next on a failed fetch. Unmeasured against this failure
+  class (a stale index served with a 200 from one mirror is not a "failed fetch"
+  until the size check); measure it with the fake mirror before adopting.
+
+- **Does the runner's DNS rotate archive backends?** — unverified, and now
+  load-bearing. Measured 2026-12-16: one `security.ubuntu.com` backend
+  (91.189.91.83) 404s `vim_9.1.2141-1ubuntu4.12` while the other 8 A records
+  serve it (curl with `Host: security.ubuntu.com` per IP); apt does NOT move to
+  the next address on a 404, even with `Acquire::Retries=3` (fake two-backend
+  mirror, apt 3.2.1: one .deb request, to the first getaddrinfo address, rc 100).
+  So the apt-retry loop helps only because each attempt is a new apt-get process
+  that resolves again: on this workstation's resolver the first address changed
+  between lookups (16 lookups, 7 distinct first addresses), on a GitHub runner it
+  is unmeasured. A `security.ubuntu.com` → `archive.ubuntu.com` fallback does not
+  avoid it: archive's 12 A records include the same 91.189.91.83. Settle with a
+  loop of `getent ahostsv4 security.ubuntu.com` (first address) on a runner. If
+  the runner does not rotate: pin a different backend per retry with
+  `-o Acquire::http::Proxy::<host>=http://<other-ip>:80` (an origin server takes
+  the absolute-form request: measured with curl `-x`, 200 from .81, 404 from .83;
+  NOT yet measured with apt), chosen by excluding the `[IP: …]` the failed
+  attempt's log names (`/etc/hosts` is read-only in a BuildKit RUN, measured).
+
 - **podman nested uses slirp4netns (deprecated upstream)** — `PODMAN_NESTED=1`
   networks through slirp4netns because `base/profile/.config/containers/containers.conf`
   sets `default_rootless_network_cmd = "slirp4netns"`: passt (podman's default

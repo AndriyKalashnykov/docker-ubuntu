@@ -521,8 +521,8 @@ login: check-env check-registry
 	@[ -n "$${GITHUB_PAT:-}" ] || { echo "ERROR: export GITHUB_PAT (a PAT with write:packages) to log in to "$(call _shq,$(IMAGE_REGISTRY)); exit 1; }
 	@printf '%s' "$$GITHUB_PAT" | docker login $(call _shq,$(IMAGE_REGISTRY)) -u $(call _shq,$(REGISTRY_USER)) --password-stdin
 
-#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (+ its fixture tests) + smoke dr wrapper + pull-retry fixtures (offline)
-lint: check-env lint-scripts-exec check-env-test check-dotnet-support-test check-image-wiring-test check-image-wiring check-smoke-dr docker-pull-retry-test
+#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (+ its fixture tests) + smoke dr wrapper + pull-retry fixtures + apt-retry loop (+ its fixture tests) (offline)
+lint: check-env lint-scripts-exec check-env-test check-dotnet-support-test check-image-wiring-test check-image-wiring check-smoke-dr docker-pull-retry-test check-apt-retry-test check-apt-retry
 	@FILES="$$(git ls-files '*Dockerfile')"; \
 		N=$$(printf '%s\n' "$$FILES" | grep -c . || true); \
 		if [ "$$N" -eq 0 ]; then echo "ERROR: lint found no tracked Dockerfiles"; exit 1; fi; \
@@ -602,6 +602,18 @@ check-smoke-dr:
 #docker-pull-retry-test: @ Offline fixture tests for scripts/docker-pull-retry.sh (stub docker: retry count, last error, present image, usage; part of lint)
 docker-pull-retry-test:
 	@./scripts/docker-pull-retry-test.sh
+
+#check-apt-retry: @ Fail if a Dockerfile RUN runs apt/aptitude/add-apt-repository (sudo, options, abs paths) or get.docker.com outside the base/build/apt-retry.sh loop, or lacks --no-install-recommends / the lists rm / pipefail (part of lint)
+check-apt-retry:
+	@./scripts/check-apt-retry.sh
+
+#check-apt-retry-test: @ Offline fixture tests for check-apt-retry (every pass/fail/refuse arm + the real tree reverted; part of lint)
+check-apt-retry-test:
+	@./scripts/check-apt-retry-test.sh
+
+#apt-retry-test: @ Behaviour-test the apt-retry helper against a fake broken mirror (local only: CI does not run it; needs docker --network host, python3, gpg, dpkg-deb)
+apt-retry-test: check-env
+	@./scripts/apt-retry-test.sh
 
 #check-dotnet-support-test: @ Offline fixture tests for check-dotnet-support (every pass/fail arm; part of lint)
 check-dotnet-support-test:
@@ -750,7 +762,7 @@ cleanup: delete-go delete-dotnet delete-java delete-base
 	@ids="$$(docker volume ls -qf dangling=true)"; [ -z "$$ids" ] || docker volume rm $$ids
 	@docker builder prune -af
 
-.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-image-wiring-test check-smoke-dr docker-pull-retry-test \
+.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-image-wiring-test check-smoke-dr docker-pull-retry-test check-apt-retry check-apt-retry-test apt-retry-test \
 	build-base-inline-cache build-base run-base push-base delete-base \
 	build-java-inline-cache build-java run-java push-java delete-java \
 	build-go run-go push-go delete-go \

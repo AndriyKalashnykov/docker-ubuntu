@@ -9,7 +9,12 @@ ARG UBUNTU_VERSION="26.04"
 # image tag (docker-ubuntu-base:<ver>), which cannot carry an @sha256 suffix.
 ARG UBUNTU_DIGEST="sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
 
-FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST}
+# Pulled from mirror.gcr.io (Google's Docker Hub mirror), not docker.io: Docker Hub
+# refused anonymous GitHub-runner pulls on 2026-12-16. Same image: the pinned digest
+# is the docker.io manifest list (mirror.gcr.io/library/ubuntu:26.04 measured equal),
+# and a digest the mirror does not hold fails the build (fail-closed). Renovate reads
+# the two ARG lines above (custom regex managers), not this FROM line.
+FROM mirror.gcr.io/library/ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST}
 
 ARG USER_UID="1000"
 ARG USER_GID="1000"

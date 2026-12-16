@@ -14,7 +14,7 @@ All workflows go through the Makefile (`make help` lists every target):
 ```bash
 make check-env        # Verify docker is installed; .env/.env.example must parse as .env data and set no secret
 make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts
-make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see)
+make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see) + docker-pull-retry-test (stub-docker fixtures of the lint-image pull retry)
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
 make smoke-base|smoke-java|smoke-go|smoke-dotnet  # build the image, run every mise tool in it, assert its pinned version
@@ -59,7 +59,17 @@ box without it run `ALLOW_SKIP=1 make smoke-red` (still reported as PASS WITH SK
 Besides the image and `pi-*` cases it has 16 shell-layer `s*` cases (s1–s16).
 Lint tools
 run as pinned container images (`HADOLINT_VERSION`/`ACTIONLINT_VERSION`/`RENOVATE_VERSION`
-in the Makefile, tag@digest, `--network none`), so local and CI use the same versions. `make delete-*` / `make cleanup` remove images
+in the Makefile, tag@digest, `--network none`, `--pull never`), so local and CI use the same versions.
+They are pulled off Docker Hub (anonymous CI pulls there were refused on 2026-12-16):
+`*_IMAGE` = `ghcr.io/hadolint/hadolint`, `mirror.gcr.io/rhysd/actionlint`,
+`ghcr.io/renovatebot/renovate` at the same tag@digest, made local first by
+`scripts/docker-pull-retry.sh` (3 attempts, waits 10/30 s, `DOCKER_PULL_ATTEMPTS`/
+`DOCKER_PULL_WAITS`; an error containing `not found`/`manifest unknown` is permanent
+and stops at once; no pull when present; fixtures `make docker-pull-retry-test`, in
+lint). The `# renovate:` depNames stay the Docker Hub names: Renovate gets release
+timestamps only from Docker Hub (measured), so a ghcr/mirror depName would leave every
+`minimumReleaseAge`-held update pending for ever. mirror.gcr.io serves only tags it
+has cached and answers an uncached one with 429. `make delete-*` / `make cleanup` remove images
 by tag (`--filter=reference=`), looked up when the recipe runs (`_rmi_ref`/`_rmi_label`;
 make itself makes no docker call at parse time, `make help` included; with the daemon
 down, delete-* prints docker's error, removes nothing and exits 0); the
@@ -363,7 +373,7 @@ its Makefile/CI wiring (`check-image-wiring` fails until all of that is complete
 Four independent build contexts, one per image, layered by `FROM`:
 
 ```text
-ubuntu:26.04 (UBUNTU_VERSION)
+ubuntu:26.04 (UBUNTU_VERSION; pulled as mirror.gcr.io/library/ubuntu@UBUNTU_DIGEST)
   └─ base/   → docker-ubuntu-base   (apt dev tools, docker + podman (run-* opt-ins), mise + base toolchain)
        ├─ java/ → docker-ubuntu-java (Java 25 LTS / Maven / Gradle via mise)
        ├─ go/   → docker-ubuntu-go   (Go toolchain & CLIs via mise, pinned in go/.mise.toml, kubebuilder, goreleaser, PostgreSQL)
@@ -392,6 +402,13 @@ arbitrary uid still runs the command.
   `build-java`/`build-go`/`build-dotnet` depend on `build-base`. No Dockerfile carries a
   `# syntax=` line: with it, BuildKit resolved a FROM tag that existed both locally and
   remotely from the REGISTRY (measured), building a variant on the published base.
+- **Ubuntu pull**: base's `FROM` pulls `mirror.gcr.io/library/ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST}`
+  (Google's Docker Hub mirror; Docker Hub refused anonymous GitHub-runner pulls on
+  2026-12-16). The digest is the docker.io manifest list (measured equal on the
+  mirror), so the image is the same; a digest the mirror lacks fails the build.
+  Renovate reads only the `ARG UBUNTU_VERSION`/`ARG UBUNTU_DIGEST` lines (custom
+  regex managers; `dockerfile` is not an enabled manager), so the FROM prefix is
+  invisible to it.
 - **Version pins**: only these live outside mise, each `# renovate:`-annotated:
   `UBUNTU_VERSION` (Makefile, passed `--build-arg`), `MISE_VERSION` (base Dockerfile
   `ARG`), the host-side lint images `HADOLINT_VERSION`/`ACTIONLINT_VERSION`/
@@ -443,8 +460,9 @@ check steps run only when `inputs.publish` AND
 callable from any repo. SBOMs: BuildKit writes an SPDX SBOM into each published image
 index (`docker build --attest type=sbom,generator=…`, generator
 `docker/buildkit-syft-scanner` pinned tag@digest as `SBOM_GENERATOR` in
-build-images.yml, Renovate-tracked by the workflow tag@digest regex manager, 7-day
-hold, no automerge), on PR and publish runs alike. It is an attestation manifest listed by the
+build-images.yml, pulled from `mirror.gcr.io` (same digest; the depName stays the
+Docker Hub name for its release timestamps), Renovate-tracked by the workflow
+tag@digest regex manager, 7-day hold, no automerge), on PR and publish runs alike. It is an attestation manifest listed by the
 index, so it lives as long as the image (no workflow artifact, so no run-retention
 limit) and the cosign signature of the index digest covers it. Not `cosign attest`:
 the base SBOM is ≈29 MB (measured), which `cosign attest` would upload to the

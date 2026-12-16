@@ -19,15 +19,15 @@ reproducible and dependency bumps are automated. There is one rule:
 | Prebuilt single binaries (goreleaser, vivid) | mise **`aqua:` backend** | the `.mise.toml` files | Renovate |
 | s2i (not in the aqua registry) | mise **`github:` backend** (`version_prefix` only, no `exe`: mise ≥2026.10.14 fails installs on options a backend doesn't read, and `github:` never read `exe`) | `base/.mise.toml` | Renovate |
 | .NET SDK lines (one per supported major) | mise core **`dotnet`** backend, a TOML array; all SDKs in one shared `DOTNET_ROOT` | `dotnet/.mise.toml` | Renovate regex custom manager (`# renovate: datasource=dotnet-version depName=dotnet-sdk` per line; group `dotnet sdk`, 3-day hold, majors disabled). New/EOL lines: manual, flagged by `make check-dotnet-support` |
-| Base OS image | Docker `FROM` + `ARG UBUNTU_VERSION` | `Makefile` (`UBUNTU_VERSION`) + Dockerfile `ARG` | Renovate (`# renovate:` custom manager) |
+| Base OS image | Docker `FROM` + `ARG UBUNTU_VERSION`/`ARG UBUNTU_DIGEST`, pulled from `mirror.gcr.io/library/ubuntu` (same digest; Docker Hub refused anonymous runner pulls on 2026-12-16) | `Makefile` (`UBUNTU_VERSION`) + Dockerfile `ARG` | Renovate (`# renovate:` custom manager on the ARG lines, not the FROM) |
 | mise itself | `mise.run` installer script (fetched at build time, unpinned) installs the pinned `MISE_VERSION` | `base/Dockerfile` (`ARG MISE_VERSION`) | Renovate (`# renovate:`) |
 | GitHub SSH host keys | `ssh-keyscan github.com` at build time, checked against three pinned SHA256 fingerprints; a mismatch fails the build | `base/Dockerfile` | — (manual, when GitHub rotates its keys) |
 | OS packages (git, gnupg, postgresql…) | `apt-get` | the Dockerfiles | — (tracks the Ubuntu release) |
 | Docker engine (docker-ce, containerd, plugins) | `get.docker.com` script, UNPINNED | `base/Dockerfile` | — (latest from download.docker.com at build time) |
 | .NET SDK installer | mise's core dotnet backend fetches the current `dotnet-install` script from dot.net at build time; the SDK VERSIONS are pinned, but the script is not, and the SDK tarball is checked by TLS only (no checksum) | `dotnet/.mise.toml` (versions) | versions: Renovate; script: — |
-| Lint tools (hadolint, actionlint, renovate validator) | pinned container images (tag@digest, run with `--network none`); not mise, because the `.mise.toml` files are image manifests installed INTO the images | `Makefile` (`*_VERSION`) | Renovate (`# renovate:`, tag + digest) |
+| Lint tools (hadolint, actionlint, renovate validator) | pinned container images (tag@digest, run with `--network none` and `--pull never`), pulled from `ghcr.io` (hadolint, renovate) and `mirror.gcr.io` (actionlint), not Docker Hub, by `scripts/docker-pull-retry.sh`; not mise, because the `.mise.toml` files are image manifests installed INTO the images | `Makefile` (`*_VERSION`; the pulled ref is `*_IMAGE`) | Renovate (`# renovate:`, tag + digest; depName stays the Docker Hub name, the only registry Renovate reads release timestamps from) |
 | Trivy CLI used in CI | trivy-action `version:` | `main.yml` (`TRIVY_CLI_VERSION`, passed to `build-images.yml` as an input) | Renovate (`customManagers:githubActionsVersions`, 7-day hold) |
-| SBOM generator used in CI | BuildKit `--attest type=sbom,generator=` | `build-images.yml` job `env:` (`SBOM_GENERATOR`, tag@digest) | Renovate (workflow tag@digest regex manager, 7-day hold, no automerge) |
+| SBOM generator used in CI | BuildKit `--attest type=sbom,generator=`, pulled from `mirror.gcr.io` | `build-images.yml` job `env:` (`SBOM_GENERATOR`, tag@digest) | Renovate (workflow tag@digest regex manager, 7-day hold, no automerge) |
 
 ## Why mise for "everything possible"
 
@@ -103,8 +103,9 @@ The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and
   `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive
   block), `check-image-wiring-test` (its fixture corpus) and `check-smoke-dr` (every
   container `scripts/smoke-image.sh` starts or creates goes through its labelled `dr`
-  wrapper). Needs Python 3.11+; the
-  first run pulls the pinned hadolint image, after that no network.
+  wrapper) and `docker-pull-retry-test`. Needs Python 3.11+; the
+  first run pulls the pinned hadolint image (`scripts/docker-pull-retry.sh`: up to 3
+  attempts, no pull when the image is present), after that no network.
 - `make actionlint` — pinned actionlint image over the workflows.
 - `make smoke-base` / `smoke-java` / `smoke-go` / `smoke-dotnet` — build the image, then run every
   mise tool inside it, offline, from both `/tmp` and `$HOME`, and assert its

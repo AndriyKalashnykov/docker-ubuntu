@@ -271,14 +271,21 @@ copy_tree() { # DEST: the files check-image-wiring.sh reads, in a fresh git repo
 }
 # copy_tree under a live redirect must leave the caller's shared config alone (positive control: it is live).
 gx="$TMP/gx"; mkdir -p "$gx/copy"
+# The redirect's work tree is a copy of the files copy_tree reads, and copy_tree runs with ROOT there
+# (its ls-files follows the redirect: against the caller's ROOT it lists nothing and the case would
+# exit on the harness guard, which the `|| true` below used to swallow).
+(cd "$ROOT" && git ls-files --cached --others --exclude-standard Makefile .github/workflows/main.yml .github/workflows/build-images.yml \
+   '*/.mise.toml' '*/Dockerfile') | while IFS= read -r f; do
+  mkdir -p "$gx/copy/$(dirname "$f")"; cp "$ROOT/$f" "$gx/copy/$f"
+done
 nogit_env git -C "$gx" init -q main && nogit_env git -C "$gx/main" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m t \
   && nogit_env git -C "$gx/main" worktree add -q "$gx/wt" -b gx-wt
 gx_gd="$gx/main/.git/worktrees/wt"
 gx_live="$(GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy" git rev-parse --git-dir 2>&1)"
-( export GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy"; copy_tree "$gx/fx" ) >/dev/null 2>&1 || true
+( export GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy" ROOT="$gx/copy"; copy_tree "$gx/fx" ) >"$gx/fx.log" 2>&1 || true
 gx_wt="$(git config --file "$gx/main/.git/config" --get core.worktree 2>&1 || true)"
-ok=0; if [ "$gx_live" = "$gx_gd" ] && [ -z "$gx_wt" ]; then ok=1; fi
-report "$ok" "git-env-immune" "want live redirect and no core.worktree in the shared config, got live=[$gx_live] core.worktree=[$gx_wt]"
+ok=0; if [ "$gx_live" = "$gx_gd" ] && [ -d "$gx/fx/.git" ] && [ -f "$gx/fx/Makefile" ] && [ -z "$gx_wt" ]; then ok=1; fi
+report "$ok" "git-env-immune" "want live redirect, a fixture repo at gx/fx and no core.worktree in the shared config, got live=[$gx_live] core.worktree=[$gx_wt] copy_tree said: $(head -c 300 "$gx/fx.log")"
 e2e real-tree "$ROOT" 0 '^check-image-wiring: PASS$'
 copy_tree "$TMP/blank"
 { printf '\n'; cat "$ROOT/go/Dockerfile"; } > "$TMP/blank/go/Dockerfile"

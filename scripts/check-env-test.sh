@@ -55,13 +55,13 @@ set -uo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
 here="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp" "${gx:-}"' EXIT
 mkdir -p "$tmp/scripts"
 cp "$here/Makefile" "$tmp/"
 cp "$here/scripts/env-load.sh" "$tmp/scripts/"
 git -C "$tmp" init -q && git -C "$tmp" remote add origin https://github.com/example-owner/docker-ubuntu.git
 # --setup-only: stop once the fixture repo exists (the git-env-immune case at the end runs it).
-[ "${1:-}" != --setup-only ] || exit 0
+[ "${1:-}" != --setup-only ] || { git -C "$tmp" config --get remote.origin.url; exit 0; }
 # A probe makefile, read AFTER the Makefile, that prints what a recipe really gets.
 cat > "$tmp/probe.mk" <<'EOF'
 __show:
@@ -933,16 +933,16 @@ git -C "$gx" init -q main && git -C "$gx/main" -c user.name=t -c user.email=t@ex
     && git -C "$gx/main" worktree add -q "$gx/wt" -b gx-wt && mkdir -p "$gx/copy"
 gx_gd="$gx/main/.git/worktrees/wt"
 gx_live="$(GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy" git rev-parse --git-dir 2>&1)"
-GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy" "$here/scripts/check-env-test.sh" --setup-only >/dev/null 2>&1
+gx_out="$(GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy" "$here/scripts/check-env-test.sh" --setup-only 2>/dev/null)"
 gx_rc=$?
 gx_wt="$(git config --file "$gx/main/.git/config" --get core.worktree 2>&1 || true)"
 n=$((n + 1))
-if [ "$gx_live" = "$gx_gd" ] && [ "$gx_rc" -eq 0 ] && [ -z "$gx_wt" ]; then
+if [ "$gx_live" = "$gx_gd" ] && [ "$gx_rc" -eq 0 ] \
+    && [ "$gx_out" = https://github.com/example-owner/docker-ubuntu.git ] && [ -z "$gx_wt" ]; then
     printf '  %-30s %s OK (redirect live; shared config core.worktree unset)\n' git-env-immune pass
 else
-    printf '  %-30s WRONG: live=[%s] rc=%s core.worktree=[%s]\n' git-env-immune "$gx_live" "$gx_rc" "$gx_wt"
+    printf '  %-30s WRONG: live=[%s] rc=%s origin=[%s] core.worktree=[%s]\n' git-env-immune "$gx_live" "$gx_rc" "$gx_out" "$gx_wt"
     fails=$((fails + 1))
 fi
-rm -rf "$gx"
 echo "CHECK-ENV-TEST: $((n - fails)) passed, $fails failed (of $n)"
 [ "$fails" -eq 0 ]

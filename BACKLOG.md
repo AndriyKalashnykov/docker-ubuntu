@@ -24,6 +24,17 @@ a change must follow. Remove an item in the change that completes it.
   silently. Fix: a check (e.g. in `check-image-wiring`) that the images the push
   steps push equal `PUBLISHED_IMAGES`, RED-proven by a fixture that drops one.
 
+- **`run-*` with a remote Docker daemon mounts the wrong host's paths** — every
+  `-v` source `run-*` passes (the `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` sockets,
+  secret files, key files, run-go's `$(pwd)`) is checked on the client filesystem
+  (`[ -S ]`, `$(wildcard)`) but resolved by the daemon on ITS host. With
+  `DOCKER_HOST` or a `tcp://`/`ssh://` context, the checks pass against local files
+  while the daemon mounts whatever sits at those paths remotely (or creates empty
+  dirs). Only `DOCKER_SOCKET=1` without `DOCKER_SOCKET_PATH` refuses a non-unix
+  context today. Fix: refuse a non-local endpoint for every `run-*` (resolve
+  `DOCKER_HOST`, then `docker context inspect`), with a check-env-test case per
+  form. The README and the context refusals tell users `docker context use default`.
+
 - **`-v` host paths are not checked for `:`** — `docker run -v SRC:DST[:OPTS]` splits
   on `:`, so a host path containing one mounts the wrong source or fails. 0 of the 7
   older bind sites in `run-image` refuse it: `SSH_AUTH_SOCK`, `~/.ssh/id_*`,

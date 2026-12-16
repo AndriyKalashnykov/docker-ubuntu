@@ -611,7 +611,7 @@ case_ dws-nested-off-ignored    pass "$DWI"                                <<< '
 # Socket path checks (all before docker run).
 NS='no socket there'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/missing.sock") args=(run-base) not='^ARG=run$'
-case_ dsock-missing             fail "^ERROR: DOCKER_SOCKET_PATH .*missing\.sock: $NS \(start the daemon: sudo systemctl enable --now docker; or check docker context ls\)$SEE" <<< 'USER_UID=1000'
+case_ dsock-missing             fail "^ERROR: DOCKER_SOCKET_PATH .*missing\.sock: $NS \(check DOCKER_SOCKET_PATH, or the current context: docker context ls\)$SEE" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/regular") args=(run-base) not='^ARG=run$'
 case_ dsock-regular-file        fail "^ERROR: DOCKER_SOCKET_PATH .*regular: $NS.*$SEE" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$DSOCK" STUB_CTX=tcp://192.0.2.1:2376) args=(run-base)
@@ -627,9 +627,9 @@ case_ psock-comma               fail "^ERROR: PODMAN_SOCKET_PATH .*: must be an 
 envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH=s/docker.sock) dir=. args=(run-base) not='^ARG=run$'
 case_ dsock-relative            fail "^ERROR: DOCKER_SOCKET_PATH .*: must be an absolute path.*$SEE" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_CTX=tcp://192.0.2.1:2376) args=(run-base) not='^ARG=run$'
-case_ dsock-tcp-context         fail "^ERROR: DOCKER_SOCKET=1: docker context endpoint .* is not a local unix socket.*$SEE" <<< 'USER_UID=1000'
+case_ dsock-tcp-context         fail "^ERROR: DOCKER_SOCKET=1: docker context endpoint .* is not a local unix socket; only a local socket can be mounted \(run-\* needs a local daemon: docker context use default\)$SEE" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_CTX=) args=(run-base) not='^ARG=run$'
-case_ dsock-no-context          fail "^ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint.*$SEE" <<< 'USER_UID=1000'
+case_ dsock-no-context          fail "^ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint \(run-\* needs a local daemon: docker context use default\)$SEE" <<< 'USER_UID=1000'
 RL="with a rootless or userns-remapped Docker engine is not supported yet.*$SEE"
 envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_SECOPTS='[name=seccomp,profile=builtin name=rootless name=cgroupns]') args=(run-base) not='^ARG=run$'
 case_ dsock-rootless-engine     fail "$RL"                                 <<< 'USER_UID=1000'

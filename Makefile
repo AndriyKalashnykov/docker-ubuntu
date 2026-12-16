@@ -368,11 +368,11 @@ define run-image
 			ep="$$(docker context inspect -f '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"; \
 			case "$$ep" in \
 				unix:///*) dsp="$${ep#unix://}" ;; \
-				'') echo "ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint; set DOCKER_SOCKET_PATH$(OPTIN_SEE)" >&2; exit 1 ;; \
-				*) printf 'ERROR: DOCKER_SOCKET=1: docker context endpoint %q is not a local unix socket; only a local socket can be mounted (set DOCKER_SOCKET_PATH)$(OPTIN_SEE)\n' "$$ep" >&2; exit 1 ;; \
+				'') echo "ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint (run-* needs a local daemon: docker context use default)$(OPTIN_SEE)" >&2; exit 1 ;; \
+				*) printf 'ERROR: DOCKER_SOCKET=1: docker context endpoint %q is not a local unix socket; only a local socket can be mounted (run-* needs a local daemon: docker context use default)$(OPTIN_SEE)\n' "$$ep" >&2; exit 1 ;; \
 			esac; \
 		fi; \
-		dgid="$$(sock_gid DOCKER_SOCKET_PATH "$$dsp" ' (start the daemon: sudo systemctl enable --now docker; or check docker context ls)')"; \
+		dgid="$$(sock_gid DOCKER_SOCKET_PATH "$$dsp" ' (check DOCKER_SOCKET_PATH, or the current context: docker context ls)')"; \
 		o+=(--group-add "$$dgid" -v "$$dsp:/var/run/docker.sock"); \
 	fi; \
 	if [ "$$want_ps" = 1 ]; then \
@@ -711,7 +711,7 @@ check-local-push:
 #build-push-all: @ Build and push the publishable images (base + java + dotnet; go is local-only)
 build-push-all: check-env $(foreach i,$(PUBLISHED_IMAGES),build-$(i)-inline-cache build-$(i) push-$(i))
 
-#cleanup: @ Cleanup docker images, containers, volumes, networks, build cache
+#cleanup: @ HOST-WIDE: this repo's images, then every <none> image, exited container, non-default bridge network, unused volume and the build cache
 cleanup: delete-go delete-dotnet delete-java delete-base
 	@# Each list is read when the recipe runs: untagged <none> images, exited
 	@# containers, user-defined bridge networks, dangling volumes; then the build cache.

@@ -71,7 +71,11 @@ file): it makes make read environment-named makefiles first. Residual: that code
 already run when the refusal fires, and a file that `undefine`s `MAKEFILES` is not
 caught. Host requirements: bash ≥ 4 (`scripts/env-load.sh` checks it) and GNU make
 4.3 or newer in practice; the Makefile itself refuses a `.env` on make < 4.2 (no
-`.SHELLSTATUS`).
+`.SHELLSTATUS`). Building/linting also needs Docker with BuildKit (the Makefile sets
+`DOCKER_BUILDKIT=1`), Git (`build-*` derive the namespace from `origin`; `lint`
+lists tracked files), Python 3.11+ (`smoke-*`, `lint`, `check-dotnet-support`), and
+`curl` + network for `check-dotnet-support`; a local publish needs `GITHUB_PAT`
+(write:packages) and trivy at `TRIVY_CLI_VERSION`.
 
 ## Tool / version management (read TOOLING.md)
 
@@ -103,7 +107,8 @@ Key rules:
   Microsoft-supported major (newest first); mise's core backend installs all into one
   `DOTNET_ROOT` (`~/.local/share/mise/dotnet-root`, also an image `ENV` so `docker exec`
   / CI container steps can run built apps); with no `global.json` the muxer picks the
-  highest SDK. Policy: ship exactly the supported lines, drop one at EOL;
+  highest SDK. Policy: ship exactly the supported lines, drop one at EOL (.NET 9:
+  EOL 2026-11-10, dropped);
   `make check-dotnet-support` compares against Microsoft's `releases-index.json` and
   fails on a mismatch, two pins on one line, or a fetch failure / unknown support
   phase. `libicu78` is installed explicitly (only transitive in base; the soname tracks
@@ -184,7 +189,7 @@ from inputs `make run-*` provides (one `run-image` define for every image):
 | container opt-ins | `DOCKER_SOCKET`/`PODMAN_SOCKET`/`DOCKER_NESTED`/`PODMAN_NESTED` (+ `*_SOCKET_PATH`, `DOCKERD_WAIT_SECONDS`): see "Containers inside run-*" below | each only for exactly `1`; shell/command line only |
 | `SIGN_COMMITS=1` | literal `-e SIGN_COMMITS=1` (only for exactly `1`) | SSH-signs (`gpg.format=ssh`) with the throwaway key and prints its public key; only in the last arm of the signing chain (no forwarded agent, no key file) and only when SSH uses the throwaway key and the identity is real; idea-round chose SSH over a generated GPG key (no agent, no expiry; a GitHub *signing* key grants no repo access) |
 
-**Containers inside run-\*** (user-facing table, warnings and troubleshooting:
+**Containers inside run-\*** (user-facing table and troubleshooting:
 README "Containers inside a dev container (Docker and podman)"). docker/dockerd,
 podman, buildah and skopeo are installed in every image but run nothing without an
 opt-in. Four opt-ins in the one `run-image` define (`OPTIN_VARS`), so every image,
@@ -232,19 +237,26 @@ support: base sets `ENV DEV_NESTED_OPTINS=1`, and run-* refuses them on an image
 whose Env (same single inspect) lacks it: the error names `make build-<img>` and `docker pull -- <ref>` (only the build when run-* has just pulled it). Each active opt-in prints
 one stderr warning ending in what it grants, keyed on the same `_opt_on` that adds
 the flags, and the "NOT forwarded" notice (TRUST_CONTAINER off) appends `, but
-<OPT>=1 can read them from the host` for every active opt-in (`_OPT_ON_LIST`). No
+<OPT>=1 can read them from the host` for every active opt-in (`_OPT_ON_LIST`); with
+TRUST_CONTAINER=1 there is no notice, only the signing result. No
 opt-in, no flag: run-go lost its unconditional DooD socket. The smoke's nested legs
 feed `scripts/smoke-nested-in-image.sh` into the container (`bash -s docker|podman`;
 kept out of smoke-image.sh because its container starts happen inside the dev
 container, not on the host `check-smoke-dr` guards): the nested dockerd builds a
 `FROM scratch` image from the image's static `yq` and runs it; podman runs it with
-`--rootfs`; each must print exactly the outer `yq --version`.
+`--rootfs`; each must print exactly the outer `yq --version`. Under the smoke's
+`--network none`, sudo also prints `unable to resolve host` (harmless).
 
 Runtime state lives at the fixed path `RT=/run/docker-ubuntu`, a tmpfs that
 `make run-*` mounts, private to this container unless you share it: a shared tmpfs
 volume, `--pid=container:` (same uid) and `--volumes-from` (which also carries
 `/run/secrets/*`) all expose it; each needs docker access, which is root on the host
-anyway. It holds `ssh/`, `gnupg/`, `gitconfig`. Nothing is written to
+anyway. It holds `ssh/`, `gnupg/`, `gitconfig`. The tmpfs owner was measured to map
+to the image user under a rootless Docker daemon and under `userns-remap` too (full
+setup, signing included). Host caveat, not specific to these images: where
+`kernel.apparmor_restrict_unprivileged_userns=1`, the stock `docker:dind-rootless`
+daemon image needs `rootlesskit` at `/usr/bin` (the path Ubuntu's AppArmor profile
+covers). Nothing is written to
 `/dev/shm`, so `--ipc=host` or a shared IPC namespace changes nothing. setup first
 deletes `~/.gitconfig.d/runtime` and `~/.gitconfig.d/identity`, then applies ONE gate:
 `RT` is not a symlink, is a mountpoint, is a tmpfs, is owned by the image user and is
@@ -304,7 +316,8 @@ notice naming the opt-ins, real AF_UNIX socket fixtures), `delete-*` with the im
 word through smoke-base, smoke-image, build-base, delete and smoke-red too), and the
 newline refusal.
 `make login` needs `GITHUB_PAT` (no gh fallback: that token lacks write:packages and
-would replace a working GHCR credential).
+would replace a working GHCR credential); its user is `REGISTRY_USER` (default
+`GITHUB_USER`, then `REGISTRY_OWNER`; the shell env and command line win over `.env`).
 
 Precedence: command line > shell env (an empty export counts) > `.env` > default. A
 `.env` value is assigned only when the variable's `$(origin)` is undefined or default;
@@ -453,7 +466,11 @@ back by the signed digest (`docker buildx imagetools inspect <ref>@<digest> --fo
 '{{ json .SBOM.SPDX }}'`, measured on a single-platform index; a missing SBOM reads
 as `null`) and requires > 100 packages. A PR run builds with the attestation but
 cannot read the SBOM back (no registry copy), so its content is checked only after
-the push.
+the push. Images published before the SBOM moved into the index have none. Tags
+pushed: `:26.04`, `:latest`, `:sha-<7-char commit>`; GHCR holds only recent versions
+(measured 2026-12-16: 70 base versions, the oldest from the day before; no workflow
+in this repo deletes them). The image vuln scans gate OS packages only: language
+packages inside images (e.g. the .NET SDK's own NuGet deps) are not gated.
 At trivy 0.77.0 `--scanners secret` reports image-config secrets with or without
 `TRIVY_IMAGE_CONFIG_SCANNERS: secret` (measured); the env var stays on every image
 secret step as a belt, and the canary does not test it. `ci-pass` (the single
@@ -473,7 +490,8 @@ stock settings.xml, Go stdlib test keys, the Go module cache, the ssl-cert snake
 key). Trivy's CLI is pinned by `TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker
 layer cache on purpose: apt and get.docker.com are unpinned, so a replayed layer would
 ship stale packages behind a green scan. Push happens on every `push` event (main and `v*`
-tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. Renovate
+tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` (weekly) deletes runs older than 7 days via `gh`, keeping the
+newest 5. Renovate
 (`renovate.json`) updates the Ubuntu tag (+ its pinned digest), Action SHAs, the mise
 ARG, every mise-pinned tool, the Makefile lint images (tag + digest), the CI Trivy
 CLI (`TRIVY_CLI_VERSION`) and the CI SBOM generator (`SBOM_GENERATOR`, tag + digest).

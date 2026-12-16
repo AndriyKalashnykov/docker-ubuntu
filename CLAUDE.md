@@ -461,9 +461,11 @@ pushed, with a random JWT in a layer file and a random Slack webhook in `ENV`, b
 MEDIUM-rated; scanned with the same inputs as the image secret steps and both must be
 found by RuleID `jwt-token`/`slack-web-hook`, so a severity filter on those steps turns
 it red) → build base+java (with the SBOM attestation when `ATTEST_SBOM`, below) →
-smoke → a vuln scan (`vuln-type: os`, CRITICAL,HIGH) of base only (java installs no
-apt package, so its dpkg database is base's; a java apt package must bring that
-scan back) and per image a separate secret scan (all severities, layers + image
+`java adds no OS packages` (java's `/var/lib/dpkg/status` sha256 must equal base's,
+read with `docker run --pull never --network none`; red names the fix) → smoke → a vuln scan
+(`vuln-type: os`, CRITICAL,HIGH) of base only (java installs no apt package, so its
+dpkg database is base's, which that step enforces; a java apt package must bring
+the java scan back) and per image a separate secret scan (all severities, layers + image
 config) → GHCR login → push → cosign keyless signing by digest → SBOM
 check (base, java) → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live
 index; a new GA line only warns; placed here so an index outage stops only dotnet/go,

@@ -271,6 +271,29 @@ jobs:
             "${ATTEST[@]}" \
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
 
+      # java has no OS-package vuln scan of its own (below): that is sound only while
+      # its dpkg database is base's. Enforce it rather than trust it: the
+      # /var/lib/dpkg/status of the just-built java must hash equal to base's. An
+      # apt-get install, upgrade or purge in java/Dockerfile changes the file and
+      # turns this red (measured locally: installing `sl` on top of java changed it).
+      - name: java adds no OS packages (else restore its vuln scan)
+        run: |
+          dpkg_sum() {
+            docker run --rm --pull never --network none --entrypoint sh "$1" -c 'sha256sum /var/lib/dpkg/status' | cut -d' ' -f1
+          }
+          base_sum="$(dpkg_sum "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base:${UBUNTU_VERSION}")"
+          java_sum="$(dpkg_sum "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java:${UBUNTU_VERSION}")"
+          for s in "$base_sum" "$java_sum"; do
+            if ! [[ $s =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::could not read /var/lib/dpkg/status from base or java (got '${s}')"; exit 1
+            fi
+          done
+          if [ "$base_sum" != "$java_sum" ]; then
+            echo "::error::java changes the OS package set (dpkg status ${java_sum} != base ${base_sum}). Restore the 'Trivy image scan (java)' vuln step (vuln-type: os, CRITICAL,HIGH, as for base) in build-images.yml, or move the package to base."
+            exit 1
+          fi
+          echo "java dpkg status equals base's (${base_sum})"
+
       # A green build only proves `mise install` exited 0; run every pinned tool
       # inside each image (offline, no auto-install) and check it reports its pinned
       # version. Fails on a missing, wrong-version or unmapped tool.
@@ -319,7 +342,8 @@ jobs:
       # No OS-package vuln scan for java: java/Dockerfile installs no apt package
       # (its JDK, Maven and Gradle come from mise), so its dpkg database is base's,
       # which the base scan above just checked with the same Trivy DB in this job.
-      # A java/Dockerfile that adds an apt package must bring that scan back.
+      # "java adds no OS packages" (after the build) enforces that: it fails when
+      # java's dpkg status differs from base's, and then this scan must come back.
       - name: Trivy image secret scan (java)
         env:
           TRIVY_IMAGE_CONFIG_SCANNERS: secret

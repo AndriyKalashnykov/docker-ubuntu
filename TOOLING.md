@@ -40,6 +40,13 @@ mise manages a tool when a backend exists for it (core / `aqua:` / `github:` /
 `go:` / asdf). The full active tool set is mise-managed; see the four `.mise.toml`
 files for the authoritative list.
 
+revive, swag and goose moved from `go:` (compiled from module source whose hashes
+`go` checks against sum.golang.org) to `aqua:` prebuilt release binaries, which mise
+verifies against the sha256 digest GitHub's release API reports for the asset
+(`MISE_DEBUG=1 mise install` prints "using GitHub API digest for checksum
+verification", measured on mise 2026.12.7); the weaker provenance is accepted
+because the go image is never pushed.
+
 ## What is NOT under mise (and why)
 
 | Tool | Why it stays off mise | How it's still pinned |

@@ -3,7 +3,7 @@
 # is credential-free) but never pushed: it stays local-only by policy.
 # The image steps live in build-images.yml (reusable), called by build-pr
 # (contents: read, no publish) or build-publish (non-PR events). Each published
-# image (base, java, dotnet) gets an SPDX SBOM artifact.
+# image (base, java, dotnet) carries an SPDX SBOM inside its signed image index.
 # The weekly .NET support-line check (strict) is dotnet-support.yml; this
 # workflow runs the same check in --pr mode when its inputs change.
 

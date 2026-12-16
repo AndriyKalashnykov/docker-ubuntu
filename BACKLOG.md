@@ -34,7 +34,8 @@ a change must follow. Remove an item in the change that completes it.
   apt are already arch-aware. java/go/dotnet add only arch-clean layers but are not individually
   arm64-proven. To enable later: convert the build to `docker buildx --platform
   linux/amd64,linux/arm64 --push` (Makefile + CI) with multi-arch cosign/SBOM and a
-  QEMU/native-arm-runner choice.
+  QEMU/native-arm-runner choice. The CI SBOM check's `{{ json .SBOM.SPDX }}`
+  template was measured on a single-platform index only; re-measure it per platform.
 - **Publish go from CI** — the go image carries no identity or credential of the
   owner (see "Identity and credentials" in CLAUDE.md), but a secret-surface decision
   remains: PostgreSQL pulls in `ssl-cert`, so the go image ships
@@ -54,14 +55,20 @@ a change must follow. Remove an item in the change that completes it.
   publish job after the whole build breaks the rule that a dotnet- or go-only failure
   never blocks the base/java publish, and the decisive path (push + sign from the
   handed-over images) cannot run before merge.
-- **In-image SBOM via `docker build --sbom=true`** — the SBOMs are workflow artifacts
-  today (90-day retention, unsigned). A BuildKit SBOM is stored as a child of the image
-  index, so the existing cosign signature of the index covers it, it is subject to no
-  Rekor size limit, and it never expires. Not `cosign attest`: a keyless attestation is
-  uploaded to the public Rekor log, which rejects large entries, and the base SBOM is
-  about 24.5 MB. Done when: a local build shows the SBOM child in the index, `cosign
-  verify` still passes on the index, and the artifact SBOM steps in `build-images.yml`
-  are removed.
+- **The in-image SBOM is checked only after it is pushed and signed** — build-images.yml
+  builds base/java/dotnet with `--attest type=sbom` and reads the SBOM back from GHCR
+  by the signed index digest, so a generator that yields an empty or missing SBOM is
+  caught only after the image is published, and PR runs never check its content.
+  `docker image inspect` and the Engine API show only that the index has an
+  attestation manifest (provenance has one too), and `docker buildx history inspect
+  attachment` does not list the SBOM. What does work, measured: `docker save` of the
+  image includes the attestation manifest and its in-toto SBOM blob, and streaming
+  the base image's save through `tar -t` took 14 s locally. Fix: a pre-push step (PR
+  and publish) that streams `docker save` and extracts only the SBOM blob (index ->
+  attestation manifest -> layer with predicate type `https://spdx.dev/Document`),
+  then applies the same > 100-package floor. Separately, the Makefile's local push
+  targets (`push-*`, `*-inline-cache`, behind `ALLOW_LOCAL_PUSH=1`) build without
+  `--attest`, so a locally pushed image has no SBOM.
 - **"Free disk before go build" reclaims about 1 GB, not what its comment implies** —
   the comment above that step in `build-images.yml` says Trivy's go scan saves ~8 GB
   and that java (~5.8 GB) and dotnet (~6.1 GB) are done by now, implying that removing
@@ -167,9 +174,13 @@ a change must follow. Remove an item in the change that completes it.
 - **GHCR cleanups derive the keep set from references, never a count** — the #344
   commit records the kept set per package as "5 versions" (the tagged index, its child
   manifests, its cosign signature); any attestation, SBOM or other referrer adds
-  versions that a count would delete. Keep each kept tag's index, the children it
+  versions that a count would delete. Each published index now lists an attestation
+  manifest that holds the image's SBOM (and BuildKit's provenance): it is a child
+  of the index, so deleting it as an untagged version removes the SBOM while the
+  index and its signature remain. Keep each kept tag's index, the children it
   lists and everything under its `sha256-<digest>` referrers tag, delete only the
-  rest, then run `cosign verify` on each kept tag.
+  rest, then run `cosign verify` on each kept tag and read its SBOM back
+  (`docker buildx imagetools inspect <ref>@<digest> --format '{{ json .SBOM.SPDX }}'`).
 - **`check-public-image.sh` starts 4 unlabelled containers** — its `docker run`
   calls do not go through the smoke's labelled `dr` wrapper, and the smoke's interrupt
   trap cleans up by that label, so an interrupt during the public-image step can leave

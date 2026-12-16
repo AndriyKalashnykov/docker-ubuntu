@@ -395,8 +395,9 @@ arbitrary uid still runs the command.
 - **Version pins**: only these live outside mise, each `# renovate:`-annotated:
   `UBUNTU_VERSION` (Makefile, passed `--build-arg`), `MISE_VERSION` (base Dockerfile
   `ARG`), the host-side lint images `HADOLINT_VERSION`/`ACTIONLINT_VERSION`/
-  `RENOVATE_VERSION` (Makefile, tag@digest), and the CI Trivy CLI `TRIVY_CLI_VERSION`
-  (`main.yml` `env:`, handed to `build-images.yml` as an input). The lint tools are not in mise because the `.mise.toml` files are
+  `RENOVATE_VERSION` (Makefile, tag@digest), the CI Trivy CLI `TRIVY_CLI_VERSION`
+  (`main.yml` `env:`, handed to `build-images.yml` as an input) and the CI SBOM
+  generator `SBOM_GENERATOR` (`build-images.yml` job `env:`, tag@digest). The lint tools are not in mise because the `.mise.toml` files are
   image manifests installed INTO the images. Java/Maven/Go/.NET and every other in-image tool
   version live in the `.mise.toml` files — do NOT add language version vars back to the
   Makefile.
@@ -428,18 +429,31 @@ DELETEd; runs before any login) → secret-scan canary (a `FROM scratch` image, 
 pushed, with a random JWT in a layer file and a random Slack webhook in `ENV`, both
 MEDIUM-rated; scanned with the same inputs as the image secret steps and both must be
 found by RuleID `jwt-token`/`slack-web-hook`, so a severity filter on those steps turns
-it red) → build base+java → smoke → per image a vuln scan (`vuln-type: os`,
-CRITICAL,HIGH) and a separate secret scan (all severities, layers + image config) →
-GHCR login → push → cosign keyless signing by digest → SBOM artifacts (base, java)
-→ SBOM check → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live
+it red) → build base+java (with the SBOM attestation) → smoke → per image a vuln
+scan (`vuln-type: os`, CRITICAL,HIGH) and a separate secret scan (all severities,
+layers + image config) → GHCR login → push → cosign keyless signing by digest → SBOM
+check (base, java) → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live
 index; a new GA line only warns; placed here so an index outage stops only dotnet/go,
-never the base/java publish) → build dotnet → smoke dotnet → Trivy vuln + secret
-scans dotnet → push dotnet → cosign-sign dotnet → SBOM artifact + check dotnet → free
-disk (`df -h /` before and after) → build go → smoke go → Trivy secret scan of go →
-disk usage. Login, push, sign and SBOM steps run only when `inputs.publish` AND
+never the base/java publish) → build dotnet (with the SBOM attestation) → smoke
+dotnet → Trivy vuln + secret scans dotnet → push dotnet → cosign-sign dotnet → SBOM
+check dotnet → free disk (`df -h /` before and after) → build go (no SBOM: never
+pushed) → smoke go → Trivy secret scan of go → disk usage. Login, push, sign and SBOM
+check steps run only when `inputs.publish` AND
 `github.repository == 'AndriyKalashnykov/docker-ubuntu'`: the workflow is public and
-callable from any repo. SBOMs: `sbom-{base,java,dotnet}.spdx.json`, SPDX, artifact
-retention 90 days, each checked with jq to name its image and list > 100 packages.
+callable from any repo. SBOMs: BuildKit writes an SPDX SBOM into each published image
+index (`docker build --attest type=sbom,generator=…`, generator
+`docker/buildkit-syft-scanner` pinned tag@digest as `SBOM_GENERATOR` in
+build-images.yml, Renovate-tracked by the workflow tag@digest regex manager, 7-day
+hold, no automerge), on PR and publish runs alike. It is an attestation manifest listed by the
+index, so it lives as long as the image (no workflow artifact, so no run-retention
+limit) and the cosign signature of the index digest covers it. Not `cosign attest`:
+the base SBOM is ≈29 MB (measured), which `cosign attest` would upload to the
+public Rekor log. After each push the check reads it
+back by the signed digest (`docker buildx imagetools inspect <ref>@<digest> --format
+'{{ json .SBOM.SPDX }}'`, measured on a single-platform index; a missing SBOM reads
+as `null`) and requires > 100 packages. A PR run builds with the attestation but
+cannot read the SBOM back (no registry copy), so its content is checked only after
+the push.
 At trivy 0.77.0 `--scanners secret` reports image-config secrets with or without
 `TRIVY_IMAGE_CONFIG_SCANNERS: secret` (measured); the env var stays on every image
 secret step as a belt, and the canary does not test it. `ci-pass` (the single
@@ -461,8 +475,9 @@ layer cache on purpose: apt and get.docker.com are unpinned, so a replayed layer
 ship stale packages behind a green scan. Push happens on every `push` event (main and `v*`
 tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. Renovate
 (`renovate.json`) updates the Ubuntu tag (+ its pinned digest), Action SHAs, the mise
-ARG, every mise-pinned tool, the Makefile lint images (tag + digest) and the CI Trivy
-CLI (`TRIVY_CLI_VERSION`). java has its own Renovate group (`java temurin`), separate
+ARG, every mise-pinned tool, the Makefile lint images (tag + digest), the CI Trivy
+CLI (`TRIVY_CLI_VERSION`) and the CI SBOM generator (`SBOM_GENERATOR`, tag + digest).
+java has its own Renovate group (`java temurin`), separate
 from the `mise tools` group; the .NET SDK lines have theirs (`dotnet sdk`, 3-day hold,
 majors disabled, tracked by the per-line `# renovate:` regex manager because the mise
 manager reports dotnet as unsupported-datasource).

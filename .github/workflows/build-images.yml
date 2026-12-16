@@ -6,7 +6,7 @@
 # job's token, and a called job that asks for more than its caller grants is a
 # startup failure. So a PR run builds, smokes and scans with a token that cannot
 # push or sign (the GHCR probe step below checks that against GHCR itself).
-# Every publish step (login, push, cosign, SBOM) gates on `inputs.publish`, never
+# Every publish step (login, push, cosign, SBOM check) gates on `inputs.publish`, never
 # on the event name, so the caller's permission split and the publish gate are one
 # decision.
 #
@@ -32,7 +32,7 @@ on:
   workflow_call:
     inputs:
       publish:
-        description: Log in to GHCR, push, cosign-sign and generate SBOMs (true only for non-PR events).
+        description: Log in to GHCR, push, cosign-sign and check the in-image SBOMs (true only for non-PR events).
         type: boolean
         required: true
       trivy-version:
@@ -51,6 +51,15 @@ jobs:
     env:
       REGISTRY: ghcr.io
       TRIVY_CLI_VERSION: ${{ inputs.trivy-version }}
+      # SBOM generator for the published images (base, java, dotnet), tag@digest.
+      # BuildKit runs it at build time (`--attest type=sbom`) and stores the SPDX
+      # SBOM as an attestation manifest inside the image index, so it lives as long
+      # as the image and the cosign signature of the index digest covers it. Not a
+      # workflow artifact (those die with the run, and cleanup-runs.yml prunes runs
+      # weekly) and not `cosign attest`: the base SBOM is ~29 MB (measured), which
+      # `cosign attest` would upload to the public Rekor log.
+      # renovate: datasource=docker depName=docker/buildkit-syft-scanner
+      SBOM_GENERATOR: 1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -219,16 +228,23 @@ jobs:
       # base from the local image store — no registry pull, so PRs build without auth.
       # dotnet and go are built only AFTER base/java are scanned, pushed and signed
       # (see below), so a dotnet- or go-only failure cannot block the base/java publish.
+      # `--attest type=sbom` (SBOM_GENERATOR above) runs on PR and publish runs alike,
+      # so a PR proves the generator still runs; the SBOM's content is checked only
+      # after the push (a PR has no registry copy to read it from). The attestation
+      # does not change the image manifest, only the index that lists it.
       - name: Build base + java images
         run: |
           BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
           JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
+          SBOM="type=sbom,generator=docker/buildkit-syft-scanner:${SBOM_GENERATOR}"
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --attest "${SBOM}" \
             -t "${BASE}:${UBUNTU_VERSION}" ./base
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${BASE}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --attest "${SBOM}" \
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
 
       # A green build only proves `mise install` exited 0; run every pinned tool
@@ -342,47 +358,30 @@ jobs:
           cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base@${BASE_DIGEST}"
           cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java@${JAVA_DIGEST}"
 
-      # SBOMs: one SPDX artifact per published image. Retention is explicit (90 days,
-      # the GitHub maximum for a public repo) rather than inherited from the repo
-      # setting, so a lowered repo default cannot silently shorten how long a
-      # published image's SBOM stays downloadable. Each is also written under
-      # RUNNER_TEMP so the check below can read it.
-      - name: Generate SBOM (base)
-        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-base:${{ env.UBUNTU_VERSION }}
-          format: spdx-json
-          artifact-name: sbom-base.spdx.json
-          output-file: ${{ runner.temp }}/sbom-base.spdx.json
-          upload-artifact-retention: 90
-
-      - name: Generate SBOM (java)
-        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-java:${{ env.UBUNTU_VERSION }}
-          format: spdx-json
-          artifact-name: sbom-java.spdx.json
-          output-file: ${{ runner.temp }}/sbom-java.spdx.json
-          upload-artifact-retention: 90
-
-      # An SBOM that names the wrong image or is nearly empty (a scan of an empty or
-      # wrong source) still uploads green. Require the image name and > 100 packages
-      # (measured: syft 1.57.2 lists 3972 for base).
-      - name: Check SBOMs (base, java)
+      # Read each SBOM back from GHCR by the index digest that was just signed, so the
+      # check covers what a user gets from `cosign verify` + that digest. A missing
+      # SBOM reads as `null`; an empty or wrong scan source lists few packages.
+      # Require an SPDX document with > 100 packages (measured locally with this
+      # generator: 3965 for base). The SBOM's own `name` is BuildKit's scan source
+      # ("sbom"), not the image, so it is not checked. Written to a file, never
+      # piped into an early-exit reader: it is tens of MB.
+      - name: Check SBOMs in the published indexes (base, java)
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
         run: |
           set -euo pipefail
           for img in base java; do
-            f="${RUNNER_TEMP}/sbom-${img}.spdx.json"
-            repo="${REGISTRY}/${OWNER_LC}/docker-ubuntu-${img}"
-            n="$(jq -r --arg r "$repo" 'if (.name == $r or (.name | startswith($r + ":"))) then (.packages | length) else "wrong-name:\(.name)" end' "$f")"
+            case "$img" in base) digest="${BASE_DIGEST:-}" ;; java) digest="${JAVA_DIGEST:-}" ;; esac
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for ${img} (got '${digest}')"; exit 1; }
+            ref="${REGISTRY}/${OWNER_LC}/docker-ubuntu-${img}@${digest}"
+            f="${RUNNER_TEMP:?}/sbom-${img}.spdx.json"
+            docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}' > "$f"
+            n="$(jq -r 'if type == "object" and (.packages | type) == "array" then (.packages | length) else "none" end' "$f")"
             case "$n" in
-              ''|*[!0-9]*) echo "::error::SBOM $f does not describe $repo ($n)"; exit 1 ;;
+              ''|*[!0-9]*) echo "::error::no SPDX SBOM in the index of ${ref} (${n})"; exit 1 ;;
             esac
-            [ "$n" -gt 100 ] || { echo "::error::SBOM $f lists only $n packages (want > 100)"; exit 1; }
-            echo "SBOM ${img}: ${repo}, ${n} packages"
+            [ "$n" -gt 100 ] || { echo "::error::SBOM of ${ref} lists only ${n} packages (want > 100)"; exit 1; }
+            echo "SBOM ${img}: ${ref}, ${n} packages"
+            rm -f "$f"
           done
 
       # dotnet: built, smoke-tested, scanned, pushed, signed and SBOM'd exactly like
@@ -403,9 +402,11 @@ jobs:
 
       - name: Build dotnet image
         run: |
+          SBOM="type=sbom,generator=docker/buildkit-syft-scanner:${SBOM_GENERATOR}"
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --attest "${SBOM}" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
 
       - name: Smoke-test tools in dotnet
@@ -454,29 +455,23 @@ jobs:
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
         run: cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${DOTNET_DIGEST}"
 
-      # Must stay before "Free disk before go build", which removes the dotnet tags.
-      - name: Generate SBOM (dotnet)
-        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-dotnet:${{ env.UBUNTU_VERSION }}
-          format: spdx-json
-          artifact-name: sbom-dotnet.spdx.json
-          output-file: ${{ runner.temp }}/sbom-dotnet.spdx.json
-          upload-artifact-retention: 90
-
-      - name: Check SBOM (dotnet)
+      # Same check as base/java: the SBOM in the signed dotnet index, read by digest.
+      - name: Check SBOM in the published index (dotnet)
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
         run: |
           set -euo pipefail
-          f="${RUNNER_TEMP}/sbom-dotnet.spdx.json"
-          repo="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet"
-          n="$(jq -r --arg r "$repo" 'if (.name == $r or (.name | startswith($r + ":"))) then (.packages | length) else "wrong-name:\(.name)" end' "$f")"
+          digest="${DOTNET_DIGEST:-}"
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for dotnet (got '${digest}')"; exit 1; }
+          ref="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${digest}"
+          f="${RUNNER_TEMP:?}/sbom-dotnet.spdx.json"
+          docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}' > "$f"
+          n="$(jq -r 'if type == "object" and (.packages | type) == "array" then (.packages | length) else "none" end' "$f")"
           case "$n" in
-            ''|*[!0-9]*) echo "::error::SBOM $f does not describe $repo ($n)"; exit 1 ;;
+            ''|*[!0-9]*) echo "::error::no SPDX SBOM in the index of ${ref} (${n})"; exit 1 ;;
           esac
-          [ "$n" -gt 100 ] || { echo "::error::SBOM $f lists only $n packages (want > 100)"; exit 1; }
-          echo "SBOM dotnet: ${repo}, ${n} packages"
+          [ "$n" -gt 100 ] || { echo "::error::SBOM of ${ref} lists only ${n} packages (want > 100)"; exit 1; }
+          echo "SBOM dotnet: ${ref}, ${n} packages"
+          rm -f "$f"
 
       # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java
       # (~5.8 GB) and dotnet (~6.1 GB) are done by now. Removes every java and dotnet
@@ -492,7 +487,8 @@ jobs:
 
       # go: built, smoke-tested and secret-scanned on every run, never pushed
       # (local-only by policy). It runs after the base/java publish so a go-only
-      # failure still turns the run red without blocking that publish.
+      # failure still turns the run red without blocking that publish. No `--attest`:
+      # the SBOM would live only in this runner's image store, where nobody reads it.
       - name: Build go image
         run: |
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \

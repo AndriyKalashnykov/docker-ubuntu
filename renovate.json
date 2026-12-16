@@ -100,6 +100,12 @@
       "minimumReleaseAge": "7 days"
     },
     {
+      "description": "Supply-chain buffer for the BuildKit SBOM generator (SBOM_GENERATOR in build-images.yml): its output is the SBOM inside every published image index, covered by the cosign signature, so a bad release would ship signed. Same 7-day hold as the Trivy CLI. No automerge: a PR run proves only that the generator runs; the SBOM's content is checked only after the push on main, so merge by hand and watch the first main publish run's SBOM checks.",
+      "matchDepNames": ["docker/buildkit-syft-scanner"],
+      "minimumReleaseAge": "7 days",
+      "automerge": false
+    },
+    {
       "description": "Throttle the renovate validator image (RENOVATE_VERSION in the Makefile): Renovate publishes several times a day, and this is a dev-only lint tool.",
       "matchDepNames": ["renovate/renovate"],
       "minimumReleaseAge": "7 days"
@@ -118,6 +124,17 @@
         "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+\\w+ := (?<currentValue>[^@\\s]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
       ],
       "versioningTemplate": "{{#if versioning}}{{versioning}}{{else}}semver{{/if}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Image pins as tag@digest in a workflow `env:` value annotated with `# renovate:` (SBOM_GENERATOR in build-images.yml). Requires the @sha256 digest, so it never matches the plain-version TRIVY_CLI_VERSION line that customManagers:githubActionsVersions tracks; Renovate updates tag and digest together.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+\\w+: (?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "versioningTemplate": "{{#if versioning}}{{versioning}}{{else}}docker{{/if}}"
     },
     {
       "customType": "regex",

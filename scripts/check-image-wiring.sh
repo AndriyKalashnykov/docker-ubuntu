@@ -11,6 +11,10 @@
 #     docker-ubuntu-DIR whose MANIFESTS include DIR/.mise.toml;
 #   - the `images:` block of main.yml's paths filter lists `DIR/**` (other filter
 #     outputs, e.g. `dotnet:`, do not count: build/static-check key on `images`).
+#   - every DIR except base (a variant: `FROM ${BASE_IMAGE}`, an ARG with no
+#     default on purpose): DIR/Dockerfile line 1 is exactly the BuildKit parser
+#     directive skipping InvalidDefaultArgInFrom (a directive below any comment is
+#     silently ignored, and the build warning returns).
 # Each arm matches the specific structure, not the text anywhere in the file: an
 # unrelated mention (a comment, another filter, base/.mise.toml on every smoke
 # line) must not satisfy it.
@@ -27,7 +31,8 @@ bw="$root/.github/workflows/build-images.yml"
 # --others --exclude-standard: a brand-new image dir is checked before its first commit.
 dirs="$(git -C "$root" ls-files --cached --others --exclude-standard '*/.mise.toml' \
   | sed -n 's#^\([^/]*\)/\.mise\.toml$#\1#p' | sort -u)"
-n=0; bad=0
+skip_directive='# check=skip=InvalidDefaultArgInFrom'
+n=0; vn=0; bad=0
 while IFS= read -r d; do
   [ -n "$d" ] || continue
   n=$((n+1))
@@ -42,9 +47,17 @@ while IFS= read -r d; do
   images_block="$(awk '/^[[:space:]]*images:[[:space:]]*$/{f=1;next} f&&/^[[:space:]]*[A-Za-z_-]+:[[:space:]]*$/{f=0} f' "$wf")"
   grep -qE "^[[:space:]]*- '${d}/\*\*'" <<< "$images_block" \
     || { echo "FAIL $d: main.yml paths filter 'images:' lacks '${d}/**'"; bad=$((bad+1)); }
+  if [ "$d" != base ]; then
+    vn=$((vn+1))
+    l1=""
+    if [ -f "$root/$d/Dockerfile" ]; then IFS= read -r l1 < "$root/$d/Dockerfile" || true; fi
+    [ "$l1" = "$skip_directive" ] \
+      || { echo "FAIL $d: $d/Dockerfile line 1 is not '$skip_directive'"; bad=$((bad+1)); }
+  fi
 done <<< "$dirs"
 [ "$n" -gt 0 ] || { echo "check-image-wiring: ERROR: found no */.mise.toml image dirs" >&2; exit 2; }
 grep -qE '^[[:space:]]*images:[[:space:]]*$' "$wf" || { echo "check-image-wiring: ERROR: no 'images:' paths-filter block in $wf" >&2; exit 2; }
 echo "check-image-wiring: checked $n image dir(s): $(tr '\n' ' ' <<< "$dirs")"
+echo "check-image-wiring: checked $vn variant Dockerfile(s) for the line-1 check=skip directive"
 if [ "$bad" -ne 0 ]; then echo "check-image-wiring: FAIL ($bad missing)"; exit 1; fi
 echo "check-image-wiring: PASS"

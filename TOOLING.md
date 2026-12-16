@@ -45,7 +45,7 @@ files for the authoritative list.
 | Tool | Why it stays off mise | How it's still pinned |
 |------|-----------------------|-----------------------|
 | `git`, `gnupg`, `postgresql`, `podman`/`buildah`/`skopeo`, build tools | OS packages — belong to apt, not a version manager | Tracks the pinned Ubuntu release |
-| Docker engine (CLI + `dockerd`; usable in `run-*` only with `DOCKER_SOCKET=1` or `DOCKER_NESTED=1`, see README "Containers inside a dev container") | Installed via the official `get.docker.com` convenience script in the base image | **Not pinned.** Each build takes the newest docker-ce from download.docker.com. The script's `VERSION` pin covers only docker-ce/cli/rootless-extras (containerd and the plugins still float) and matches by an unanchored grep, so a pin would be partial and could silently downgrade; CI builds without a layer cache, so every CI build gets current Docker |
+| Docker engine (CLI + `dockerd`; usable in `run-*` only with `DOCKER_SOCKET=1` or `DOCKER_NESTED=1`, see README "Containers inside a dev container (Docker and podman)") | Installed via the official `get.docker.com` convenience script in the base image | **Not pinned.** Each build takes the newest docker-ce from download.docker.com. The script's `VERSION` pin covers only docker-ce/cli/rootless-extras (containerd and the plugins still float) and matches by an unanchored grep, so a pin would be partial and could silently downgrade; CI builds without a layer cache, so every CI build gets current Docker |
 
 ## The image layering & mise config merge
 

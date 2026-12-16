@@ -533,9 +533,9 @@ for v in 0 ''; do
     case_ "optin-off-[$v]"          pass '^ARG=bash$'                     <<< 'USER_UID=1000'
 done
 # Any other value is refused by the recipe, naming the variable, before any docker call.
-# Every opt-in refusal of run-image ends with the README pointer (the Makefile's
+# Every opt-in refusal of run-image ends with the docs pointer (the Makefile's
 # OPTIN_SEE): each pattern below ends in $SEE.
-SEE='; see README\.md: Containers inside a dev container \(Docker and podman\) > Troubleshooting$'
+SEE='; see docs/containers\.md: Troubleshooting$'
 OB="must be exactly 1 \\(on\\) or empty/0 \\(off\\)$SEE"
 for var in DOCKER_SOCKET PODMAN_SOCKET DOCKER_NESTED PODMAN_NESTED; do
     envs=("${STUB[@]}" "$var=yes") args=(run-base) not='^ARG=run$' post='[ ! -e "$DLOG" ]'
@@ -611,7 +611,7 @@ case_ dws-nested-off-ignored    pass "$DWI"                                <<< '
 # Socket path checks (all before docker run).
 NS='no socket there'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/missing.sock") args=(run-base) not='^ARG=run$'
-case_ dsock-missing             fail "^ERROR: DOCKER_SOCKET_PATH .*missing\.sock: $NS \(start the daemon: sudo systemctl enable --now docker; or check docker context ls\)$SEE" <<< 'USER_UID=1000'
+case_ dsock-missing             fail "^ERROR: DOCKER_SOCKET_PATH .*missing\.sock: $NS \(check DOCKER_SOCKET_PATH, or the current context: docker context ls\)$SEE" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/regular") args=(run-base) not='^ARG=run$'
 case_ dsock-regular-file        fail "^ERROR: DOCKER_SOCKET_PATH .*regular: $NS.*$SEE" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$DSOCK" STUB_CTX=tcp://192.0.2.1:2376) args=(run-base)
@@ -627,9 +627,9 @@ case_ psock-comma               fail "^ERROR: PODMAN_SOCKET_PATH .*: must be an 
 envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH=s/docker.sock) dir=. args=(run-base) not='^ARG=run$'
 case_ dsock-relative            fail "^ERROR: DOCKER_SOCKET_PATH .*: must be an absolute path.*$SEE" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_CTX=tcp://192.0.2.1:2376) args=(run-base) not='^ARG=run$'
-case_ dsock-tcp-context         fail "^ERROR: DOCKER_SOCKET=1: docker context endpoint .* is not a local unix socket.*$SEE" <<< 'USER_UID=1000'
+case_ dsock-tcp-context         fail "^ERROR: DOCKER_SOCKET=1: docker context endpoint .* is not a local unix socket; only a local socket can be mounted \(run-\* needs a local daemon: docker context use default\)$SEE" <<< 'USER_UID=1000'
 envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_CTX=) args=(run-base) not='^ARG=run$'
-case_ dsock-no-context          fail "^ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint.*$SEE" <<< 'USER_UID=1000'
+case_ dsock-no-context          fail "^ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint \(run-\* needs a local daemon: docker context use default\)$SEE" <<< 'USER_UID=1000'
 RL="with a rootless or userns-remapped Docker engine is not supported yet.*$SEE"
 envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_SECOPTS='[name=seccomp,profile=builtin name=rootless name=cgroupns]') args=(run-base) not='^ARG=run$'
 case_ dsock-rootless-engine     fail "$RL"                                 <<< 'USER_UID=1000'
@@ -800,6 +800,116 @@ else
     printf '  %-30s WRONG: rc=%s stdout=%s bytes spec=%s words: %s\n' loader-no-partial-output "$lrc" "${#lout}" "$(wc -w <<< "$spec")" "$(head -1 "$tmp/lerr")"
     fails=$((fails + 1))
 fi
+
+# Does main.yml's `docs:` paths filter cover a repo path? Modelled as
+# dorny/paths-filter's picomatch, NOT as bash `case` (whose `*` crosses `/`): only
+# an exact path, or PREFIX/** with the path under PREFIX/, is evaluated; any other
+# glob shape fails closed. The block is the `docs:` key at the indentation the
+# `filters:` block uses, up to the first non-blank, non-comment line indented no
+# deeper than that key. Entries may be '..', ".." or bare, with a trailing comment.
+see_filter_verdict() {  # $1 = workflow file, $2 = repo path; prints "" if matched, else the reason
+    local see_in_filter=0 see_msg='' see_nlist=0 see_nparsed=0 see_key_ind see_block l r g
+    if grep -E '^[[:space:]]*["'\'']?predicate-quantifier["'\'']?[[:space:]]*:' "$1" >/dev/null 2>&1; then
+        printf '%s\n' "cannot evaluate: predicate-quantifier is set (only the default 'some' is modelled)"
+        return 0
+    fi
+    see_key_ind="$(awk '/^[[:space:]]*filters:[[:space:]]*\|/{f=1;next} f&&/^[[:space:]]*[A-Za-z_-]+:[[:space:]]*(#.*)?$/{match($0,/^ */);print RLENGTH;exit}' "$1" 2>/dev/null || true)"
+    see_block="$(awk -v k="${see_key_ind:-0}" '
+        function ind(s) { match(s, /^ */); return RLENGTH }
+        f { if ($0 ~ /^[[:space:]]*(#.*)?$/) next; if (ind($0) <= k) f = 0; else { print; next } }
+        !f && ind($0) == k && $0 ~ /^[[:space:]]*docs:[[:space:]]*(#.*)?$/ { f = 1 }
+    ' "$1" 2>/dev/null || true)"
+    while IFS= read -r l; do
+        [[ "$l" =~ ^[[:space:]]*-[[:space:]]+(.*)$ ]] || continue
+        see_nlist=$((see_nlist + 1))
+        r="${BASH_REMATCH[1]}"
+        if [[ "$r" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]] || [[ "$r" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]] \
+            || [[ "$r" =~ ^([^[:space:]\'\"#][^[:space:]]*)[[:space:]]*(#.*)?$ ]]; then
+            g="${BASH_REMATCH[1]}"
+        else
+            continue
+        fi
+        see_nparsed=$((see_nparsed + 1))
+        if [[ "$g" == *[\*\?\[\{]* ]]; then
+            if [[ "$g" == */'**' && "${g%/\*\*}" != *[\*\?\[\{]* ]]; then
+                case "$2" in "${g%/\*\*}"/*) see_in_filter=1 ;; esac
+            else
+                see_msg="cannot evaluate glob $g (only exact paths and PREFIX/** are modelled)"
+                break
+            fi
+        elif [ "$g" = "$2" ]; then
+            see_in_filter=1
+        fi
+    done <<< "$see_block"
+    if [ -z "$see_msg" ] && [ "$see_nlist" -gt 0 ] && [ "$see_nparsed" -eq 0 ]; then
+        see_msg="no parsable entries in docs: filter"
+    elif [ -z "$see_msg" ] && [ "$see_nlist" -eq 0 ]; then
+        see_msg="no docs: filter block found in $1"
+    fi
+    if [ -n "$see_msg" ]; then printf '%s\n' "$see_msg"; elif [ "$see_in_filter" -ne 1 ]; then printf 'no entry matches %s\n' "$2"; fi
+}
+
+# OPTIN_SEE ("; see FILE: HEADING") must name a file of this repo that has that
+# heading, or every opt-in refusal sends the reader nowhere. The value is read from
+# make itself (a bare copy of the Makefile, env -i: no .env, no caller env), and a
+# `#` line inside a ``` or ~~~ fence is not a heading.
+n=$((n + 1))
+mkdir -p "$tmp/see" && cp "$here/Makefile" "$tmp/see/"
+see_line="$(cd "$tmp/see" && env -i PATH="$PATH" HOME="$HOME" make -s --no-print-directory -f Makefile \
+    --eval '__see:;@printf "%s\n" "$(OPTIN_SEE)"' __see 2>/dev/null || true)"
+see_val="${see_line#; see }"
+see_file="${see_val%%: *}"
+see_head="${see_val#*: }"
+# The file must also be in main.yml's `docs:` paths filter, or a docs-only change
+# that deletes the heading skips static-check and this case never runs on it.
+see_wf="$here/.github/workflows/main.yml"
+see_why="$(see_filter_verdict "$see_wf" "$see_file")"
+if [ -n "$see_why" ]; then
+    printf '  %-30s WRONG: OPTIN_SEE file [%s]: %s (docs: filter of %s)\n' optin-see-heading-exists "$see_file" "$see_why" ".github/workflows/main.yml"
+    fails=$((fails + 1))
+elif [ -n "$see_line" ] && [ "$see_val" != "$see_line" ] && [ "$see_file" != "$see_val" ] && [ -n "$see_head" ] \
+    && [ -f "$here/$see_file" ] \
+    && awk '/^[[:space:]]*(```|~~~)/{f=!f; next} !f' "$here/$see_file" | grep -E '^#{1,6} ' | sed -E 's/^#{1,6} +//' \
+        | grep -xF -- "$see_head" >/dev/null; then
+    printf '  %-30s %s OK (%s: %s; in docs: filter)\n' optin-see-heading-exists pass "$see_file" "$see_head"
+else
+    printf '  %-30s WRONG: OPTIN_SEE names file [%s] heading [%s]; no such heading there\n' optin-see-heading-exists "$see_file" "$see_head"
+    fails=$((fails + 1))
+fi
+
+# RED-proofs of the filter model, on fixture workflows. The filter keys sit at
+# indent $see_ki (default 12, as in main.yml; one case uses 8) with entries 2 deeper:
+# each case is the expected verdict (regex, "^$" = covered) or the exact reason.
+see_ki=12
+see_fx() {  # $1 = case name, $2 = path, $3 = expected verdict (regex, "^$" = covered), rest = docs: block lines
+    local name="$1" path="$2" want="$3" got k e
+    shift 3
+    k="$(printf '%*s' "$see_ki" '')"; e="$(printf '%*s' "$((see_ki + 2))" '')"
+    { printf 'jobs:\n  changes:\n    steps:\n      - with:\n%*sfilters: |\n%simages:\n%s- base/**\n%sdocs:\n' "$((see_ki - 2))" '' "$k" "$e" "$k"
+      printf '%s\n' "$@"
+      printf '%sconfig:\n%s- Makefile\n' "$k" "$e"; } > "$tmp/see-fx.yml"
+    got="$(see_filter_verdict "$tmp/see-fx.yml" "$path")"
+    n=$((n + 1))
+    if [[ "$got" =~ $want ]]; then
+        printf '  %-30s %s OK (%s)\n' "$name" pass "${got:-covered}"
+    else
+        printf '  %-30s WRONG: want /%s/, got [%s]\n' "$name" "$want" "$got"
+        fails=$((fails + 1))
+    fi
+}
+see_fx see-fx-star-no-cross    docs/sub/x.md '^cannot evaluate glob docs/\*' "              - 'docs/*'"
+see_fx see-fx-double-quoted    docs/x.md     '^$' '              - "docs/**"'
+see_fx see-fx-comment          docs/x.md     '^$' '              - docs/**  # c'
+see_fx see-fx-exact            docs/x.md     '^$' "              - 'docs/x.md'"
+see_fx see-fx-prefix-miss      other/x.md    '^no entry matches' "              - 'docs/**'"
+see_fx see-fx-brace-closed     docs/x.md     '^cannot evaluate glob docs/\{' "              - 'docs/{a,b}/**'"
+see_fx see-fx-unparsable       docs/x.md     '^no parsable entries in docs: filter$' '              - "docs/**' '              - !!str x y'
+see_fx see-fx-block-ends       docs/x.md     '^$' "              - 'a/**'" "            # comment at the key's indent does not end it" "              - 'docs/**'"
+see_ki=8
+see_fx see-fx-key-indent-8     docs/x.md     '^$' "          - 'docs/**'"
+see_ki=12
+see_fx see-fx-quantifier       docs/x.md     '^cannot evaluate: predicate-quantifier is set' "              - 'docs/**'" "          predicate-quantifier: 'every'"
+see_fx see-fx-quantifier-quoted docs/x.md     '^cannot evaluate: predicate-quantifier is set' "              - 'docs/**'" "          \"predicate-quantifier\": every"
 
 # The no-pull invariant must have looked at the present-image run cases, not at none.
 n=$((n + 1))

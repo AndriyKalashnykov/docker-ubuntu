@@ -60,7 +60,7 @@ Besides the image and `pi-*` cases it has 16 shell-layer `s*` cases (s1–s16).
 Lint tools
 run as pinned container images (`HADOLINT_VERSION`/`ACTIONLINT_VERSION`/`RENOVATE_VERSION`
 in the Makefile, tag@digest, `--network none`, `--pull never`), so local and CI use the same versions.
-They are pulled off Docker Hub (anonymous CI pulls there were refused on 2026-12-16):
+They are not pulled from Docker Hub (anonymous CI pulls there were refused on 2026-12-16):
 `*_IMAGE` = `ghcr.io/hadolint/hadolint`, `mirror.gcr.io/rhysd/actionlint`,
 `ghcr.io/renovatebot/renovate` at the same tag@digest, made local first by
 `scripts/docker-pull-retry.sh` (3 attempts, waits 10/30 s, `DOCKER_PULL_ATTEMPTS`/
@@ -194,8 +194,9 @@ from inputs `make run-*` provides (one `run-image` define for every image):
 | container opt-ins | `DOCKER_SOCKET`/`PODMAN_SOCKET`/`DOCKER_NESTED`/`PODMAN_NESTED` (+ `*_SOCKET_PATH`, `DOCKERD_WAIT_SECONDS`): see "Containers inside run-*" below | each only for exactly `1`; shell/command line only |
 | `SIGN_COMMITS=1` | literal `-e SIGN_COMMITS=1` (only for exactly `1`) | SSH-signs (`gpg.format=ssh`) with the throwaway key and prints its public key; only in the last arm of the signing chain (no forwarded agent, no key file) and only when SSH uses the throwaway key and the identity is real; idea-round chose SSH over a generated GPG key (no agent, no expiry; a GitHub *signing* key grants no repo access) |
 
-**Containers inside run-\*** (user-facing table, warnings and troubleshooting:
-README "Containers inside a dev container (Docker and podman)"). docker/dockerd,
+**Containers inside run-\*** (user-facing table and grants: README "Containers
+inside a dev container (Docker and podman)"; socket paths and troubleshooting:
+docs/containers.md, which `OPTIN_SEE` names). docker/dockerd,
 podman, buildah and skopeo are installed in every image but run nothing without an
 opt-in. Four opt-ins in the one `run-image` define (`OPTIN_VARS`), so every image,
 present and future, gets them: each is on only for exactly `1` (`_opt_on`, decided at
@@ -302,16 +303,20 @@ space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
 `GPG_OWNERTRUST_FILE` always, and in `SSH_AUTH_SOCK`, `HOST_GPG_AGENT_SOCK` and
 `HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
 the pattern unexpanded), and in `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` only while
-that opt-in is on, printing the variable names only. `scripts/check-env-test.sh`
-(in `make lint`, 215 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
-`check-host-paths`, the derived grep), precedence, `make help` with a `.env`
-present, `run-*` starting the container by image ID (`sha256:` and bare hex), the pull of an absent image (argv, call order `image ls`, pull, `image inspect`, run; one inspect; failure messages; pull before the secret dir; pull progress off stdout; no pull in any present-image case, on a podman-docker that rejects `.Id`, when ls fails, or before a pre-image refusal), zero
-docker calls at parse time, every container opt-in on every `run-*` (exact flags +
-warning and what it grants, refusals incl. both refused pairs, an image without the
-nested marker, `docker info` failing, `DOCKERD_WAIT_SECONDS`, the "NOT forwarded"
-notice naming the opt-ins, real AF_UNIX socket fixtures), `delete-*` with the image present and absent, hostile
-`REGISTRY_OWNER`, `IMAGE_NAME` and `GITHUB_USER` values staying data (one literal
-word through smoke-base, smoke-image, build-base, delete and smoke-red too), and the
+that opt-in is on, printing the variable names only. `scripts/check-env-test.sh` (in
+`make lint`, 227 cases) RED-proves the loader, that `OPTIN_SEE` names an existing
+heading, make's guards (incl. `MAKEFILES`, `check-host-paths`, the derived grep),
+precedence, `make help` with a `.env` present, `run-*` starting the container by image
+ID (`sha256:` and bare hex), the pull of an absent image (argv, call order `image ls`,
+pull, `image inspect`, run; one inspect; failure messages; pull before the secret dir;
+pull progress off stdout; no pull in any present-image case, on a podman-docker that
+rejects `.Id`, when ls fails, or before a pre-image refusal), zero docker calls at
+parse time, every container opt-in on every `run-*` (exact flags + warning and what it
+grants, refusals incl. both refused pairs, an image without the nested marker,
+`docker info` failing, `DOCKERD_WAIT_SECONDS`, the "NOT forwarded" notice naming the opt-ins,
+real AF_UNIX socket fixtures), `delete-*` with the image present and absent, hostile
+`REGISTRY_OWNER`, `IMAGE_NAME` and `GITHUB_USER` values staying data (one literal word
+through smoke-base, smoke-image, build-base, delete and smoke-red too), and the
 newline refusal.
 `make login` needs `GITHUB_PAT` (no gh fallback: that token lacks write:packages and
 would replace a working GHCR credential).
@@ -426,11 +431,12 @@ arbitrary uid still runs the command.
 `.github/workflows/main.yml` (`name: CI`) builds, smoke-tests, scans, signs and
 **publishes base + java + dotnet to GHCR**; go is built, smoke-tested and secret-scanned but never
 pushed. Jobs: `changes` (dorny/paths-filter: `images` =
-base/java/go/dotnet/scripts/Makefile/.env.example/.gitignore/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml/build-images.yml,
+base/java/go/dotnet/scripts/Makefile/.env.example/.gitignore/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml/build-images.yml and `*/.mise.toml`, `*/Dockerfile` (a new image dir),
 `dotnet` = dotnet/**, scripts/check-dotnet-support.sh, Makefile, main.yml, build-images.yml;
-`config` = renovate.json/Makefile/workflows; changes outside these paths (docs, LICENSE,
-…) skip every image/config gate; the secret scan always runs) → `static-check`
-(`make lint`, incl. the offline check-dotnet-support fixture tests; Trivy fs vuln scan), `secrets` (Trivy fs secret scan of the whole tree,
+`config` = renovate.json/Makefile/workflows; `docs` = docs/** (README.md is not in it: no gate reads it; runs
+static-check only: check-env-test reads `OPTIN_SEE`'s file); changes outside these
+paths (LICENSE, …) skip every image/config gate; the secret scan always runs) →
+`static-check` (images or docs; ci-pass requires it to succeed then) (`make lint`, incl. the offline check-dotnet-support fixture tests; Trivy fs vuln scan, which therefore runs only when `images` is true), `secrets` (Trivy fs secret scan of the whole tree,
 all severities, NO path filter; `trivy.yaml` → `trivy-secret.yaml` disables Trivy's
 builtin `markdown` allow rule so *.md files are scanned too) and `config-check`
 (`make actionlint` + `make renovate-validate`; needs only `changes` and gates only
@@ -476,7 +482,8 @@ At trivy 0.77.0 `--scanners secret` reports image-config secrets with or without
 `TRIVY_IMAGE_CONFIG_SCANNERS: secret` (measured); the env var stays on every image
 secret step as a belt, and the canary does not test it. `ci-pass` (the single
 required check) needs all six jobs, fails on any failure/cancel, requires
-`changes.outputs.images` to be `true`/`false`, maps push → `build-publish` and
+`changes.outputs.images` and `.docs` to be `true`/`false`, requires `static-check`
+to have succeeded when either is true, maps push → `build-publish` and
 pull_request → `build-pr` (that one must have succeeded when `images` is true), and
 fails on any other event. dotnet and go run after
 the base/java publish so a dotnet- or go-only failure turns the job red without blocking
@@ -491,7 +498,7 @@ stock settings.xml, Go stdlib test keys, the Go module cache, the ssl-cert snake
 key). Trivy's CLI is pinned by `TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker
 layer cache on purpose: apt and get.docker.com are unpinned, so a replayed layer would
 ship stale packages behind a green scan. Push happens on every `push` event (main and `v*`
-tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. Renovate
+tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. `ubuntu-latest` is Ubuntu 26.04 (run 49894251570, 2026-12-16). Renovate
 (`renovate.json`) updates the Ubuntu tag (+ its pinned digest), Action SHAs, the mise
 ARG, every mise-pinned tool, the Makefile lint images (tag + digest), the CI Trivy
 CLI (`TRIVY_CLI_VERSION`) and the CI SBOM generator (`SBOM_GENERATOR`, tag + digest).
@@ -499,6 +506,16 @@ java has its own Renovate group (`java temurin`), separate
 from the `mise tools` group; the .NET SDK lines have theirs (`dotnet sdk`, 3-day hold,
 majors disabled, tracked by the per-line `# renovate:` regex manager because the mise
 manager reports dotnet as unsupported-datasource).
+The Dependency Dashboard's "Detected Dependencies" lists every update Renovate found,
+including ones a rule disables (`dotnet-sdk` major bumps); branches are planned only after
+disabled updates are filtered. "Pending Status Checks" entries are `minimumReleaseAge`
+holds, not failures. Read-only local check of what it would do:
+`GITHUB_COM_TOKEN="$(gh auth token)" docker run --rm -e GITHUB_COM_TOKEN -e
+LOG_LEVEL=debug -e LOG_FORMAT=json -v "$PWD":/repo:ro -w /repo
+ghcr.io/renovatebot/renovate:<RENOVATE_VERSION> --platform=local --dry-run=lookup`, and read the
+"flattened updates found" and "Returning N branch(es)" lines. `mise latest <tool>` can lag
+upstream by about a day; for freshness use `gh api repos/<owner>/<repo>/releases/latest`
+or that lookup.
 
 `platformAutomerge: false` is deliberate: main requires ci-pass; do not flip it. No
 `vulnerabilityAlerts` block: Dependabot alerts are off by owner decision. GitHub secret

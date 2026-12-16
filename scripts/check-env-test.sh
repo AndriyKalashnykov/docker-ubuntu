@@ -49,6 +49,10 @@
 # The .env fixtures are literal make/shell text on purpose (single-quoted).
 # shellcheck disable=SC2016
 set -uo pipefail
+# Fixture repos below are throwaway: a caller's repo-redirect variables (GIT_DIR=<a linked
+# worktree's gitdir>, GIT_WORK_TREE=<a copy>) made `git init` rewrite core.worktree in the
+# caller's SHARED .git/config (measured incident). Unset once here, not per call.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE
 here="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -56,6 +60,8 @@ mkdir -p "$tmp/scripts"
 cp "$here/Makefile" "$tmp/"
 cp "$here/scripts/env-load.sh" "$tmp/scripts/"
 git -C "$tmp" init -q && git -C "$tmp" remote add origin https://github.com/example-owner/docker-ubuntu.git
+# --setup-only: stop once the fixture repo exists (the git-env-immune case at the end runs it).
+[ "${1:-}" != --setup-only ] || exit 0
 # A probe makefile, read AFTER the Makefile, that prints what a recipe really gets.
 cat > "$tmp/probe.mk" <<'EOF'
 __show:
@@ -919,5 +925,24 @@ else
     printf '  %-30s WRONG: only %s cases inspected a present image (floor 50)\n' present-image-never-pulled "$present_runs"
     fails=$((fails + 1))
 fi
+# A caller's GIT_DIR/GIT_WORK_TREE (a linked worktree's gitdir + a copy) must not let this
+# script's fixture `git init` rewrite the caller's shared config (core.worktree). Positive
+# control: the redirect really is live (rev-parse --git-dir answers the worktree gitdir).
+gx="$(mktemp -d)"
+git -C "$gx" init -q main && git -C "$gx/main" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m t \
+    && git -C "$gx/main" worktree add -q "$gx/wt" -b gx-wt && mkdir -p "$gx/copy"
+gx_gd="$gx/main/.git/worktrees/wt"
+gx_live="$(GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy" git rev-parse --git-dir 2>&1)"
+GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy" "$here/scripts/check-env-test.sh" --setup-only >/dev/null 2>&1
+gx_rc=$?
+gx_wt="$(git config --file "$gx/main/.git/config" --get core.worktree 2>&1 || true)"
+n=$((n + 1))
+if [ "$gx_live" = "$gx_gd" ] && [ "$gx_rc" -eq 0 ] && [ -z "$gx_wt" ]; then
+    printf '  %-30s %s OK (redirect live; shared config core.worktree unset)\n' git-env-immune pass
+else
+    printf '  %-30s WRONG: live=[%s] rc=%s core.worktree=[%s]\n' git-env-immune "$gx_live" "$gx_rc" "$gx_wt"
+    fails=$((fails + 1))
+fi
+rm -rf "$gx"
 echo "CHECK-ENV-TEST: $((n - fails)) passed, $fails failed (of $n)"
 [ "$fails" -eq 0 ]

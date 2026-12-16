@@ -304,7 +304,7 @@ space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
 `HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
 the pattern unexpanded), and in `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` only while
 that opt-in is on, printing the variable names only. `scripts/check-env-test.sh` (in
-`make lint`, 227 cases) RED-proves the loader, that `OPTIN_SEE` names an existing
+`make lint`, 228 cases) RED-proves the loader, that `OPTIN_SEE` names an existing
 heading, make's guards (incl. `MAKEFILES`, `check-host-paths`, the derived grep),
 precedence, `make help` with a `.env` present, `run-*` starting the container by image
 ID (`sha256:` and bare hex), the pull of an absent image (argv, call order `image ls`,

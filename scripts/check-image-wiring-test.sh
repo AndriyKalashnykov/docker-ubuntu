@@ -30,6 +30,11 @@ TMP="$(mktemp -d)"
 trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/g" "$TMP/r"
 
+# Fixture repos are throwaway: a caller's GIT_DIR/GIT_WORK_TREE made `git init` rewrite core.worktree in
+# the caller's SHARED .git/config (measured incident). Every fixture git call goes through nogit_env;
+# the real-tree reads (ls-files over $ROOT) keep the caller's repo on purpose.
+nogit_env() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE "$@"; }
+
 X=InvalidDefaultArgInFrom
 BODY='ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\n'
 G_NAMES=() G_GATE=() G_BK=()
@@ -248,7 +253,8 @@ fi
 # End to end: check-image-wiring.sh over the real tree, then over copies.
 e2e() { # NAME TREE WANT_RC WANT_REGEX
   local erc=0 out
-  out="$("$CHECK" "$2" 2>&1)" || erc=$?
+  if [ "$2" = "$ROOT" ]; then out="$("$CHECK" "$2" 2>&1)" || erc=$?
+  else out="$(nogit_env "$CHECK" "$2" 2>&1)" || erc=$?; fi
   ok=0; if [ "$erc" -eq "$3" ] && grep -qE "$4" <<< "$out"; then ok=1; fi
   report "$ok" "e:$1" "want rc=$3 /$4/, got rc=$erc"
   [ "$ok" -eq 1 ] || printf '%s\n' "$out" | sed 's/^/      /'
@@ -259,10 +265,20 @@ copy_tree() { # DEST: the files check-image-wiring.sh reads, in a fresh git repo
      '*/.mise.toml' '*/Dockerfile') | while IFS= read -r f; do
     mkdir -p "$1/$(dirname "$f")"; cp "$ROOT/$f" "$1/$f"
   done
-  git -C "$1" init -q
+  nogit_env git -C "$1" init -q
   [ -f "$1/go/Dockerfile" ] && [ -f "$1/base/Dockerfile" ] && [ -f "$1/Makefile" ] \
     || { echo "HARNESS: copy_tree did not copy the tree into $1"; exit 1; }
 }
+# copy_tree under a live redirect must leave the caller's shared config alone (positive control: it is live).
+gx="$TMP/gx"; mkdir -p "$gx/copy"
+nogit_env git -C "$gx" init -q main && nogit_env git -C "$gx/main" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m t \
+  && nogit_env git -C "$gx/main" worktree add -q "$gx/wt" -b gx-wt
+gx_gd="$gx/main/.git/worktrees/wt"
+gx_live="$(GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy" git rev-parse --git-dir 2>&1)"
+( export GIT_DIR="$gx_gd" GIT_WORK_TREE="$gx/copy"; copy_tree "$gx/fx" ) >/dev/null 2>&1 || true
+gx_wt="$(git config --file "$gx/main/.git/config" --get core.worktree 2>&1 || true)"
+ok=0; if [ "$gx_live" = "$gx_gd" ] && [ -z "$gx_wt" ]; then ok=1; fi
+report "$ok" "git-env-immune" "want live redirect and no core.worktree in the shared config, got live=[$gx_live] core.worktree=[$gx_wt]"
 e2e real-tree "$ROOT" 0 '^check-image-wiring: PASS$'
 copy_tree "$TMP/blank"
 { printf '\n'; cat "$ROOT/go/Dockerfile"; } > "$TMP/blank/go/Dockerfile"

@@ -291,8 +291,9 @@ values (go env + a `go.work` build; gradle.properties; dotnet completion + PATH)
 No `GOFLAGS`: `-mod=mod` breaks every go.work workspace.
 
 A new image (rust, node, …) gets all of this by building `FROM` base; it adds only
-its `.mise.toml`, Dockerfile (with the `DEV_*` guard), optional `profile/`, and its
-Makefile/CI wiring (`check-image-wiring` fails until that is complete).
+its `.mise.toml`, Dockerfile (with the `DEV_*` guard, and line 1 exactly
+`# check=skip=InvalidDefaultArgInFrom`, before any comment), optional `profile/`, and
+its Makefile/CI wiring (`check-image-wiring` fails until all of that is complete).
 
 ## Architecture
 

@@ -58,7 +58,7 @@ HADOLINT_IMAGE := ghcr.io/hadolint/hadolint:$(HADOLINT_VERSION)
 ACTIONLINT_VERSION := 1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
 ACTIONLINT_IMAGE := mirror.gcr.io/rhysd/actionlint:$(ACTIONLINT_VERSION)
 # renovate: datasource=docker depName=renovate/renovate
-RENOVATE_VERSION := 45.25.2@sha256:e2aadc3ae020a057e6c8bffc3a3d464c83275fe0e6382e6ac540e6af91e42fdd
+RENOVATE_VERSION := 45.25.3@sha256:46f9ee693b7dddb57e3587998ad9897b0101a494787a0a5d5bfc6e305e91bd18
 RENOVATE_IMAGE := ghcr.io/renovatebot/renovate:$(RENOVATE_VERSION)
 
 # Image OS user, built into base and inherited by java/go/dotnet (base records it

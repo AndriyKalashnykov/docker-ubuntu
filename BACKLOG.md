@@ -160,3 +160,16 @@ a change must follow. Remove an item in the change that completes it.
   the checkout path expands) and `IMAGE_LABEL=$(IMAGE…)` in the seven `docker build`
   recipes (plus the commented multi-arch scaffold) still reach the shell unquoted.
   Operator-only inputs, not regressions; `_shq` each with a check-env-test case.
+- **check-image-wiring models one BuildKit version** — the directive arm of
+  `scripts/check-image-wiring.sh` re-implements BuildKit v0.35.2's parser-directive
+  rules and its `InvalidDefaultArgInFrom` trigger, and the offline cases in
+  `scripts/check-image-wiring-test.sh` pin those verdicts, so they stay green when
+  BuildKit changes. BuildKit is pinned nowhere: locally it comes with the docker
+  engine, in CI with the `ubuntu-latest` runner image. After either upgrades, run
+  `bash scripts/check-image-wiring-test.sh --measure` (local only, needs docker
+  buildx) and expect 0 mismatches; a mismatch means the gate or a recorded verdict
+  is wrong, and is fixed with a re-measured fixture, never by editing the
+  expectation alone. `--measure` sees only the local daemon: the runner's BuildKit
+  is never measured (a CI build log with no `InvalidDefaultArgInFrom` line is the
+  only evidence it honours the directive). Untested idea: print the daemon's
+  BuildKit version next to the recorded one so a drift is visible.

@@ -58,6 +58,15 @@ jobs:
       # workflow artifact (those die with the run, and cleanup-runs.yml prunes runs
       # weekly) and not `cosign attest`: the base SBOM is ~29 MB (measured), which
       # `cosign attest` would upload to the public Rekor log.
+      # The build steps pull it from mirror.gcr.io (Google's Docker Hub mirror,
+      # same tag@digest, measured identical), not docker.io, which refused
+      # anonymous CI pulls on 2026-12-16. The depName stays the Docker Hub name
+      # on purpose: Renovate (45.25.2, measured) gets release timestamps only from
+      # Docker Hub, and without one renovate.json's 7-day hold for this generator
+      # would keep every update pending for ever. A tag not yet on the mirror, or
+      # a different digest there, fails the build step (fail-closed). The mirror
+      # holds only tags it has cached and answers an uncached one with "429 Too
+      # Many Requests" (measured), so on a bump PR a 429 means "not mirrored yet".
       # renovate: datasource=docker depName=docker/buildkit-syft-scanner
       SBOM_GENERATOR: 1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
     steps:
@@ -236,7 +245,7 @@ jobs:
         run: |
           BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
           JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
-          SBOM="type=sbom,generator=docker/buildkit-syft-scanner:${SBOM_GENERATOR}"
+          SBOM="type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:${SBOM_GENERATOR}"
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --attest "${SBOM}" \
@@ -402,7 +411,7 @@ jobs:
 
       - name: Build dotnet image
         run: |
-          SBOM="type=sbom,generator=docker/buildkit-syft-scanner:${SBOM_GENERATOR}"
+          SBOM="type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:${SBOM_GENERATOR}"
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \

@@ -100,7 +100,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # Same pinned hadolint image as local `make lint` (HADOLINT_VERSION in the Makefile).
+      # Same pinned hadolint image as local `make lint` (HADOLINT_IMAGE in the Makefile, from ghcr.io).
       - name: Lint Dockerfiles + script exec bits
         run: make lint
       # Vulnerability scan of the repo tree. Secret scanning is the separate,

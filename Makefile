@@ -32,13 +32,34 @@ UBUNTU_VERSION := 26.04
 # the same versions locally and in CI. They are NOT pinned via mise: this repo's
 # .mise.toml files are image manifests installed INTO the images, so host lint
 # tools there would ship in every image. `docker run` keeps them out of the images
-# and needs no mise bootstrap in CI. All three run with --network none.
+# and needs no mise bootstrap in CI. All three run with --network none and
+# --pull never, after scripts/docker-pull-retry.sh has made the image local (bounded
+# retry, no retry on "not found"/"manifest unknown"; no pull when the pinned image is
+# already present), so `docker run` itself can never start an unretried pull.
+#
+# Tracked name versus pulled registry: each depName stays the Docker Hub name, while
+# the *_IMAGE refs pull the SAME tag@digest from a registry that does not need a
+# Docker Hub login (anonymous CI pulls from Docker Hub were refused on 2026-12-16).
+# hadolint and renovate pull their publishers' own GHCR copies, actionlint (no
+# first-party copy outside Docker Hub) pulls Google's Docker Hub mirror. Why not
+# move the depName too: Renovate (45.25.2, measured) gets release timestamps from
+# Docker Hub but none from ghcr.io or mirror.gcr.io, so under the inherited
+# minimumReleaseAgeBehaviour=timestamp-required every held update (renovate.json's
+# 7-day renovate/renovate rule, the 3-day major rule) would stay pending for ever.
+# The digests were measured identical on both registries; if a later tag is not on
+# the pulled registry, or differs there, the pull fails and the lint goes red.
+# mirror.gcr.io holds only the tags it has cached (11 of actionlint's 41 Docker Hub
+# tags on 2026-12-16) and answers an uncached tag with "429 Too Many Requests", not
+# 404: on an actionlint bump PR a 429 means "not mirrored yet", not a rate limit.
 # renovate: datasource=docker depName=hadolint/hadolint
 HADOLINT_VERSION := v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
+HADOLINT_IMAGE := ghcr.io/hadolint/hadolint:$(HADOLINT_VERSION)
 # renovate: datasource=docker depName=rhysd/actionlint
 ACTIONLINT_VERSION := 1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+ACTIONLINT_IMAGE := mirror.gcr.io/rhysd/actionlint:$(ACTIONLINT_VERSION)
 # renovate: datasource=docker depName=renovate/renovate
 RENOVATE_VERSION := 45.25.2@sha256:e2aadc3ae020a057e6c8bffc3a3d464c83275fe0e6382e6ac540e6af91e42fdd
+RENOVATE_IMAGE := ghcr.io/renovatebot/renovate:$(RENOVATE_VERSION)
 
 # Image OS user, built into base and inherited by java/go/dotnet (base records it
 # as ENV DEV_USER/DEV_UID/DEV_GID). Non-secret; set via shell env, .env or the
@@ -499,13 +520,14 @@ login: check-env check-registry
 	@[ -n "$${GITHUB_PAT:-}" ] || { echo "ERROR: export GITHUB_PAT (a PAT with write:packages) to log in to "$(call _shq,$(IMAGE_REGISTRY)); exit 1; }
 	@printf '%s' "$$GITHUB_PAT" | docker login $(call _shq,$(IMAGE_REGISTRY)) -u $(call _shq,$(REGISTRY_USER)) --password-stdin
 
-#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (+ its fixture tests) + smoke dr wrapper (offline)
-lint: check-env lint-scripts-exec check-env-test check-dotnet-support-test check-image-wiring-test check-image-wiring check-smoke-dr
+#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (+ its fixture tests) + smoke dr wrapper + pull-retry fixtures (offline)
+lint: check-env lint-scripts-exec check-env-test check-dotnet-support-test check-image-wiring-test check-image-wiring check-smoke-dr docker-pull-retry-test
 	@FILES="$$(git ls-files '*Dockerfile')"; \
 		N=$$(printf '%s\n' "$$FILES" | grep -c . || true); \
 		if [ "$$N" -eq 0 ]; then echo "ERROR: lint found no tracked Dockerfiles"; exit 1; fi; \
 		echo "hadolint: checked $$N Dockerfile(s):" $$FILES; \
-		docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo hadolint/hadolint:$(HADOLINT_VERSION) \
+		scripts/docker-pull-retry.sh $(call _shq,$(HADOLINT_IMAGE)) || exit 1; \
+		docker run --rm --pull never --network none -v "$(CURDIR)":/repo:ro -w /repo $(call _shq,$(HADOLINT_IMAGE)) \
 			hadolint --config .hadolint.yaml $$FILES
 
 #check-env-test: @ RED-prove the .env loader and make's own guards (secrets, switches, selectors, -e, precedence, help)
@@ -514,7 +536,8 @@ check-env-test:
 
 #actionlint: @ Lint GitHub Actions workflows (actionlint + bundled shellcheck)
 actionlint: check-env
-	@docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo rhysd/actionlint:$(ACTIONLINT_VERSION) -color
+	@scripts/docker-pull-retry.sh $(call _shq,$(ACTIONLINT_IMAGE))
+	@docker run --rm --pull never --network none -v "$(CURDIR)":/repo:ro -w /repo $(call _shq,$(ACTIONLINT_IMAGE)) -color
 
 #lint-scripts-exec: @ Fail if any committed shell script lacks the +x bit
 lint-scripts-exec:
@@ -533,8 +556,9 @@ ci: lint actionlint renovate-validate smoke-base smoke-java smoke-go smoke-dotne
 
 #renovate-validate: @ Validate renovate.json against the Renovate schema (pinned image)
 renovate-validate: check-env
-	@docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo --entrypoint renovate-config-validator \
-		renovate/renovate:$(RENOVATE_VERSION) --strict
+	@scripts/docker-pull-retry.sh $(call _shq,$(RENOVATE_IMAGE))
+	@docker run --rm --pull never --network none -v "$(CURDIR)":/repo:ro -w /repo --entrypoint renovate-config-validator \
+		$(call _shq,$(RENOVATE_IMAGE)) --strict
 
 #smoke-image: @ Smoke-test an already-built image (IMG=... MANIFESTS=...)
 smoke-image: check-env
@@ -573,6 +597,10 @@ check-image-wiring-test:
 #check-smoke-dr: @ Fail if scripts/smoke-image.sh starts a container without its labelled dr wrapper (part of lint)
 check-smoke-dr:
 	@./scripts/check-smoke-dr.sh
+
+#docker-pull-retry-test: @ Offline fixture tests for scripts/docker-pull-retry.sh (stub docker: retry count, last error, present image, usage; part of lint)
+docker-pull-retry-test:
+	@./scripts/docker-pull-retry-test.sh
 
 #check-dotnet-support-test: @ Offline fixture tests for check-dotnet-support (every pass/fail arm; part of lint)
 check-dotnet-support-test:
@@ -721,7 +749,7 @@ cleanup: delete-go delete-dotnet delete-java delete-base
 	@ids="$$(docker volume ls -qf dangling=true)"; [ -z "$$ids" ] || docker volume rm $$ids
 	@docker builder prune -af
 
-.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-image-wiring-test check-smoke-dr \
+.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-image-wiring-test check-smoke-dr docker-pull-retry-test \
 	build-base-inline-cache build-base run-base push-base delete-base \
 	build-java-inline-cache build-java run-java push-java delete-java \
 	build-go run-go push-go delete-go \

@@ -304,7 +304,7 @@ Run `make help` for the authoritative list.
 | `check-host-paths` | Fail when a host path run-* mounts has whitespace or a glob character |
 | `check-registry` | Fail unless the registry owner (derived from the origin remote) is usable |
 | `login` | Log in to GHCR (needs GITHUB_PAT with write:packages, exported in the shell) |
-| `lint` | Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring + smoke dr wrapper (offline) |
+| `lint` | Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (+ its fixture tests) + smoke dr wrapper (offline) |
 | `check-env-test` | RED-prove the .env loader and make's own guards (secrets, switches, selectors, -e, precedence, help) |
 | `actionlint` | Lint GitHub Actions workflows (actionlint + bundled shellcheck) |
 | `lint-scripts-exec` | Fail if any committed shell script lacks the +x bit |
@@ -316,7 +316,8 @@ Run `make help` for the authoritative list.
 | `smoke-go` | Same check for the go image (base + go tools) |
 | `smoke-dotnet` | Same check for the dotnet image (base + every pinned .NET SDK + default = newest) |
 | `check-dotnet-support` | Fail when the pinned .NET lines differ from Microsoft's supported set (MODE=--pr: new GA line only warns) |
-| `check-image-wiring` | Fail if an image dir (*/.mise.toml) lacks its smoke-DIR target (in ci), CI smoke step or images paths-filter entry (part of lint) |
+| `check-image-wiring` | Fail if an image dir (*/.mise.toml) lacks its smoke-DIR target (in ci), CI smoke step, images paths-filter entry, or a needed check=skip=InvalidDefaultArgInFrom in its Dockerfile's leading directive block (part of lint) |
+| `check-image-wiring-test` | Offline fixture tests for check-image-wiring's directive arm (BuildKit directive grammar, required-ness, file states, end to end; part of lint) |
 | `check-smoke-dr` | Fail if scripts/smoke-image.sh starts a container without its labelled dr wrapper (part of lint) |
 | `check-dotnet-support-test` | Offline fixture tests for check-dotnet-support (every pass/fail arm; part of lint) |
 | `smoke-red` | RED-prove the smoke check on throwaway broken images (needs base + java + dotnet built) |

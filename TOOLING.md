@@ -97,9 +97,12 @@ The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and
   committed-mode +x check on every tracked `*.sh`, the offline
   `check-dotnet-support` fixture tests, `check-env-test` (the `.env` loader and make's own guards),
   `check-image-wiring` (every `*/.mise.toml` image dir has its `smoke-DIR` target in
-  `ci`, a smoke-image step in `build-images.yml` and an `images` paths-filter entry in
-  `main.yml`) and `check-smoke-dr` (every container `scripts/smoke-image.sh` starts
-  or creates goes through its labelled `dr` wrapper). Needs Python 3.11+; the
+  `ci`, a smoke-image step in `build-images.yml`, an `images` paths-filter entry in
+  `main.yml`, and, when a FROM uses an ARG without a non-empty default,
+  `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive
+  block), `check-image-wiring-test` (its fixture corpus) and `check-smoke-dr` (every
+  container `scripts/smoke-image.sh` starts or creates goes through its labelled `dr`
+  wrapper). Needs Python 3.11+; the
   first run pulls the pinned hadolint image, after that no network.
 - `make actionlint` — pinned actionlint image over the workflows.
 - `make smoke-base` / `smoke-java` / `smoke-go` / `smoke-dotnet` — build the image, then run every

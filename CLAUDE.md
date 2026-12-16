@@ -14,7 +14,7 @@ All workflows go through the Makefile (`make help` lists every target):
 ```bash
 make check-env        # Verify docker is installed; .env/.env.example must parse as .env data and set no secret
 make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts
-make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml and an `images` paths-filter entry in main.yml) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see)
+make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see)
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
 make smoke-base|smoke-java|smoke-go|smoke-dotnet  # build the image, run every mise tool in it, assert its pinned version
@@ -291,8 +291,9 @@ values (go env + a `go.work` build; gradle.properties; dotnet completion + PATH)
 No `GOFLAGS`: `-mod=mod` breaks every go.work workspace.
 
 A new image (rust, node, …) gets all of this by building `FROM` base; it adds only
-its `.mise.toml`, Dockerfile (with the `DEV_*` guard, and line 1 exactly
-`# check=skip=InvalidDefaultArgInFrom`, before any comment), optional `profile/`, and
+its `.mise.toml`, Dockerfile (with the `DEV_*` guard; it needs
+`# check=skip=InvalidDefaultArgInFrom` in its leading parser-directive block, canonical:
+line 1, when a FROM uses an ARG without a non-empty default), optional `profile/`, and
 its Makefile/CI wiring (`check-image-wiring` fails until all of that is complete).
 
 ## Architecture

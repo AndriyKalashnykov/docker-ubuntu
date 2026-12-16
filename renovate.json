@@ -22,11 +22,6 @@
   "prHourlyLimit": 0,
   "packageRules": [
     {
-      "description": "Group GitHub Actions digest bumps into a single PR",
-      "matchManagers": ["github-actions"],
-      "groupName": "github-actions"
-    },
-    {
       "description": "Group mise tool bumps per image; hold each new version for a 3-day stability buffer so upstream GitHub Release artifacts (which mise's aqua:/github-tags backend installs) are published before the PR opens — prevents the tag-before-publish 404 (PR #96: k9s 0.50.18->0.51.0 404'd because CI ran in the ~9h window between the v0.51.0 tag and its Release publish).",
       "matchManagers": ["mise"],
       "groupName": "mise tools",
@@ -36,6 +31,16 @@
       "description": "Hold major updates for a 3-day stability buffer before opening a PR",
       "matchUpdateTypes": ["major"],
       "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": [
+        "Group GitHub Actions bumps into a single PR, held 7 days like the Trivy CLI: automerge is on, and most of these actions run in the job that holds the publish token. Placed after the major-update rule, so action majors get 7 days too (a later rule wins).",
+        "The hold ages a new version by its tag's date (the commit or tagger date, or the GitHub Release date if later) and a digest bump by the date of the newest release matching the current tag. It gives time to pull a bad new release and holds a tag moved onto a freshly dated commit. It does NOT reliably stop an existing tag being moved (the tj-actions pattern, CVE-2025-30066): the commit and tagger dates are whatever the pusher wrote, so a back-dated commit under an old release passes at once.",
+        "minimumReleaseAgeBehaviour stays at the default timestamp-required: an action update with no timestamp waits as pending rather than skipping the hold. Every pinned action had a github-tags timestamp (Renovate 45.25.2). An update stuck as pending gets no branch: check the tag on GitHub, then tick it on the Dependency Dashboard or bump the pin by hand. Do not switch to timestamp-optional, which drops the hold."
+      ],
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions",
+      "minimumReleaseAge": "7 days"
     },
     {
       "description": "ubuntu is tracked as a TAG/version string (the published image tag + UBUNTU_VERSION build ARGs in the Makefile and the java/go/dotnet Dockerfiles), NOT a pullable image ref, so digest-pinning does not apply. config:best-practices pulls in docker:pinDigests (global pinDigests=true), which kept erroring the `Pin dependencies` branch trying to append @sha256 to `docker-ubuntu-base:26.04` (a tag that cannot carry a digest). The base image's own FROM digest is managed separately by the UBUNTU_DIGEST customManager, so disabling pin here is safe.",

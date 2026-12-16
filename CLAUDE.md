@@ -27,7 +27,7 @@ make build-java       # Build Java dev image (FROM base)
 make build-go         # Build Go dev image  (FROM base)
 make build-dotnet     # Build .NET dev image (FROM base) — supported SDK lines, default = newest
 make check-dotnet-support [MODE=--pr]  # fail when pinned .NET majors differ from Microsoft's supported set (--pr: new GA line only warns)
-make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token (run-go: + docker socket and this checkout at ~/host_launchdir, --group-add docker GID — DooD); every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image), nothing else for run-base/java/dotnet
+make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token; container opt-ins on every run-*: DOCKER_SOCKET=1 / PODMAN_SOCKET=1 / DOCKER_NESTED=1 / PODMAN_NESTED=1 (see "Containers inside run-*" below); run-go adds this checkout at ~/host_launchdir and NO docker socket unless DOCKER_SOCKET=1; every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image)
 make delete-base|delete-java|delete-go|delete-dotnet
 make build-all        # build-base + build-go + build-java + build-dotnet
 make build-push-all   # Build inline caches + images, push base + java + dotnet (CI publishes; locally needs ALLOW_LOCAL_PUSH=1)
@@ -181,7 +181,39 @@ from inputs `make run-*` provides (one `run-image` define for every image):
 | host gpg-agent | extra socket → `/run/host-gpg-agent.sock` + exported public key of `GPG_SIGNING_KEY` | `TRUST_CONTAINER=1`; signing on only after a real test signature (`--pinentry-mode error` is refused on the extra socket, so the test may prompt on the host; 60 s timeout) |
 | runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid/user and the image ID from ONE `docker image inspect`; the ID is validated (`sha256:<64 hex>`, or bare hex as podman-docker answers) and `docker run` starts that ID, so a re-tag in between cannot mismatch them; run-go mounts under that same user) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
 | `GPG_SECRET_KEY_FILE`/`GPG_OWNERTRUST_FILE` | ro mounts at `/run/host-gpg/`; passphrase preset; test-sign with `--pinentry-mode error` | if set (the setting is the opt-in) |
+| container opt-ins | `DOCKER_SOCKET`/`PODMAN_SOCKET`/`DOCKER_NESTED`/`PODMAN_NESTED` (+ `*_SOCKET_PATH`): see "Containers inside run-*" below | each only for exactly `1`; shell/command line only |
 | `SIGN_COMMITS=1` | literal `-e SIGN_COMMITS=1` (only for exactly `1`) | SSH-signs (`gpg.format=ssh`) with the throwaway key and prints its public key; only in the last arm of the signing chain (no forwarded agent, no key file) and only when SSH uses the throwaway key and the identity is real; idea-round chose SSH over a generated GPG key (no agent, no expiry; a GitHub *signing* key grants no repo access) |
+
+**Containers inside run-\*** (user-facing table, warnings and troubleshooting:
+README "Containers inside a dev container (Docker and podman)"). docker/dockerd,
+podman, buildah and skopeo are installed in every image but run nothing without an
+opt-in. Four opt-ins in the one `run-image` define (`OPTIN_VARS`), so every image,
+present and future, gets them: each is on only for exactly `1` (`_opt_on`, decided at
+make time); empty/`0` is off; any other value is refused by the RECIPE, never a
+parse-time `$(error)` (help/lint keep working with junk exported). All six vars
+(`DOCKER_SOCKET`, `DOCKER_SOCKET_PATH`, `DOCKER_NESTED`, `PODMAN_SOCKET`,
+`PODMAN_SOCKET_PATH`, `PODMAN_NESTED`) are in `SHELL_ONLY_VARS` (refused in `.env`).
+`DOCKER_SOCKET`: the current `docker context`'s `unix://` socket (recipe time;
+non-unix refused) or `DOCKER_SOCKET_PATH` → `/var/run/docker.sock`, `--group-add`
+its gid. `PODMAN_SOCKET`: `$XDG_RUNTIME_DIR/podman/podman.sock` (empty
+`XDG_RUNTIME_DIR` refused) or `PODMAN_SOCKET_PATH` → `/run/podman/podman.sock` +
+`CONTAINER_HOST` (podman runs `--remote`; no `DOCKER_HOST`). Both: absolute, no `:`
+or `,`, `[ -S ]`, gid by `stat -L` assigned and checked BEFORE `docker run` (a
+failed substitution inside the run's argv does not trip `set -e`), a rootless or
+userns-remapped outer engine refused (`docker info` SecurityOptions), whitespace/glob
+refused by `check-host-paths` while the opt-in is on. `DOCKER_NESTED`: `--privileged
+--init -v /var/lib/docker -e DOCKER_NESTED=1`; `entry.sh` runs
+`scripts/start-dockerd.sh` (sudo: moby hack/dind cgroup-v2 prep, bounded retry; dockerd
+logs to `/var/log/dockerd-nested.log`; waits `DOCKERD_WAIT_SECONDS`, default 20; one
+stderr line either way; never fatal, never stdout). `PODMAN_NESTED`: `--cap-add
+SYS_ADMIN` + apparmor/seccomp/systempaths unconfined (measured: dropping any one
+fails) + `--device /dev/net/tun` + an anonymous volume at
+`~/.local/share/containers` (base pre-creates it user-owned so the volume inherits
+that; root-owned fails) and `base/profile/.config/containers/containers.conf`
+(slirp4netns; passt is not installed); under `DOCKER_NESTED` only the volume is
+added. `DOCKER_SOCKET` + `DOCKER_NESTED` is refused (both own the socket). Each
+active opt-in prints one stderr warning, keyed on the same `_opt_on` that adds the
+flags. No opt-in, no flag: run-go lost its unconditional DooD socket.
 
 Runtime state lives at the fixed path `RT=/run/docker-ubuntu`, a tmpfs that
 `make run-*` mounts, private to this container unless you share it: a shared tmpfs
@@ -212,7 +244,8 @@ says to run git as the image user. The throwaway SSH key is regenerated on every
 setup run (a restart means a new key). Smoke legs: gpg-exec-sign,
 ssh-exec-sign-rerun-restart, bare-identity-only, bare-noinput-silent,
 refuse-tmpfs-foreign-uid/default-1777, refuse-rt-volume, refuse-rt-layer-dir,
-ipc-peers, volumes-from-home. Exception: a runtime password's hash is
+ipc-peers, volumes-from-home, docker-nested, docker-nested-unprivileged,
+podman-nested. Exception: a runtime password's hash is
 written to `/etc/shadow` in the container layer. `TRUST_CONTAINER`
 is off by default because forwarded agents let ANY container process use the keys
 (measured: ssh-add -D emptied a host agent; the gpg extra socket decrypts).
@@ -225,19 +258,21 @@ included as make code: `scripts/env-load.sh` validates every line against `ENV_S
 `KEY="…"`, `KEY='…'`, blank lines, `#` comments; refused: an `export` prefix, spaces
 around `=`, a duplicate key, control characters, NUL, a BOM. Value classes: `uint`,
 `user`, `login`, `one`, `goprivate`, `text`. Refusal classes: `secret` (`SECRET_VARS`),
-`shell` (`TRUST_CONTAINER`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE`,
-`ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH`), `cmdline` (`IMAGE_REGISTRY`, `REGISTRY_OWNER`);
+`shell` (`TRUST_CONTAINER`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE`, the six
+container opt-in vars, `ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH`), `cmdline` (`IMAGE_REGISTRY`, `REGISTRY_OWNER`);
 any other key is refused. `check-env` runs the loader over `.env.example` and `.env`
 (the repo's own, not the caller's cwd) and greps both for secrets with a pattern
 derived from `SECRET_VARS`. Every `run-*` first runs `check-host-paths`: it refuses a
 space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
 `GPG_OWNERTRUST_FILE` always, and in `SSH_AUTH_SOCK`, `HOST_GPG_AGENT_SOCK` and
 `HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
-the pattern unexpanded), printing the variable names only. `scripts/check-env-test.sh`
-(in `make lint`, 106 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
+the pattern unexpanded), and in `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` only while
+that opt-in is on, printing the variable names only. `scripts/check-env-test.sh`
+(in `make lint`, 162 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
 `check-host-paths`, the derived grep), precedence, `make help` with a `.env`
 present, `run-*` starting the container by image ID (`sha256:` and bare hex), zero
-docker calls at parse time, `delete-*` with the image present and absent, hostile
+docker calls at parse time, every container opt-in on every `run-*` (exact flags +
+warning, refusals, real AF_UNIX socket fixtures), `delete-*` with the image present and absent, hostile
 `REGISTRY_OWNER`, `IMAGE_NAME` and `GITHUB_USER` values staying data (one literal
 word through smoke-base, smoke-image, build-base, delete and smoke-red too), and the
 newline refusal.
@@ -302,14 +337,14 @@ Four independent build contexts, one per image, layered by `FROM`:
 
 ```text
 ubuntu:26.04 (UBUNTU_VERSION)
-  └─ base/   → docker-ubuntu-base   (apt dev tools, Docker-in-Docker, mise + base toolchain)
+  └─ base/   → docker-ubuntu-base   (apt dev tools, docker + podman (run-* opt-ins), mise + base toolchain)
        ├─ java/ → docker-ubuntu-java (Java 25 LTS / Maven / Gradle via mise)
        ├─ go/   → docker-ubuntu-go   (Go toolchain & CLIs via mise, pinned in go/.mise.toml, kubebuilder, goreleaser, PostgreSQL)
        └─ dotnet/ → docker-ubuntu-dotnet (supported .NET SDK lines via mise, pinned in dotnet/.mise.toml, libicu78)
 ```
 
 Each `<context>/` directory holds a `Dockerfile` and a pinned `.mise.toml`; base also
-holds `scripts/` (`entry.sh`, `setup-credentials.sh`, `gpg-rt`) and `profile/`, inherited by every
+holds `scripts/` (`entry.sh`, `setup-credentials.sh`, `gpg-rt`, `start-dockerd.sh`) and `profile/`, inherited by every
 variant; java and dotnet add a small `profile/`. The ENTRYPOINT (exec form, declared
 once in base) sources `/home/$DEV_USER/scripts/entry.sh` by absolute path and only
 when running as `DEV_UID`, then `exec "$@"` unconditionally, so `-u 0` or an

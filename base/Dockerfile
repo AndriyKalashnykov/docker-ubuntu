@@ -71,7 +71,8 @@ COPY ./scripts/ /home/$USER_NAME/scripts
 # with passwordless sudo, so it must never be group/world-writable. gpg-rt is git's
 # gpg.program (set at runtime), so it must stay executable whatever the checkout's modes.
 RUN chmod -R go-w /home/$USER_NAME/scripts \
-    && chmod 0755 /home/$USER_NAME/scripts/gpg-rt /home/$USER_NAME/scripts/entry.sh /home/$USER_NAME/scripts/setup-credentials.sh
+    && chmod 0755 /home/$USER_NAME/scripts/gpg-rt /home/$USER_NAME/scripts/entry.sh /home/$USER_NAME/scripts/setup-credentials.sh \
+       /home/$USER_NAME/scripts/start-dockerd.sh
 
 # NOTE: no SSH key, identity or other credential is baked into any image — a
 # private key in a published image ships the same "private" key to everyone who
@@ -85,7 +86,12 @@ RUN chmod -R go-w /home/$USER_NAME/scripts \
 # (sudoers above) and no usable login password.
 RUN passwd -l root && passwd -l $USER_NAME
 
-RUN chown -R $USER_UID:$USER_GID /home/$USER_NAME/
+# PODMAN_NESTED=1 (make run-*) puts podman's storage on an anonymous volume at
+# ~/.local/share/containers; a new volume copies the ownership of the image dir it
+# covers, so the dir must exist here, owned by the user (without it the volume is
+# root-owned and rootless podman fails; measured).
+RUN mkdir -p /home/$USER_NAME/.local/share/containers \
+    && chown -R $USER_UID:$USER_GID /home/$USER_NAME/
 
 # Use the user NAME (not numeric uid:gid) so Docker loads the supplementary
 # groups (sudo, docker) — required for passwordless sudo in downstream builds.

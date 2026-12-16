@@ -4,6 +4,16 @@ Open work for this repository: what is not done yet, why, and what a fix must
 respect. This file holds task state; [CLAUDE.md](./CLAUDE.md) holds the conventions
 a change must follow. Remove an item in the change that completes it.
 
+- **`-v` host paths are not checked for `:`** — `docker run -v SRC:DST[:OPTS]` splits
+  on `:`, so a host path containing one mounts the wrong source or fails. 0 of the 7
+  older bind sites in `run-image` refuse it: `SSH_AUTH_SOCK`, `~/.ssh/id_*`,
+  `HOST_GPG_AGENT_SOCK`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE`, the `$(pwd)`
+  that run-go mounts at `~/host_launchdir` (and the secret-file tmpfs dir under
+  `XDG_RUNTIME_DIR`). The container opt-in socket paths (`DOCKER_SOCKET_PATH`,
+  `PODMAN_SOCKET_PATH`) already do (`sock_gid` refuses `:` and `,`). Fix: extend
+  `check-host-paths` (or switch those mounts to `--mount type=bind,source=…`, which
+  then needs `,` refused instead) with a check-env-test case per site.
+
 - **Multi-arch (arm64)** — PREPARED but intentionally DISABLED; builds are `linux/amd64`
   only for now (see the commented scaffold near `build-base` in the Makefile). All
   asset-level blockers are cleared and a `linux/arm64` **base** build was confirmed to

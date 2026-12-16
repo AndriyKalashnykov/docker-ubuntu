@@ -475,6 +475,43 @@ else
   lf="$lf volumes-from-setup-failed"
 fi
 legv volumes-from-home "$lf"
+
+# --- Containers inside the dev container (make run-* opt-ins), offline. Same flags
+# as the run-image recipe in the Makefile (keep the two in step).
+# (n1) DOCKER_NESTED=1: --privileged --init and /var/lib/docker on an anonymous volume
+# (--rm removes it); entry.sh starts dockerd, so `docker info` answers, stdout carries
+# only the command's output and stderr the one success line. Needs --privileged on the
+# host running the smoke (GitHub's hosted runners allow it).
+lf=""
+o="$(dr --rm --network none --privileged --init -v /var/lib/docker -e DOCKER_NESTED=1 "${RTMNT[@]}" "$img_id" \
+  bash -c 'docker info --format "{{.Driver}}" >/dev/null && echo DINFO=ok' 2>"$work/dn-stderr")" || true
+[ "$o" = "DINFO=ok" ] || lf="$lf docker-nested-info:[${o:0:80}|$(tail -n 3 "$work/dn-stderr" | tr '\n' ' ' | head -c 200)]"
+grep -q '^docker-nested: dockerd is running inside this container' "$work/dn-stderr" || lf="$lf docker-nested-no-success-line"
+legv docker-nested "$lf"
+# (n2) DOCKER_NESTED=1 WITHOUT --privileged: dockerd cannot start; the failure is
+# reported on stderr (bounded wait) and the user's command still runs.
+lf=""
+o="$(dr --rm --network none -e DOCKER_NESTED=1 -e DOCKERD_WAIT_SECONDS=3 "${RTMNT[@]}" "$img_id" \
+  bash -c 'echo CMD=ran' 2>"$work/dn2-stderr")" || true
+[ "$o" = "CMD=ran" ] || lf="$lf docker-nested-unprivileged-cmd:[${o:0:80}]"
+grep -q '^docker-nested: dockerd did not come up within 3s' "$work/dn2-stderr" || lf="$lf docker-nested-unprivileged-no-failure-line"
+legv docker-nested-unprivileged "$lf"
+# (n3) PODMAN_NESTED=1: the four relaxations, /dev/net/tun and an anonymous volume at
+# ~/.local/share/containers (owned by the user because base pre-creates the dir):
+# overlay storage, slirp4netns from the shipped containers.conf (passt is not
+# installed), and a working user namespace.
+lf=""
+o="$(dr --rm --network none --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
+  --security-opt systempaths=unconfined --device /dev/net/tun -v "/home/$dev_user/.local/share/containers" "${RTMNT[@]}" "$img_id" \
+  bash -c 'podman info --format "GD={{.Store.GraphDriverName}}{{println}}NET={{.Host.RootlessNetworkCmd}}"
+    podman unshare true && echo UNSHARE=ok
+    echo "OWN=$(stat -c %U ~/.local/share/containers)"' 2>"$work/pn-stderr")" || true
+want "GD=overlay" podman-nested-graphdriver
+want "NET=slirp4netns" podman-nested-network
+want "UNSHARE=ok" podman-nested-unshare
+want "OWN=$dev_user" podman-nested-storage-owner
+[ -z "$lf" ] || lf="$lf podman-nested-stderr:[$(tail -n 2 "$work/pn-stderr" | tr '\n' ' ' | head -c 200)]"
+legv podman-nested "$lf"
 fi
 # gpg works where the entrypoint never runs (-u 0, --entrypoint, as `docker exec`,
 # CI `container:` steps and k8s `command:` do): no image ENV may point it at a

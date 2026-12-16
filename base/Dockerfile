@@ -48,16 +48,31 @@ RUN (userdel -r ubuntu 2>/dev/null || true) \
     && groupadd -g $USER_GID $USER_NAME \
     && useradd -m --no-log-init -g $USER_GID -u $USER_UID --shell /bin/bash $USER_NAME
 
+# apt-retry: every RUN that runs apt-get update (here and in java/go/dotnet, which
+# inherit this file) sources it and retries the step while an Ubuntu mirror is
+# mid-publish ("Mirror sync in progress?", "Hash Sum mismatch", a .deb 404); any
+# other failure stops at once. Sourced, not executed, so the loop is written out
+# in each RUN and hadolint still sees apt-get. `make lint` (check-apt-retry)
+# fails on an apt-get update or get.docker.com RUN without it.
+# The dir is created first: COPY --chmod applies its mode to the parent dirs it
+# creates too (measured: the dir became 0644, so the image user, which sources the
+# helper in java/go/dotnet, could not enter it).
+RUN install -d -m 0755 /usr/local/lib/docker-ubuntu
+COPY --chmod=0644 build/apt-retry.sh /usr/local/lib/docker-ubuntu/apt-retry.sh
+
 # Single apt layer: update once, install the curated toolset with
 # --no-install-recommends (DL3015), then clean the apt lists in the same layer
 # (DL3009). Verified the curated packages keep their real binaries under
 # --no-install-recommends (e.g. postgresql-client Depends: postgresql-client-18,
 # so psql is preserved; it is a Depends, not a Recommends).
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
+    && until { apt-get update && apt-get install -y --no-install-recommends \
     apt-transport-https ca-certificates apt-utils software-properties-common curl wget lsb-release sudo locales xclip xsel bash-completion \
     vim nano zip unzip unrar openssl ssh openssh-client tree git gitg git-lfs graphviz \
     gnupg gnupg2 net-tools jq httpie htop nmon iputils-ping html-xml-utils libxml2-utils xmlstarlet libnss3-tools slirp4netns \
-    xdotool buildah podman skopeo postgresql-client make gcc python3-dev python3-pip python3-crcmod \
+    xdotool buildah podman skopeo postgresql-client make gcc python3-dev python3-pip python3-crcmod; \
+    } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
+    && apt_retry_done \
     && apt-get autoremove -y \
     && apt-get autoclean \
     && apt-get clean \
@@ -67,7 +82,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Docker-in-Docker via the official convenience script.
 # https://devopscube.com/run-docker-in-docker/
-RUN curl -fsSL https://get.docker.com/ | sudo sh && sudo usermod -aG docker $USER_NAME
+# The script runs apt-get update/install itself (stdout silenced, apt errors on
+# stderr), so it is retried like the apt layer above; it leaves its apt lists
+# behind (45 MB measured), removed here. --show-error: with -s alone a curl failure
+# (measured: exit 6, DNS) leaves the log empty, and only curl's own error names it.
+# --retry 3 --retry-all-errors: curl retries the script download itself (any
+# failure, 1/2/4 s back-off) before the loop sees it; base's curl 8.18.0 has the flag.
+# A retry re-runs the whole script (read at get.docker.com commit 8ad27bd): it
+# rewrites docker.list and the key and re-runs apt-get install, so a re-run is
+# idempotent; it warns and sleeps 20 s only when `docker` already exists
+# (do_install's command_exists check). The apt layer above installs no docker
+# command (simulated: 410 packages, no docker* or podman-docker), and apt fetches
+# every .deb before dpkg runs, so an attempt that failed on a fetch leaves none.
+RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
+    && until { curl -fsSL --show-error --retry 3 --retry-all-errors https://get.docker.com/ | sudo sh; } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
+    && apt_retry_done \
+    && sudo usermod -aG docker $USER_NAME \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN usermod -aG sudo $USER_NAME && mkdir -p /home/$USER_NAME/.ssh/ && sed -i.bkp -e 's/%sudo\s\+ALL=(ALL\(:ALL\)\?)\s\+ALL/%sudo ALL=NOPASSWD:ALL/g' /etc/sudoers
 

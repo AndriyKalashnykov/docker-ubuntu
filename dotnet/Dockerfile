@@ -45,8 +45,11 @@ RUN chmod -R go-w "/home/$DEV_USER/.bashrc.d" && mkdir -p "/home/$DEV_USER/.nuge
 # (via libgspell), so a base cleanup could drop it, and without it every managed
 # `dotnet` command aborts ("Couldn't find a valid ICU package"). The soname tracks
 # the Ubuntu release (26.04 = libicu78); bump it with UBUNTU_VERSION.
-RUN sudo apt-get update \
-    && sudo apt-get install -y --no-install-recommends libicu78 \
+# apt-retry (from base): retries the step while an Ubuntu mirror is mid-publish.
+RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
+    && until { sudo apt-get update && sudo apt-get install -y --no-install-recommends libicu78; } \
+       >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
+    && apt_retry_done \
     && sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
 
 # DOTNET_ROOT as an image ENV, not only via the ENTRYPOINT's `mise env`: `docker

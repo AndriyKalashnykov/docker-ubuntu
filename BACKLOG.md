@@ -4,6 +4,20 @@ Open work for this repository: what is not done yet, why, and what a fix must
 respect. This file holds task state; [CLAUDE.md](./CLAUDE.md) holds the conventions
 a change must follow. Remove an item in the change that completes it.
 
+- **apt-retry fallback to snapshot.ubuntu.com** — when the loop exhausts, a
+  fallback to `snapshot.ubuntu.com` (a consistent, dated archive) would build
+  instead of failing. Blocked by a CA bootstrap problem: the bare `ubuntu` image
+  has no `ca-certificates`, and snapshot is https-only, so the first apt run cannot
+  reach it. A pin to a snapshot was rejected for the main path (stale security
+  updates); a fallback-only use still needs the CA problem solved (e.g. a COPY of
+  a pinned CA bundle) and a RED-proven test against the fake mirror
+  (`scripts/apt-retry-test.sh`).
+
+- **apt `mirror+file:` source list** — apt's `mirror+file:` method takes a list of
+  mirrors and moves to the next on a failed fetch. Unmeasured against this failure
+  class (a stale index served with a 200 from one mirror is not a "failed fetch"
+  until the size check); measure it with the fake mirror before adopting.
+
 - **podman nested uses slirp4netns (deprecated upstream)** — `PODMAN_NESTED=1`
   networks through slirp4netns because `base/profile/.config/containers/containers.conf`
   sets `default_rootless_network_cmd = "slirp4netns"`: passt (podman's default

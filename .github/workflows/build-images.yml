@@ -51,7 +51,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 60 = longest measured green job 21m48s (2026-12-16) + 4 apt-retry RUNs x 210 s sleep (30+60+120) = 14 min, + their re-attempts
+    timeout-minutes: 60
     env:
       REGISTRY: ghcr.io
       TRIVY_CLI_VERSION: ${{ inputs.trivy-version }}

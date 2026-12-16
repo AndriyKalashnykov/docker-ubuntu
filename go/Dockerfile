@@ -26,7 +26,11 @@ ENV TZ=America/New_York
 
 LABEL stage=$IMAGE_LABEL
 
-RUN sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql postgresql-contrib postgresql-client \
+# apt-retry (from base): retries the step while an Ubuntu mirror is mid-publish.
+RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
+    && until { sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql postgresql-contrib postgresql-client; } \
+       >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
+    && apt_retry_done \
     && sudo apt-get autoremove -y && sudo apt-get autoclean && sudo apt-get clean \
     && sudo rm -rf /var/lib/apt/lists/* /tmp/* /var/cache/apt
 

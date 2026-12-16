@@ -52,7 +52,13 @@ ENV GOTOOLCHAIN=local \
 # ~/.mise.toml is only read when the cwd is under $HOME, so `docker run -w /workspace`
 # would find no go toolchain (scripts/smoke-image.sh runs from /tmp to catch that).
 COPY --chown=$DEV_UID:$DEV_GID .mise.toml /home/$DEV_USER/.config/mise/conf.d/go.toml
+# The same RUN deletes what the compile-from-source `go:` tools leave behind and the
+# image never needs (measured: module cache 1.1 GB, build cache 730 MB) and mise's
+# download archives (see base/Dockerfile), then re-creates the empty, user-owned
+# ~/go/pkg/mod (a volume mount point, see README).
 RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/go.toml" && mise install --yes && mise reshim \
+    && mise exec go -- go clean -cache -modcache \
+    && rm -rf "/home/$DEV_USER/.cache/mise/downloads-cas" \
     && mkdir -p "/home/$DEV_USER/go/bin" "/home/$DEV_USER/go/pkg/mod"
 
 # CMD and the exec-form ENTRYPOINT are inherited from base.

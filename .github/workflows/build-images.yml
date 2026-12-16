@@ -35,6 +35,10 @@ on:
         description: Log in to GHCR, push, cosign-sign and check the in-image SBOMs (true only for non-PR events).
         type: boolean
         required: true
+      sbom:
+        description: Generate the in-image SBOM attestation (`--attest type=sbom`) on base, java and dotnet. Ignored when publish is true (a publish run always generates it); main.yml sets it on a PR only when this file changed.
+        type: boolean
+        required: true
       trivy-version:
         description: Trivy CLI version for every trivy-action step (TRIVY_CLI_VERSION in main.yml, Renovate-tracked there).
         type: string
@@ -69,6 +73,10 @@ jobs:
       # Many Requests" (measured), so on a bump PR a 429 means "not mirrored yet".
       # renovate: datasource=docker depName=docker/buildkit-syft-scanner
       SBOM_GENERATOR: 1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+      # 'true' on every publish run (whatever inputs.sbom says), so the published
+      # indexes always carry the SBOM the post-push checks read back; on a PR only
+      # when inputs.sbom (this file changed: a generator bump or --attest edit).
+      ATTEST_SBOM: ${{ (inputs.publish || inputs.sbom) && 'true' || 'false' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -237,24 +245,54 @@ jobs:
       # base from the local image store — no registry pull, so PRs build without auth.
       # dotnet and go are built only AFTER base/java are scanned, pushed and signed
       # (see below), so a dotnet- or go-only failure cannot block the base/java publish.
-      # `--attest type=sbom` (SBOM_GENERATOR above) runs on PR and publish runs alike,
-      # so a PR proves the generator still runs; the SBOM's content is checked only
-      # after the push (a PR has no registry copy to read it from). The attestation
-      # does not change the image manifest, only the index that lists it.
+      # `--attest type=sbom` (SBOM_GENERATOR above) runs on every publish run, and on
+      # a PR only when ATTEST_SBOM says so (this file changed), so a generator-bump PR
+      # still proves the generator runs while other PRs skip the scan. The SBOM's
+      # content is checked only after the push (a PR has no registry copy to read it
+      # from). The attestation does not change the image manifest, only the index
+      # that lists it.
       - name: Build base + java images
         run: |
           BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
           JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
-          SBOM="type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:${SBOM_GENERATOR}"
+          ATTEST=()
+          case "${ATTEST_SBOM}" in
+            true) ATTEST=(--attest "type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:${SBOM_GENERATOR}") ;;
+            false) echo "SBOM attestation skipped (PR without a build-images.yml change)" ;;
+            *) echo "::error::ATTEST_SBOM is '${ATTEST_SBOM}', not true/false"; exit 1 ;;
+          esac
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --attest "${SBOM}" \
+            "${ATTEST[@]}" \
             -t "${BASE}:${UBUNTU_VERSION}" ./base
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${BASE}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --attest "${SBOM}" \
+            "${ATTEST[@]}" \
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
+
+      # java has no OS-package vuln scan of its own (below): that is sound only while
+      # its dpkg database is base's. Enforce it rather than trust it: the
+      # /var/lib/dpkg/status of the just-built java must hash equal to base's. An
+      # apt-get install, upgrade or purge in java/Dockerfile changes the file and
+      # turns this red (measured locally: installing `sl` on top of java changed it).
+      - name: java adds no OS packages (else restore its vuln scan)
+        run: |
+          dpkg_sum() {
+            docker run --rm --pull never --network none --entrypoint sh "$1" -c 'sha256sum /var/lib/dpkg/status' | cut -d' ' -f1
+          }
+          base_sum="$(dpkg_sum "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base:${UBUNTU_VERSION}")"
+          java_sum="$(dpkg_sum "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java:${UBUNTU_VERSION}")"
+          for s in "$base_sum" "$java_sum"; do
+            if ! [[ $s =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::could not read /var/lib/dpkg/status from base or java (got '${s}')"; exit 1
+            fi
+          done
+          if [ "$base_sum" != "$java_sum" ]; then
+            echo "::error::java changes the OS package set (dpkg status ${java_sum} != base ${base_sum}). Restore the 'Trivy image scan (java)' vuln step (vuln-type: os, CRITICAL,HIGH, as for base) in build-images.yml, or move the package to base."
+            exit 1
+          fi
+          echo "java dpkg status equals base's (${base_sum})"
 
       # A green build only proves `mise install` exited 0; run every pinned tool
       # inside each image (offline, no auto-install) and check it reports its pinned
@@ -301,19 +339,11 @@ jobs:
           scanners: secret
           exit-code: '1'
 
-      - name: Trivy image scan (java)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: ${{ env.TRIVY_CLI_VERSION }}
-          cache: 'false'
-          trivy-config: trivy.yaml
-          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-java:${{ env.UBUNTU_VERSION }}
-          vuln-type: os
-          scanners: vuln
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '1'
-
+      # No OS-package vuln scan for java: java/Dockerfile installs no apt package
+      # (its JDK, Maven and Gradle come from mise), so its dpkg database is base's,
+      # which the base scan above just checked with the same Trivy DB in this job.
+      # "java adds no OS packages" (after the build) enforces that: it fails when
+      # java's dpkg status differs from base's, and then this scan must come back.
       - name: Trivy image secret scan (java)
         env:
           TRIVY_IMAGE_CONFIG_SCANNERS: secret
@@ -411,11 +441,16 @@ jobs:
 
       - name: Build dotnet image
         run: |
-          SBOM="type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:${SBOM_GENERATOR}"
+          ATTEST=()
+          case "${ATTEST_SBOM}" in
+            true) ATTEST=(--attest "type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:${SBOM_GENERATOR}") ;;
+            false) echo "SBOM attestation skipped (PR without a build-images.yml change)" ;;
+            *) echo "::error::ATTEST_SBOM is '${ATTEST_SBOM}', not true/false"; exit 1 ;;
+          esac
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --attest "${SBOM}" \
+            "${ATTEST[@]}" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
 
       - name: Smoke-test tools in dotnet

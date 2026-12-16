@@ -50,6 +50,10 @@ jobs:
       # Inputs of `make check-dotnet-support` (the pinned SDK lines, the script,
       # the Makefile target). Forced true on tags so a release re-checks them.
       dotnet: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.dotnet }}
+      # A PR generates the in-image SBOM only when build-images.yml (which holds
+      # the SBOM_GENERATOR pin and the --attest wiring) changed; build-publish
+      # always generates it, whatever this output says.
+      sbom: ${{ steps.filter.outputs.sbom }}
       # The env context is not available in a reusable-workflow call's `with:`, so
       # the single Renovate-tracked pin (TRIVY_CLI_VERSION above) reaches
       # build-images.yml through this output.
@@ -91,6 +95,8 @@ jobs:
               - 'scripts/check-dotnet-support.sh'
               - 'Makefile'
               - '.github/workflows/main.yml'
+              - '.github/workflows/build-images.yml'
+            sbom:
               - '.github/workflows/build-images.yml'
             # docs/** holds OPTIN_SEE's file (check-env-test.sh asserts it matches
             # a glob here). README.md is not listed: no gate reads it.
@@ -191,6 +197,7 @@ jobs:
     uses: ./.github/workflows/build-images.yml
     with:
       publish: false
+      sbom: ${{ needs.changes.outputs.sbom == 'true' }}
       trivy-version: ${{ needs.changes.outputs.trivy-version }}
       check-dotnet: ${{ needs.changes.outputs.dotnet == 'true' }}
 
@@ -207,6 +214,7 @@ jobs:
     uses: ./.github/workflows/build-images.yml
     with:
       publish: true
+      sbom: true
       trivy-version: ${{ needs.changes.outputs.trivy-version }}
       check-dotnet: ${{ needs.changes.outputs.dotnet == 'true' }}
 

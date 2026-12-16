@@ -38,9 +38,9 @@ declare -A CMD=(
   [kubebuilder]="kubebuilder version"
   [aqua:goreleaser/goreleaser]="goreleaser --version"
   [go:github.com/go-delve/delve/cmd/dlv]="path:dlv"
-  [go:github.com/mgechev/revive]="path:revive"
-  [go:github.com/swaggo/swag/cmd/swag]="path:swag"
-  [go:github.com/pressly/goose/v3/cmd/goose]="path:goose"
+  [aqua:mgechev/revive]="revive --version"
+  [aqua:swaggo/swag]="swag --version"
+  [aqua:pressly/goose]="goose --version"
   [go:golang.org/x/tools/cmd/goimports]="path:goimports"
   [dotnet]="dotnet --list-sdks"
 )

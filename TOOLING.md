@@ -15,8 +15,8 @@ reproducible and dependency bumps are automated. There is one rule:
 | Layer | Mechanism | Source of truth | Auto-updated by |
 |-------|-----------|-----------------|-----------------|
 | CLI dev tools (kubectl, helm, go, java, …) | **[mise](https://mise.jdx.dev)** | `base/.mise.toml`, `java/.mise.toml`, `go/.mise.toml`, `dotnet/.mise.toml` | Renovate `mise` manager |
-| Go dev CLIs (dlv, swag, goose, …) | mise **`go:` backend** | `go/.mise.toml` | Renovate |
-| Prebuilt single binaries (goreleaser, vivid) | mise **`aqua:` backend** | the `.mise.toml` files | Renovate |
+| Go dev CLIs compiled at build time (dlv, goimports) | mise **`go:` backend** (the build deletes the Go module + build caches in the same RUN) | `go/.mise.toml` | Renovate |
+| Prebuilt single binaries (goreleaser, vivid, revive, swag, goose) | mise **`aqua:` backend** | the `.mise.toml` files | Renovate (`github-tags` lookup, measured on Renovate 45.25.2) |
 | s2i (not in the aqua registry) | mise **`github:` backend** (`version_prefix` only, no `exe`: mise ≥2026.10.14 fails installs on options a backend doesn't read, and `github:` never read `exe`) | `base/.mise.toml` | Renovate |
 | .NET SDK lines (one per supported major) | mise core **`dotnet`** backend, a TOML array; all SDKs in one shared `DOTNET_ROOT` | `dotnet/.mise.toml` | Renovate regex custom manager (`# renovate: datasource=dotnet-version depName=dotnet-sdk` per line; group `dotnet sdk`, 3-day hold, majors disabled). New/EOL lines: manual, flagged by `make check-dotnet-support` |
 | Base OS image | Docker `FROM` + `ARG UBUNTU_VERSION`/`ARG UBUNTU_DIGEST`, pulled from `mirror.gcr.io/library/ubuntu` (same digest; Docker Hub refused anonymous runner pulls on 2026-12-16) | `Makefile` (`UBUNTU_VERSION`) + Dockerfile `ARG` | Renovate (`# renovate:` custom manager on the ARG lines, not the FROM) |
@@ -78,8 +78,11 @@ The dotnet image also sets `DOTNET_ROOT` as an image `ENV`, so `docker exec` and
    (or the `ARG` for ubuntu/mise). Renovate will also open PRs for these
    automatically (.NET: within a major only).
 2. **Add a new tool** — confirm a backend exists: `mise registry | grep <name>`
-   (or use an explicit `aqua:owner/repo` / `go:module` ref). Add the pinned
-   line to the appropriate `.mise.toml`, then rebuild the image.
+   (or use an explicit `aqua:owner/repo` / `go:module` ref). Prefer a prebuilt
+   `aqua:` (or `github:`) release over `go:`, which compiles at build time; a tool
+   with no short name may still be in the aqua registry (`aqua:pressly/goose`).
+   Add the pinned line to the appropriate `.mise.toml` and its check line to
+   `scripts/smoke-in-image.sh`, then rebuild the image.
 3. **Add or drop a .NET SDK line** — edit the `dotnet` array in `dotnet/.mise.toml`
    (newest first, one entry per supported major, each with its `# renovate:`
    comment), then `make smoke-dotnet`. `make check-dotnet-support` (weekly in

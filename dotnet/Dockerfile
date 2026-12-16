@@ -66,6 +66,8 @@ COPY --chown=$DEV_UID:$DEV_GID .mise.toml /home/$DEV_USER/.config/mise/conf.d/do
 # 173 ms in while 10.0.405 used the same script fine). Not reproduced locally (32
 # cores, nor pinned to one CPU), so the race is inferred from the CI log; serial
 # installs are safe either way, and only the SDKs install in this layer.
-RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/dotnet.toml" && mise install --yes --jobs 1 && mise reshim
+# Same RUN removes mise's download archives (see base/Dockerfile).
+RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/dotnet.toml" && mise install --yes --jobs 1 && mise reshim \
+    && rm -rf "/home/$DEV_USER/.cache/mise/downloads-cas"
 
 # CMD and the exec-form ENTRYPOINT are inherited from base.

@@ -120,11 +120,12 @@ Key rules:
   `UBUNTU_VERSION`). `DOTNET_CLI_TELEMETRY_OPTOUT=1`, `DOTNET_NOLOGO=1`. Renovate:
   per-line `# renovate:` regex manager, group `dotnet sdk`, majors disabled on purpose
   (see renovate.json).
-- Backends in use: core (kubectl, helm, go, java, dotnet, …), `aqua:` (vivid, goreleaser),
+- Backends in use: core (kubectl, helm, go, java, dotnet, …), `aqua:` (vivid, goreleaser,
+  revive, swag, goose: prebuilt release binaries, not compiled),
   `github:` (s2i — not in the aqua registry; only `version_prefix`, no `exe`:
   mise ≥2026.10.14 fails installs on options a backend doesn't read, and
   `github:` never read `exe`; the archive's `s2i` lands on PATH by default),
-  `go:` (Go dev CLIs).
+  `go:` (dlv, goimports: compiled at build time).
   Non-mise tools stay off mise: apt packages (track the Ubuntu release) and
   docker-engine (UNPINNED — latest docker-ce from the `get.docker.com` script at
   build time; see TOOLING.md for why it is not pinned).
@@ -425,6 +426,12 @@ arbitrary uid still runs the command.
   Makefile.
 - **Reproducible caching**: pinned tools make builds reproducible, so the old `random.org`
   cache-busting `ADD`s were removed; `build-*-inline-cache` targets push a `-cache` tag.
+- **No build leftovers in a layer**: every `mise install` RUN (base, java, go,
+  dotnet) ends with `rm -rf ~/.cache/mise/downloads-cas` in the SAME RUN (mise's
+  download archives; nothing installed links to them, and `mise cache clear` would
+  also drop version lists and task caches), and go's also runs
+  `go clean -cache -modcache` (the module + build caches the `go:` tools leave)
+  before it re-creates `~/go/pkg/mod`. A cleanup in a later RUN would not shrink the image.
 
 ### CI
 
@@ -433,6 +440,7 @@ arbitrary uid still runs the command.
 pushed. Jobs: `changes` (dorny/paths-filter: `images` =
 base/java/go/dotnet/scripts/Makefile/.env.example/.gitignore/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml/build-images.yml and `*/.mise.toml`, `*/Dockerfile` (a new image dir),
 `dotnet` = dotnet/**, scripts/check-dotnet-support.sh, Makefile, main.yml, build-images.yml;
+`sbom` = build-images.yml (PR SBOM attestation, below);
 `config` = renovate.json/Makefile/workflows; `docs` = docs/** (README.md is not in it: no gate reads it; runs
 static-check only: check-env-test reads `OPTIN_SEE`'s file); changes outside these
 paths (LICENSE, …) skip every image/config gate; the secret scan always runs) →
@@ -444,7 +452,7 @@ builtin `markdown` allow rule so *.md files are scanned too) and `config-check`
 (push to main or a `v*` tag; `packages: write` + `id-token: write`). Both need
 `changes`, `static-check` AND `secrets` (owner decision: nothing builds or publishes
 while the repo secret scan is red) and call the reusable
-`.github/workflows/build-images.yml` (input `publish: false|true`; it declares no
+`.github/workflows/build-images.yml` (inputs `publish: false|true` and `sbom`; it declares no
 `permissions:`, so it inherits exactly the caller's token). Its single `build` job:
 GHCR write probe with the job token (push-scoped token request + blob-upload POST:
 build-pr must read DENIED, build-publish ALLOWED, the opened upload session is
@@ -452,12 +460,14 @@ DELETEd; runs before any login) → secret-scan canary (a `FROM scratch` image, 
 pushed, with a random JWT in a layer file and a random Slack webhook in `ENV`, both
 MEDIUM-rated; scanned with the same inputs as the image secret steps and both must be
 found by RuleID `jwt-token`/`slack-web-hook`, so a severity filter on those steps turns
-it red) → build base+java (with the SBOM attestation) → smoke → per image a vuln
-scan (`vuln-type: os`, CRITICAL,HIGH) and a separate secret scan (all severities,
-layers + image config) → GHCR login → push → cosign keyless signing by digest → SBOM
+it red) → build base+java (with the SBOM attestation when `ATTEST_SBOM`, below) →
+smoke → a vuln scan (`vuln-type: os`, CRITICAL,HIGH) of base only (java installs no
+apt package, so its dpkg database is base's; a java apt package must bring that
+scan back) and per image a separate secret scan (all severities, layers + image
+config) → GHCR login → push → cosign keyless signing by digest → SBOM
 check (base, java) → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live
 index; a new GA line only warns; placed here so an index outage stops only dotnet/go,
-never the base/java publish) → build dotnet (with the SBOM attestation) → smoke
+never the base/java publish) → build dotnet (SBOM attestation when `ATTEST_SBOM`) → smoke
 dotnet → Trivy vuln + secret scans dotnet → push dotnet → cosign-sign dotnet → SBOM
 check dotnet → free disk (`df -h /` before and after) → build go (no SBOM: never
 pushed) → smoke go → Trivy secret scan of go → disk usage. Login, push, sign and SBOM
@@ -468,7 +478,10 @@ index (`docker build --attest type=sbom,generator=…`, generator
 `docker/buildkit-syft-scanner` pinned tag@digest as `SBOM_GENERATOR` in
 build-images.yml, pulled from `mirror.gcr.io` (same digest; the depName stays the
 Docker Hub name for its release timestamps), Renovate-tracked by the workflow
-tag@digest regex manager, 7-day hold, no automerge), on PR and publish runs alike. It is an attestation manifest listed by the
+tag@digest regex manager, 7-day hold, no automerge), on every publish run and on a PR
+only when build-images.yml changed (job env `ATTEST_SBOM` = `inputs.publish ||
+inputs.sbom`; main.yml passes `sbom: true` from build-publish and the `sbom` filter
+from build-pr), so a generator-bump PR still proves the generator runs. It is an attestation manifest listed by the
 index, so it lives as long as the image (no workflow artifact, so no run-retention
 limit) and the cosign signature of the index digest covers it. Not `cosign attest`:
 the base SBOM is ≈29 MB (measured), which `cosign attest` would upload to the
@@ -494,7 +507,7 @@ base/java scans so those scanners never run with registry credentials on disk; t
 dotnet and go scans run after it. On a publish run the token (packages: write,
 id-token: write) is in-process for the whole job (see BACKLOG.md); PR runs never hold
 it. `trivy-secret.yaml` also holds the image-only false-positive allows (Maven's
-stock settings.xml, Go stdlib test keys, the Go module cache, the ssl-cert snakeoil
+stock settings.xml, Go stdlib test keys, the ssl-cert snakeoil
 key). Trivy's CLI is pinned by `TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker
 layer cache on purpose: apt and get.docker.com are unpinned, so a replayed layer would
 ship stale packages behind a green scan. Push happens on every `push` event (main and `v*`

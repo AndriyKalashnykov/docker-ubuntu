@@ -197,9 +197,10 @@ make delete-java                   # remove only this repo's java image
 - When image inputs, `README.md` or `docs/` change (always on a tag): `make lint` and a
   Trivy filesystem scan.
 - When image inputs change (always on a tag): all four images are built, smoke-tested
-  offline (every pinned tool at its version) and secret-scanned. base, java and dotnet
-  also fail on a fixable CRITICAL/HIGH CVE in OS packages; language packages inside the
-  images (Maven, Go modules, NuGet) are not CVE-gated.
+  offline (every pinned tool at its version) and secret-scanned. base and dotnet also
+  fail on a fixable CRITICAL/HIGH CVE in OS packages (java adds none to base's, so the
+  base scan covers it); language packages inside the images (Maven, Go modules, NuGet)
+  are not CVE-gated.
 - Push to `main` that changes image inputs, or any `v*` tag (this repository only):
   base, java and dotnet are pushed as `:26.04`, `:latest` and `:sha-<7>`, cosign
   keyless-signed by digest, with an SPDX SBOM in the image index.

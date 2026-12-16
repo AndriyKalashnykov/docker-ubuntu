@@ -44,6 +44,8 @@ RUN chmod -R go-w "/home/$DEV_USER/.gradle" && mkdir -p "/home/$DEV_USER/.m2/rep
 # ~/.mise.toml is only read when the cwd is under $HOME, so `docker run -w /workspace`
 # would find no java toolchain (scripts/smoke-image.sh runs from /tmp to catch that).
 COPY --chown=$DEV_UID:$DEV_GID .mise.toml /home/$DEV_USER/.config/mise/conf.d/java.toml
-RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/java.toml" && mise install --yes && mise reshim
+# Same RUN removes mise's download archives (see base/Dockerfile).
+RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/java.toml" && mise install --yes && mise reshim \
+    && rm -rf "/home/$DEV_USER/.cache/mise/downloads-cas"
 
 # CMD and the exec-form ENTRYPOINT are inherited from base.

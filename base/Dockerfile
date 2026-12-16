@@ -116,13 +116,17 @@ ENV MISE_DATA_DIR="/home/$USER_NAME/.local/share/mise"
 ENV PATH="/home/$USER_NAME/.local/bin:/home/$USER_NAME/.local/share/mise/shims:$PATH"
 RUN curl -fsSL https://mise.run | MISE_VERSION=$MISE_VERSION sh
 COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.config/mise/config.toml
+# downloads-cas holds mise's download archives (~456 MB measured); nothing installed
+# links to them, so they go in this same RUN (a later RUN would not shrink the image).
+# Not `mise cache clear`: that also drops version lists and task caches.
 # SC2016: the single quotes are intentional — the literal string
 # `eval "$(mise activate bash)"` must be written to .bashrc and evaluated per
 # shell at runtime, NOT expanded at build time.
 # hadolint ignore=SC2016
 RUN mise trust /home/$USER_NAME/.config/mise/config.toml \
     && mise install --yes \
-    && mise reshim
+    && mise reshim \
+    && rm -rf "/home/$USER_NAME/.cache/mise/downloads-cas"
 # -----------------------------------------------------------------------------
 
 # --- Shared profile (every image inherits it) ----------------------------------

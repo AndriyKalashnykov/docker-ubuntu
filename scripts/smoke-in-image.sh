@@ -41,7 +41,6 @@ declare -A CMD=(
   [go:github.com/mgechev/revive]="path:revive"
   [go:github.com/swaggo/swag/cmd/swag]="path:swag"
   [go:github.com/pressly/goose/v3/cmd/goose]="path:goose"
-  [go:github.com/jfeliu007/goplantuml/cmd/goplantuml]="path:goplantuml"
   [go:golang.org/x/tools/cmd/goimports]="path:goimports"
   [dotnet]="dotnet --list-sdks"
 )

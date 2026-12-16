@@ -1,6 +1,6 @@
 # check=skip=InvalidDefaultArgInFrom
-# ^ parser directive, must stay line 1: ARG BASE_IMAGE has no default on purpose (see below);
-#   the skip is file-wide, so a second FROM stage would be covered too.
+# ^ parser directive: keep it in the leading directive block (line 1; a blank or comment line
+#   above it disables it). ARG BASE_IMAGE has no default on purpose (below); the skip is file-wide.
 # https://hub.docker.com/_/ubuntu/
 
 # renovate: datasource=docker depName=ubuntu versioning=ubuntu

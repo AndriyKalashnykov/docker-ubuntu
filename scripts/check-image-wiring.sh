@@ -24,18 +24,24 @@
 #   REQUIRED when any FROM image token (first word after FROM not starting `--`)
 #   references a variable ($X or ${X...}) that is not a global ARG (declared
 #   before the first FROM) with a non-empty default; `ARG X`, `X=`, `X=""`,
-#   `X=''`, stage-local and undeclared all count as empty. `${X:-dflt}` is
-#   over-required (harmless). Fails closed (exit 2 / a FAIL line) on a FROM line
-#   ending in a `\` continuation and on a Dockerfile with no FROM.
+#   `X=''`, stage-local and undeclared all count as empty. A default is resolved
+#   by ONE pass of `$NAME`/`${NAME}` against the earlier global defaults
+#   (`ARG Y=ubuntu` + `ARG X=$Y` is non-empty; `ARG X=$Y` with Y undeclared or
+#   empty is empty); a default it cannot model (single-quoted `$`, the escape
+#   character, a `$` left after the pass) counts as empty. `${X:-dflt}` in a FROM
+#   or a default is over-required (harmless). Fails closed (exit 2 / a FAIL line)
+#   on a FROM line ending in the escape character (`\`, or a backtick under an
+#   escape directive) and on a Dockerfile with no FROM.
 #   SATISFIED when, after one leading UTF-8 BOM (a second is a build error) and
 #   an optional `#!` line 1, the run of `#KEY=VALUE` lines starting at column 0
-#   (key syntax|escape|check, any case; it ends at the first blank, indented,
-#   non-matching or other-key line) repeats no key (a build error, measured for
-#   all three) and holds a `check` whose value, cut at its first space and split on `;` (at most 3 parts), has
+#   (key syntax|escape|check, any case, only space/tab before its `=`; it ends at
+#   the first blank, indented, non-matching or other-key line) repeats no key
+#   (a build error, measured for all three) and holds a `check` whose value, cut at its first space and split on `;` (at most 3 parts), has
 #   only skip/experimental/error keys (else build error; `error` must parse as a
 #   Go bool) and whose LAST `skip` is exactly `all` or lists
 #   InvalidDefaultArgInFrom (case-sensitive, comma-separated, entries trimmed).
-#   A directive BuildKit would refuse fails even where it is not required.
+#   An `escape` value other than `\` or a backtick is a build error. A directive
+#   BuildKit would refuse fails even where it is not required.
 # Known gaps (the gate is blind or stricter than BuildKit here):
 #   - a non-empty but INVALID default (e.g. an uppercase registry) also fires
 #     InvalidDefaultArgInFrom; the gate treats it as satisfying, so it misses it;
@@ -45,7 +51,8 @@
 #     here (last skip wins): a false RED, the safe direction;
 #   - whitespace after `#` is ASCII only (LC_ALL=C): `#`+NBSP+`check=...` is
 #     honoured by BuildKit but FAILS here (a false RED, the safe direction);
-#   - continuation is checked for `\` only, not for an `# escape=` character.
+#   - a block that is a build error before its `escape` line (a second BOM, a
+#     repeated key) leaves the escape character at `\`; the file FAILs anyway.
 # Usage: scripts/check-image-wiring.sh [REPO_ROOT]   (default: the repo of this script)
 #        scripts/check-image-wiring.sh --directive-check FILE
 #          prints `REQUIRED|NOT-REQUIRED OK|WARN|BUILD-ERR[: reason]` (exit 0), or
@@ -55,8 +62,32 @@ export LC_ALL=C
 
 _trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
 
-# directive_required: reads L (the file's lines); sets DREQ/DWHY. Returns 1 with
-# DMSG set when it cannot decide (fail closed).
+# _resolve_default VAL: prints a global ARG default after ONE pass of $NAME /
+# ${NAME} substitution against the earlier global defaults in gdef (the caller's,
+# already resolved; undeclared = empty). Prints "" (= required) for anything the
+# pass cannot model: a single-quoted `$`, the escape character DESC (`\$`),
+# or a `$` left over (`${Y:-x}`, `$1`, `$$`).
+_resolve_default() {
+  local v="$1" out="" n
+  # shellcheck disable=SC2016  # a literal regex: \$ and \{ are pattern text
+  local re_ref='^([^$]*)\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))'
+  case "$v" in
+    \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    \'*\') v="${v#\'}"; v="${v%\'}"; [[ $v != *'$'* ]] || v="" ; printf '%s' "$v"; return 0 ;;
+  esac
+  [[ $v != *"$DESC"* ]] || return 0
+  while [[ $v == *'$'* ]]; do
+    [[ $v =~ $re_ref ]] || return 0
+    n="${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+    out="$out${BASH_REMATCH[1]}${gdef[$n]:-}"
+    v="${v:${#BASH_REMATCH[0]}}"
+  done
+  printf '%s' "$out$v"
+}
+
+# directive_required: reads L (the file's lines) and DESC (the escape character
+# directive_satisfied found); sets DREQ/DWHY. Returns 1 with DMSG set when it
+# cannot decide (fail closed).
 directive_required() {
   local -A gdef=()
   local re_arg="^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)(=(\"[^\"]*\"|'[^']*'|[^[:space:]]*))?"
@@ -74,14 +105,14 @@ directive_required() {
         [ "$nfrom" -eq 0 ] || continue
         while [[ $rest =~ $re_arg ]]; do
           name="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[3]}"
-          case "$val" in '""'|"''") val="" ;; esac
-          gdef[$name]="$val"
+          gdef[$name]="$(_resolve_default "$val")"
           rest="${rest:${#BASH_REMATCH[0]}}"
         done ;;
       from)
         nfrom=$((nfrom + 1))
-        if [[ $line =~ \\[[:space:]]*$ ]]; then
-          DMSG="line $((i + 1)): FROM ends in a \\ continuation (not parsed; fail closed)"; return 1
+        tok="$(_trim "$line")"
+        if [[ $tok == *"$DESC" ]]; then
+          DMSG="line $((i + 1)): FROM ends in a $DESC continuation (not parsed; fail closed)"; return 1
         fi
         img=""
         read -r -a ws <<< "$rest" || true
@@ -104,10 +135,12 @@ directive_required() {
   return 0
 }
 
-# directive_satisfied: reads L; sets DSAT (OK|WARN|BUILD-ERR) and DMSG.
+# directive_satisfied: reads L; sets DSAT (OK|WARN|BUILD-ERR), DMSG and DESC
+# (the effective escape character: `\`, or a backtick set by an escape directive).
 directive_satisfied() {
   local bom=$'\xef\xbb\xbf' X=InvalidDefaultArgInFrom
-  local re_dir='^([a-zA-Z][a-zA-Z0-9]*)[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$'
+  # Key/`=` gap: space or tab only (BuildKit treats `check<VT>=` as no directive).
+  local re_dir='^([a-zA-Z][a-zA-Z0-9]*)[ '$'\t'']*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$'
   local n=${#L[@]} i=0 line l0 k v p cval="" cline=0 nchk=0 r c have_skip=0 skip="" e seen=" "
   local -a parts=() ents=()
   l0="${L[0]#"$bom"}"
@@ -126,6 +159,12 @@ directive_satisfied() {
       DSAT=BUILD-ERR; DMSG="line $((i + 1)): only one $k parser directive can be used"; return 0
     fi
     seen="$seen$k "
+    if [ "$k" = escape ]; then
+      case "${BASH_REMATCH[2]}" in
+        "\\"|'`') DESC="${BASH_REMATCH[2]}" ;;
+        *) DSAT=BUILD-ERR; DMSG="line $((i + 1)): invalid escape token '${BASH_REMATCH[2]}' (only \ or \`)"; return 0 ;;
+      esac
+    fi
     if [ "$k" = check ]; then nchk=1; cval="${BASH_REMATCH[2]}"; cline=$((i + 1)); fi
     i=$((i + 1))
   done
@@ -163,14 +202,17 @@ directive_satisfied() {
 # when it cannot decide.
 directive_eval() {
   local f="$1"
-  DREQ=""; DWHY=""; DSAT=""; DMSG=""
+  DREQ=""; DWHY=""; DSAT=""; DMSG=""; DESC="\\"
   if [ ! -f "$f" ]; then DMSG="missing or not a regular file"; return 2; fi
   if [ ! -r "$f" ]; then DMSG="not readable"; return 2; fi
   if [ ! -s "$f" ]; then DMSG="is empty"; return 2; fi
   L=()
   mapfile -t L < "$f" 2>/dev/null || { DMSG="not readable"; return 2; }
-  directive_required || return 2
+  # satisfied first: it reads the escape directive that required-ness needs.
   directive_satisfied
+  local sat="$DSAT" msg="$DMSG"
+  directive_required || return 2
+  DSAT="$sat"; DMSG="$msg"
   return 0
 }
 

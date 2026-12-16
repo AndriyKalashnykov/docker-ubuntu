@@ -505,7 +505,11 @@ CLI (`TRIVY_CLI_VERSION`) and the CI SBOM generator (`SBOM_GENERATOR`, tag + dig
 java has its own Renovate group (`java temurin`), separate
 from the `mise tools` group; the .NET SDK lines have theirs (`dotnet sdk`, 3-day hold,
 majors disabled, tracked by the per-line `# renovate:` regex manager because the mise
-manager reports dotnet as unsupported-datasource).
+manager reports dotnet as unsupported-datasource). GitHub Actions bumps (version and
+digest, majors included) share the `github-actions` group with a 7-day hold. The rule
+sits after the 3-day major rule, which would otherwise win for action majors. It
+does not stop an existing tag being moved onto a back-dated commit: renovate.json says
+why, and how to unblock an update stuck as pending.
 The Dependency Dashboard's "Detected Dependencies" lists every update Renovate found,
 including ones a rule disables (`dotnet-sdk` major bumps); branches are planned only after
 disabled updates are filtered. "Pending Status Checks" entries are `minimumReleaseAge`

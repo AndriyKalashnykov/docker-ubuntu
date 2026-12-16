@@ -4,6 +4,16 @@ Open work for this repository: what is not done yet, why, and what a fix must
 respect. This file holds task state; [CLAUDE.md](./CLAUDE.md) holds the conventions
 a change must follow. Remove an item in the change that completes it.
 
+- **podman nested uses slirp4netns (deprecated upstream)** — `PODMAN_NESTED=1`
+  networks through slirp4netns because `base/profile/.config/containers/containers.conf`
+  sets `default_rootless_network_cmd = "slirp4netns"`: passt (podman's default
+  rootless network since 5.0) is not in the image, since base installs podman with
+  `--no-install-recommends` and passt is only a Recommends of it. Upstream has
+  deprecated slirp4netns. Fix: install `passt` explicitly in the base apt layer,
+  drop the containers.conf override, check whether `--device /dev/net/tun` is still
+  needed, and change the smoke's `podman-nested` leg from `NET=slirp4netns` to
+  `NET=pasta` (it already runs a container, so a broken network fails it).
+
 - **`-v` host paths are not checked for `:`** — `docker run -v SRC:DST[:OPTS]` splits
   on `:`, so a host path containing one mounts the wrong source or fails. 0 of the 7
   older bind sites in `run-image` refuse it: `SSH_AUTH_SOCK`, `~/.ssh/id_*`,

@@ -93,6 +93,12 @@ RUN passwd -l root && passwd -l $USER_NAME
 RUN mkdir -p /home/$USER_NAME/.local/share/containers \
     && chown -R $USER_UID:$USER_GID /home/$USER_NAME/
 
+# Marker: this image supports the nested opt-ins (start-dockerd.sh via entry.sh,
+# containers.conf, the storage dir above). make run-* refuses DOCKER_NESTED=1 /
+# PODMAN_NESTED=1 on an image whose Env lacks it (built before them), instead of
+# starting a container where they silently do nothing.
+ENV DEV_NESTED_OPTINS=1
+
 # Use the user NAME (not numeric uid:gid) so Docker loads the supplementary
 # groups (sudo, docker) — required for passwordless sudo in downstream builds.
 USER $USER_NAME

@@ -181,7 +181,7 @@ from inputs `make run-*` provides (one `run-image` define for every image):
 | host gpg-agent | extra socket → `/run/host-gpg-agent.sock` + exported public key of `GPG_SIGNING_KEY` | `TRUST_CONTAINER=1`; signing on only after a real test signature (`--pinentry-mode error` is refused on the extra socket, so the test may prompt on the host; 60 s timeout) |
 | runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid/user and the image ID from ONE `docker image inspect`; the ID is validated (`sha256:<64 hex>`, or bare hex as podman-docker answers) and `docker run` starts that ID, so a re-tag in between cannot mismatch them; run-go mounts under that same user) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
 | `GPG_SECRET_KEY_FILE`/`GPG_OWNERTRUST_FILE` | ro mounts at `/run/host-gpg/`; passphrase preset; test-sign with `--pinentry-mode error` | if set (the setting is the opt-in) |
-| container opt-ins | `DOCKER_SOCKET`/`PODMAN_SOCKET`/`DOCKER_NESTED`/`PODMAN_NESTED` (+ `*_SOCKET_PATH`): see "Containers inside run-*" below | each only for exactly `1`; shell/command line only |
+| container opt-ins | `DOCKER_SOCKET`/`PODMAN_SOCKET`/`DOCKER_NESTED`/`PODMAN_NESTED` (+ `*_SOCKET_PATH`, `DOCKERD_WAIT_SECONDS`): see "Containers inside run-*" below | each only for exactly `1`; shell/command line only |
 | `SIGN_COMMITS=1` | literal `-e SIGN_COMMITS=1` (only for exactly `1`) | SSH-signs (`gpg.format=ssh`) with the throwaway key and prints its public key; only in the last arm of the signing chain (no forwarded agent, no key file) and only when SSH uses the throwaway key and the identity is real; idea-round chose SSH over a generated GPG key (no agent, no expiry; a GitHub *signing* key grants no repo access) |
 
 **Containers inside run-\*** (user-facing table, warnings and troubleshooting:
@@ -190,9 +190,17 @@ podman, buildah and skopeo are installed in every image but run nothing without 
 opt-in. Four opt-ins in the one `run-image` define (`OPTIN_VARS`), so every image,
 present and future, gets them: each is on only for exactly `1` (`_opt_on`, decided at
 make time); empty/`0` is off; any other value is refused by the RECIPE, never a
-parse-time `$(error)` (help/lint keep working with junk exported). All six vars
+parse-time `$(error)` (help/lint keep working with junk exported). All seven vars
 (`DOCKER_SOCKET`, `DOCKER_SOCKET_PATH`, `DOCKER_NESTED`, `PODMAN_SOCKET`,
-`PODMAN_SOCKET_PATH`, `PODMAN_NESTED`) are in `SHELL_ONLY_VARS` (refused in `.env`).
+`PODMAN_SOCKET_PATH`, `PODMAN_NESTED`, `DOCKERD_WAIT_SECONDS`) are in
+`SHELL_ONLY_VARS` (refused in `.env`). What each grants (every home must say it:
+the warnings, README, `.env.example`, the help header): `DOCKER_SOCKET`,
+`DOCKER_NESTED` and `PODMAN_NESTED` are ROOT ON THE HOST (for `PODMAN_NESTED`
+measured: with its flags `sudo` can write the host-global
+`/proc/sys/kernel/core_pattern`; not with default flags, nor without
+`systempaths=unconfined`), `PODMAN_SOCKET` is the host account (it can mount your
+home, and so root the next time you use sudo or docker); never describe one as
+"less than `--privileged`".
 `DOCKER_SOCKET`: the current `docker context`'s `unix://` socket (recipe time;
 non-unix refused) or `DOCKER_SOCKET_PATH` → `/var/run/docker.sock`, `--group-add`
 its gid. `PODMAN_SOCKET`: `$XDG_RUNTIME_DIR/podman/podman.sock` (empty
@@ -200,20 +208,37 @@ its gid. `PODMAN_SOCKET`: `$XDG_RUNTIME_DIR/podman/podman.sock` (empty
 `CONTAINER_HOST` (podman runs `--remote`; no `DOCKER_HOST`). Both: absolute, no `:`
 or `,`, `[ -S ]`, gid by `stat -L` assigned and checked BEFORE `docker run` (a
 failed substitution inside the run's argv does not trip `set -e`), a rootless or
-userns-remapped outer engine refused (`docker info` SecurityOptions), whitespace/glob
-refused by `check-host-paths` while the opt-in is on. `DOCKER_NESTED`: `--privileged
+userns-remapped outer engine refused (`docker info` SecurityOptions; its exit status
+is tested, so a daemon that is down (docker 29: `[]`, rc 1) or a podman-docker shim
+(rc 125) is refused, never read as "not rootless"), whitespace/glob refused by
+`check-host-paths` while the opt-in is on. `DOCKER_NESTED`: `--privileged
 --init -v /var/lib/docker -e DOCKER_NESTED=1`; `entry.sh` runs
-`scripts/start-dockerd.sh` (sudo: moby hack/dind cgroup-v2 prep, bounded retry; dockerd
-logs to `/var/log/dockerd-nested.log`; waits `DOCKERD_WAIT_SECONDS`, default 20; one
-stderr line either way; never fatal, never stdout). `PODMAN_NESTED`: `--cap-add
+`scripts/start-dockerd.sh` (sudo: moby hack/dind cgroup-v2 prep, bounded retry, its
+errors silenced as a group; dockerd logs to `/var/log/dockerd-nested.log`; waits
+`DOCKERD_WAIT_SECONDS` (0-9999, no leading zero, else reported and 20; run-* refuses
+a bad value and forwards a good one by value, and warns that it is ignored when
+`DOCKER_NESTED` is not 1; 0 = no wait, one "starting in the background" line), each
+probe `timeout 3 docker info`, and stops at once when the dockerd PID is gone or a
+zombie; one stderr line either way; never fatal, never stdout). `PODMAN_NESTED`: `--cap-add
 SYS_ADMIN` + apparmor/seccomp/systempaths unconfined (measured: dropping any one
 fails) + `--device /dev/net/tun` + an anonymous volume at
 `~/.local/share/containers` (base pre-creates it user-owned so the volume inherits
 that; root-owned fails) and `base/profile/.config/containers/containers.conf`
 (slirp4netns; passt is not installed); under `DOCKER_NESTED` only the volume is
-added. `DOCKER_SOCKET` + `DOCKER_NESTED` is refused (both own the socket). Each
-active opt-in prints one stderr warning, keyed on the same `_opt_on` that adds the
-flags. No opt-in, no flag: run-go lost its unconditional DooD socket.
+added. `DOCKER_SOCKET` + `DOCKER_NESTED` is refused (both own the socket), and
+`PODMAN_SOCKET` + `PODMAN_NESTED` (`CONTAINER_HOST` makes podman `--remote`, so the
+nested one would silently run on the host). The nested opt-ins need the image's
+support: base sets `ENV DEV_NESTED_OPTINS=1`, and run-* refuses them on an image
+whose Env (same single inspect) lacks it: rebuild or pull. Each active opt-in prints
+one stderr warning ending in what it grants, keyed on the same `_opt_on` that adds
+the flags, and the "NOT forwarded" notice (TRUST_CONTAINER off) appends `, but
+<OPT>=1 can read them from the host` for every active opt-in (`_OPT_ON_LIST`). No
+opt-in, no flag: run-go lost its unconditional DooD socket. The smoke's nested legs
+feed `scripts/smoke-nested-in-image.sh` into the container (`bash -s docker|podman`;
+kept out of smoke-image.sh because its container starts happen inside the dev
+container, not on the host `check-smoke-dr` guards): the nested dockerd builds a
+`FROM scratch` image from the image's static `yq` and runs it; podman runs it with
+`--rootfs`; each must print exactly the outer `yq --version`.
 
 Runtime state lives at the fixed path `RT=/run/docker-ubuntu`, a tmpfs that
 `make run-*` mounts, private to this container unless you share it: a shared tmpfs
@@ -245,7 +270,7 @@ setup run (a restart means a new key). Smoke legs: gpg-exec-sign,
 ssh-exec-sign-rerun-restart, bare-identity-only, bare-noinput-silent,
 refuse-tmpfs-foreign-uid/default-1777, refuse-rt-volume, refuse-rt-layer-dir,
 ipc-peers, volumes-from-home, docker-nested, docker-nested-unprivileged,
-podman-nested. Exception: a runtime password's hash is
+docker-nested-nowait, podman-nested. Exception: a runtime password's hash is
 written to `/etc/shadow` in the container layer. `TRUST_CONTAINER`
 is off by default because forwarded agents let ANY container process use the keys
 (measured: ssh-add -D emptied a host agent; the gpg extra socket decrypts).
@@ -268,11 +293,13 @@ space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
 `HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
 the pattern unexpanded), and in `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` only while
 that opt-in is on, printing the variable names only. `scripts/check-env-test.sh`
-(in `make lint`, 162 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
+(in `make lint`, 188 cases) RED-proves the loader, make's guards (incl. `MAKEFILES`,
 `check-host-paths`, the derived grep), precedence, `make help` with a `.env`
 present, `run-*` starting the container by image ID (`sha256:` and bare hex), zero
 docker calls at parse time, every container opt-in on every `run-*` (exact flags +
-warning, refusals, real AF_UNIX socket fixtures), `delete-*` with the image present and absent, hostile
+warning and what it grants, refusals incl. both refused pairs, an image without the
+nested marker, `docker info` failing, `DOCKERD_WAIT_SECONDS`, the "NOT forwarded"
+notice naming the opt-ins, real AF_UNIX socket fixtures), `delete-*` with the image present and absent, hostile
 `REGISTRY_OWNER`, `IMAGE_NAME` and `GITHUB_USER` values staying data (one literal
 word through smoke-base, smoke-image, build-base, delete and smoke-red too), and the
 newline refusal.

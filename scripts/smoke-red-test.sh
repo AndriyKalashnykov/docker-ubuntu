@@ -197,7 +197,7 @@ grep -q "\"$DOTNET_TOP\"" "$tmp/dotnet-one-line.toml" || { echo "ERROR (harness)
 # (q) the app leg's docker run loses -i, so `bash -s` reads no script and exits 0
 # having run nothing: the leg must fail on the missing positive verdicts.
 mkdir -p "$tmp/noi"
-cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$here/check-public-image.sh" "$tmp/noi/"
+cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$here/smoke-nested-in-image.sh" "$here/check-public-image.sh" "$tmp/noi/"
 sed -i 's/dr --rm -i --network none -w \/tmp --entrypoint bash/dr --rm --network none -w \/tmp --entrypoint bash/' "$tmp/noi/smoke-image.sh"
 # The edit must have landed exactly once: the -i form gone AND one more line of the
 # dropped form than the original has (other legs already use that form without -i).
@@ -211,7 +211,7 @@ fi
 
 # (f) verdict swallowed: the inner script loses its verdict lines.
 mkdir -p "$tmp/scripts"
-cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$here/check-public-image.sh" "$tmp/scripts/"
+cp "$here/smoke-image.sh" "$here/smoke-in-image.sh" "$here/smoke-nested-in-image.sh" "$here/check-public-image.sh" "$tmp/scripts/"
 sed -i -e '/^echo "checked=/d' -e '/SMOKE-PASS/d' "$tmp/scripts/smoke-in-image.sh"
 if grep -qE 'checked=|SMOKE-PASS' "$tmp/scripts/smoke-in-image.sh"; then
   echo "ERROR (harness): verdict lines were not removed from the copied inner script" >&2; exit 2

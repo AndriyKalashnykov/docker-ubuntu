@@ -81,8 +81,8 @@ RENOVATE_IMAGE := ghcr.io/renovatebot/renovate:$(RENOVATE_VERSION)
 #                                   an exported key (+ trust) to mount (default: none)
 #   TRUST_CONTAINER=1               forward the host's ssh-agent, gpg-agent, ~/.ssh keys and
 #                                   `gh` login token into run-* (default: off; see RUN_CREDS)
-#   Containers inside run-* (every image; each only for exactly 1; see OPTIN_VARS and
-#   README "Containers inside a dev container"):
+#   Containers inside run-* (every image; each only for exactly 1; see OPTIN_VARS,
+#   README "Containers inside a dev container (Docker and podman)" and docs/containers.md):
 #   DOCKER_SOCKET=1  [DOCKER_SOCKET_PATH]  mount the host Docker socket: root on the host
 #   PODMAN_SOCKET=1  [PODMAN_SOCKET_PATH]  forward the host's rootless podman socket: your
 #                                   host account (it can mount your home), and so root
@@ -258,7 +258,7 @@ ifneq ($(_NL_BAD),)
 $(error $(_NL_BAD): contains a newline; a registry or image name must be a single line)
 endif
 _bad_path = $(or $(findstring $(space),$(1)),$(findstring $(tab),$(1)),$(findstring $(_nl),$(1)),$(findstring *,$(1)),$(findstring ?,$(1)),$(findstring [,$(1)))
-# Container opt-ins for every run-* (README "Containers inside a dev container").
+# Container opt-ins for every run-* (README "Containers inside a dev container (Docker and podman)").
 # Each is ON only for exactly 1; empty or 0 is off; anything else is refused by the
 # run-* RECIPE (never a parse-time $(error): help/lint must keep working with any
 # value exported). Decided here at make time, so a value is never pasted into a shell.
@@ -355,7 +355,8 @@ RUN_CREDS += $(if $(GIT_USER_NAME),-e GIT_USER_NAME) \
 # agents, keys and token without TRUST_CONTAINER.
 comma := ,
 # Ends every opt-in refusal of run-image: where the fix for each one is written down.
-OPTIN_SEE := ; see README.md: Containers inside a dev container (Docker and podman) > Troubleshooting
+# Format "; see FILE: HEADING"; check-env-test.sh asserts FILE has that heading.
+OPTIN_SEE := ; see docs/containers.md: Troubleshooting
 # In a run-* recipe: the image's short name (run-java -> java), for "make build-java",
 # and the active nested opt-ins, for the missing-marker refusal.
 _RUN_IMG = $(patsubst run-%,%,$@)
@@ -389,11 +390,11 @@ define run-image
 			ep="$$(docker context inspect -f '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"; \
 			case "$$ep" in \
 				unix:///*) dsp="$${ep#unix://}" ;; \
-				'') echo "ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint; set DOCKER_SOCKET_PATH$(OPTIN_SEE)" >&2; exit 1 ;; \
-				*) printf 'ERROR: DOCKER_SOCKET=1: docker context endpoint %q is not a local unix socket; only a local socket can be mounted (set DOCKER_SOCKET_PATH)$(OPTIN_SEE)\n' "$$ep" >&2; exit 1 ;; \
+				'') echo "ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint (run-* needs a local daemon: docker context use default)$(OPTIN_SEE)" >&2; exit 1 ;; \
+				*) printf 'ERROR: DOCKER_SOCKET=1: docker context endpoint %q is not a local unix socket; only a local socket can be mounted (run-* needs a local daemon: docker context use default)$(OPTIN_SEE)\n' "$$ep" >&2; exit 1 ;; \
 			esac; \
 		fi; \
-		dgid="$$(sock_gid DOCKER_SOCKET_PATH "$$dsp" ' (start the daemon: sudo systemctl enable --now docker; or check docker context ls)')"; \
+		dgid="$$(sock_gid DOCKER_SOCKET_PATH "$$dsp" ' (check DOCKER_SOCKET_PATH, or the current context: docker context ls)')"; \
 		o+=(--group-add "$$dgid" -v "$$dsp:/var/run/docker.sock"); \
 	fi; \
 	if [ "$$want_ps" = 1 ]; then \
@@ -635,7 +636,7 @@ build-base-inline-cache: check-local-push check-env check-registry login
 build-base: check-env check-registry
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) --build-arg USER_UID=$(call _shq,$(USER_UID)) --build-arg USER_GID=$(call _shq,$(USER_GID)) --build-arg USER_NAME=$(call _shq,$(USER_NAME)) -t $(call _shq,$(IMAGE_NAME)) ./base
 
-#run-base: @ Run base image (opt-ins: DOCKER_SOCKET=1 PODMAN_SOCKET=1 DOCKER_NESTED=1 PODMAN_NESTED=1; README "Containers inside")
+#run-base: @ Run base image (opt-ins: DOCKER_SOCKET=1 PODMAN_SOCKET=1 DOCKER_NESTED=1 PODMAN_NESTED=1; README "Containers inside a dev container")
 run-base: check-env check-registry check-host-paths
 	$(call run-image,$(IMAGE_NAME))
 
@@ -739,7 +740,7 @@ check-local-push:
 #build-push-all: @ Build and push the publishable images (base + java + dotnet; go is local-only)
 build-push-all: check-env $(foreach i,$(PUBLISHED_IMAGES),build-$(i)-inline-cache build-$(i) push-$(i))
 
-#cleanup: @ Cleanup docker images, containers, volumes, networks, build cache
+#cleanup: @ HOST-WIDE: this repo's images, then every <none> image, exited container, non-default bridge network, dangling volume, then builder prune -af
 cleanup: delete-go delete-dotnet delete-java delete-base
 	@# Each list is read when the recipe runs: untagged <none> images, exited
 	@# containers, user-defined bridge networks, dangling volumes; then the build cache.

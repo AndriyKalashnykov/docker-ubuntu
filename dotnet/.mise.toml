@@ -11,8 +11,8 @@
 # no global.json, selects the HIGHEST one: the default is the newest line.
 # A project picks an older SDK with a global.json (`dotnet new globaljson
 # --sdk-version <major>.0.100 --roll-forward latestFeature`), or targets an older
-# framework from the newest SDK. When adding or dropping a line, also update the
-# README's image hierarchy and "Select a .NET SDK" lines (they name the lines).
+# framework from the newest SDK. The README names no line except the 10 in its
+# "Select a .NET SDK" example: update that example when dropping the 10 line.
 # Keep the newest line first, one pin per major. `make check-dotnet-support` fails
 # when these majors differ from Microsoft's supported set (new GA line, EOL line).
 #

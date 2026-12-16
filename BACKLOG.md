@@ -24,6 +24,17 @@ a change must follow. Remove an item in the change that completes it.
   silently. Fix: a check (e.g. in `check-image-wiring`) that the images the push
   steps push equal `PUBLISHED_IMAGES`, RED-proven by a fixture that drops one.
 
+- **`run-*` with a remote Docker daemon mounts the wrong host's paths** — every
+  `-v` source `run-*` passes (the `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` sockets,
+  secret files, key files, run-go's `$(pwd)`) is checked on the client filesystem
+  (`[ -S ]`, `$(wildcard)`) but resolved by the daemon on ITS host. With
+  `DOCKER_HOST` or a `tcp://`/`ssh://` context, the checks pass against local files
+  while the daemon mounts whatever sits at those paths remotely (or creates empty
+  dirs). Only `DOCKER_SOCKET=1` without `DOCKER_SOCKET_PATH` refuses a non-unix
+  context today. Fix: refuse a non-local endpoint for every `run-*` (resolve
+  `DOCKER_HOST`, then `docker context inspect`), with a check-env-test case per
+  form. docs/containers.md and the context refusals tell users `docker context use default`.
+
 - **`-v` host paths are not checked for `:`** — `docker run -v SRC:DST[:OPTS]` splits
   on `:`, so a host path containing one mounts the wrong source or fails. 0 of the 7
   older bind sites in `run-image` refuse it: `SSH_AUTH_SOCK`, `~/.ssh/id_*`,
@@ -138,7 +149,7 @@ a change must follow. Remove an item in the change that completes it.
   regression there would stay green; add a leg that plants a foreign or symlinked
   `RT/gnupg` or key for each.
 - **Stale `docker-ubuntu.*` secret dirs** after a SIGKILL/OOM of `make run-*` are not
-  swept (0700, documented in README); a sweep of dirs owned by you whose container
+  swept (0700, documented in docs/credentials.md); a sweep of dirs owned by you whose container
   no longer exists would close it.
 - **`gitleaks`/Trivy on an armored PGP private key** in the tree is UNVERIFIED;
   `.gitignore` now blocks `*.key`/`*ownertrust*.txt`.
@@ -214,3 +225,8 @@ a change must follow. Remove an item in the change that completes it.
   is never measured (a CI build log with no `InvalidDefaultArgInFrom` line is the
   only evidence it honours the directive). Untested idea: print the daemon's
   BuildKit version next to the recorded one so a drift is visible.
+- **Watch: renovate/renovate 45.39.1 PR** — confirm Renovate opens the PR once the
+  7-day hold passes. A local lookup got no `releaseTimestamp` for this Docker Hub image,
+  so a timestamp-required hold could keep it back forever; the hosted app merged #355
+  (45.25.0) and #358 (45.25.2) after their holds, so it does get timestamps there. Close
+  this item when the PR appears.

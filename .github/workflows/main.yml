@@ -42,6 +42,11 @@ jobs:
       # release. Force images=true on tag refs so the publish path always runs.
       images: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.images }}
       config: ${{ steps.filter.outputs.config }}
+      # docs/ is read by a `make lint` gate (check-env-test.sh: OPTIN_SEE's file
+      # and heading; that case also fails when the file leaves the `docs:` filter).
+      # README.md is deliberately NOT here: no gate reads it. A docs-only
+      # change runs static-check but builds no image.
+      docs: ${{ steps.filter.outputs.docs }}
       # Inputs of `make check-dotnet-support` (the pinned SDK lines, the script,
       # the Makefile target). Forced true on tags so a release re-checks them.
       dotnet: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.dotnet }}
@@ -75,6 +80,10 @@ jobs:
               - 'trivy-secret.y*ml'
               - '.github/workflows/main.yml'
               - '.github/workflows/build-images.yml'
+              # A new image dir adds only <dir>/.mise.toml + <dir>/Dockerfile: these
+              # (one path segment each, as picomatch reads `*`) keep it from matching nothing.
+              - '*/.mise.toml'
+              - '*/Dockerfile'
             # Every entry here is also an `images` path, so the build job (which runs
             # the dotnet check, after the base/java publish) always runs when this is true.
             dotnet:
@@ -83,6 +92,10 @@ jobs:
               - 'Makefile'
               - '.github/workflows/main.yml'
               - '.github/workflows/build-images.yml'
+            # docs/** holds OPTIN_SEE's file (check-env-test.sh asserts it matches
+            # a glob here). README.md is not listed: no gate reads it.
+            docs:
+              - 'docs/**'
             config:
               - 'renovate.json'
               - 'Makefile'
@@ -92,7 +105,7 @@ jobs:
     needs: changes
     if: |
       !failure() && !cancelled() &&
-      needs.changes.outputs.images == 'true'
+      (needs.changes.outputs.images == 'true' || needs.changes.outputs.docs == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -105,7 +118,9 @@ jobs:
         run: make lint
       # Vulnerability scan of the repo tree. Secret scanning is the separate,
       # unfiltered `secrets` job below, so it is not repeated here.
+      # A docs-only run has no lockfiles to scan; skip it there (no DB-download flake).
       - name: Trivy filesystem scan
+        if: needs.changes.outputs.images == 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_CLI_VERSION }}
@@ -119,7 +134,7 @@ jobs:
           exit-code: '1'
 
   # Repo-wide secret scan. No path filter: it runs on every push and PR, so a
-  # docs-only change (which skips every image/config gate) is still scanned.
+  # change outside every filter (which skips every other gate) is still scanned.
   # trivy-secret.yaml disables Trivy's builtin `markdown` allow rule, so *.md
   # files are scanned too. All severities, fail on any finding.
   secrets:
@@ -206,6 +221,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           IMAGES: ${{ needs.changes.outputs.images }}
+          DOCS: ${{ needs.changes.outputs.docs }}
           R_CHANGES: ${{ needs.changes.result }}
           R_STATIC: ${{ needs.static-check.result }}
           R_SECRETS: ${{ needs.secrets.result }}
@@ -220,14 +236,23 @@ jobs:
               echo "A required job did not pass."; exit 1
             fi
           done
-          # Skipped is fine for every job EXCEPT the build job this event needs:
-          # when the images filter is true, exactly that one must have succeeded
-          # (a wrong `if:` that skips both would otherwise read as green).
+          # Skipped is fine for every job EXCEPT static-check (when images or docs is
+          # true) and the build job this event needs (when images is true): each of
+          # those must then have succeeded (a wrong `if:` that skips one would
+          # otherwise read as green).
           if [ "$R_CHANGES" = success ]; then
             case "$IMAGES" in
               true|false) ;;
               *) echo "changes succeeded but its images output is '$IMAGES', not true/false."; exit 1 ;;
             esac
+            case "$DOCS" in
+              true|false) ;;
+              *) echo "changes succeeded but its docs output is '$DOCS', not true/false."; exit 1 ;;
+            esac
+          fi
+          # static-check may be skipped only when neither images nor docs changed.
+          if { [ "$IMAGES" = true ] || [ "$DOCS" = true ]; } && [ "$R_STATIC" != success ]; then
+            echo "images or docs changed but static-check is '$R_STATIC', not success."; exit 1
           fi
           case "$EVENT" in
             push) want=build-publish; got="$R_BUILD_PUBLISH" ;;

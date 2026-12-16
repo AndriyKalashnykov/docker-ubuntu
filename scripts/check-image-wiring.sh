@@ -28,7 +28,9 @@
 #   by ONE pass of `$NAME`/`${NAME}` against the earlier global defaults
 #   (`ARG Y=ubuntu` + `ARG X=$Y` is non-empty; `ARG X=$Y` with Y undeclared or
 #   empty is empty); a default it cannot model (single-quoted `$`, the escape
-#   character, a `$` left after the pass) counts as empty. `${X:-dflt}` in a FROM
+#   character, a quote fragment such as `$Y""` or `$Z"$W"` -- any quote left
+#   once a whole-value "..."/'...' wrap is stripped -- or a `$` left after the
+#   pass) counts as empty. `${X:-dflt}` in a FROM
 #   or a default is over-required (harmless). Fails closed (exit 2 / a FAIL line)
 #   on a FROM line ending in the escape character (`\`, or a backtick under an
 #   escape directive) and on a Dockerfile with no FROM.
@@ -66,7 +68,8 @@ _trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:
 # ${NAME} substitution against the earlier global defaults in gdef (the caller's,
 # already resolved; undeclared = empty). Prints "" (= required) for anything the
 # pass cannot model: a single-quoted `$`, the escape character DESC (`\$`),
-# or a `$` left over (`${Y:-x}`, `$1`, `$$`).
+# a quote fragment (any quote left once a whole-value wrap is stripped), or a
+# `$` left over (`${Y:-x}`, `$1`, `$$`).
 _resolve_default() {
   local v="$1" out="" n
   # shellcheck disable=SC2016  # a literal regex: \$ and \{ are pattern text
@@ -76,6 +79,9 @@ _resolve_default() {
     \'*\') v="${v#\'}"; v="${v%\'}"; [[ $v != *'$'* ]] || v="" ; printf '%s' "$v"; return 0 ;;
   esac
   [[ $v != *"$DESC"* ]] || return 0
+  # A quote left after the wrap-strip is a fragment BuildKit removes (`$Y""`,
+  # `$Z"$W"`): counted as literal text it made an empty default non-empty.
+  [[ $v != *[\"\']* ]] || return 0
   while [[ $v == *'$'* ]]; do
     [[ $v =~ $re_ref ]] || return 0
     n="${BASH_REMATCH[3]}${BASH_REMATCH[4]}"

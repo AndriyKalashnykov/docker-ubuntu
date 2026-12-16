@@ -131,6 +131,10 @@ r default-of-empty      REQUIRED     'ARG Y\nARG X=$Y\nFROM ${X}\n'
 r default-escaped-dollar REQUIRED    'ARG Y=ubuntu\nARG X=\\$Y\nFROM ${X}\n'
 r default-sq-dollar     REQUIRED     "ARG Y=ubuntu\nARG X='\$Y'\nFROM \${X}\n"
 r default-modifier-OVER-REQUIRE REQUIRED 'ARG X=${Y:-ubuntu}\nFROM ${X}\n'
+r default-dq-fragment   REQUIRED     'ARG X=$Y""\nFROM ${X}\n'
+r default-sq-fragment   REQUIRED     "ARG X=\$Y''\nFROM \${X}\n"
+r braced-dq-fragment    REQUIRED     'ARG X=${Y}""\nFROM ${X}\n'
+r inner-dq-fragment     REQUIRED     'ARG Y=x\nARG X=$Z"$W"\nFROM ${X}\n'
 r lowercase-from        REQUIRED     'from $X\n'
 r arg-unused            NOT-REQUIRED 'ARG X\nFROM ubuntu:26.04\n'
 r platform-var          NOT-REQUIRED 'ARG P\nFROM --platform=${P} ubuntu:26.04\n' P=linux/amd64
@@ -186,7 +190,8 @@ if [ "$MODE" = --measure ]; then
     ctx="$TMP/mr/$n"; mkdir -p "$ctx"; cp "$TMP/r/$n" "$ctx/Dockerfile"
     mrc=0; barg=()
     if [ -n "${R_BARG[$i]}" ]; then barg=(--build-arg "${R_BARG[$i]}"); fi
-    docker buildx build -q --call=check,format=json "${barg[@]}" "$ctx" \
+    # ${a[@]+...}: an empty "${a[@]}" is an unbound-variable error on bash < 4.4.
+    docker buildx build -q --call=check,format=json ${barg[@]+"${barg[@]}"} "$ctx" \
       >"$TMP/m.out" 2>"$TMP/m.err" </dev/null || mrc=$?
     # rc 1 with no ERROR line is "other warnings found" (e.g. UndefinedArgInFrom):
     # the lint ran. An ERROR line without the rule means it may not have: UNKNOWN.

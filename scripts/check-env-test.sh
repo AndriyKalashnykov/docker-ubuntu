@@ -39,7 +39,13 @@
 #     forwarded by value, only with DOCKER_NESTED); each warning ends in what it
 #     grants (root on the host / your host account), and the "NOT forwarded" notice
 #     names every active opt-in;
-#     help/check-env with junk values exported still pass with zero docker calls.
+#     help/check-env with junk values exported still pass with zero docker calls;
+#   - run-* pulls an ABSENT image (`image ls -q` rc 0, empty): `docker pull -- REF`
+#     once, before the secret dir exists, progress off stdout; one inspect, run by
+#     its id; a failed pull is refused with a cause-neutral message and no secret
+#     dir left; a failed ls (daemon down) is refused without a pull; no case with a
+#     present image pulls (global, with a denominator), a podman-docker present
+#     image included; no refusal that needs nothing from the image inspects or pulls.
 # The .env fixtures are literal make/shell text on purpose (single-quoted).
 # shellcheck disable=SC2016
 set -uo pipefail
@@ -71,10 +77,24 @@ printf 'override IMAGE_REGISTRY := evil.example\noverride MAKEFILES :=\n' > "$tm
 # context (inspect) prints $STUB_CTX; info prints $STUB_SECOPTS and exits
 # $STUB_INFO_RC (default 0: real docker 29 with the daemon down prints `[]` and exits
 # 1; podman-docker fails the template and exits 125). image
-# inspect answers as `-f '{{println .Id}}{{range .Config.Env}}...'` would: the id
-# ($STUB_ID, default a well-formed sha256 id), then DEV_UID/DEV_GID/DEV_USER and,
+# inspect answers as `-f '{{println .ID}}{{range .Config.Env}}...'` would: the id
+# ($STUB_ID, default a well-formed sha256 id), then DEV_UID/DEV_GID/DEV_USER (none
+# with STUB_NODEV: an image from an older base) and,
 # when non-empty, $STUB_NESTED (the image's nested-opt-in marker; empty = an image
-# built before the opt-ins); images
+# built before the opt-ins), then `@digest $STUB_DIGEST` when set. With STUB_ABSENT
+# the image is not local until a pull has created the $STUB_PULLED marker: inspect
+# says "No such image" and exits 1; after the pull it answers with $STUB_PULLED_ID
+# when set. pull prints progress on stdout, then fails with $STUB_PULL_RC (its error,
+# $STUB_PULL_ERR, on stderr) or creates the marker (not with STUB_PULL_NOMARK: a
+# pull that "succeeds" but leaves nothing to inspect). pull also prints
+# SECDIR-AT-PULL on stderr when a run-* secret dir already exists under
+# $XDG_RUNTIME_DIR (the pull must come before the secret mktemp). image ls -q answers
+# like real docker and podman: a short id when the image is present (STUB_ABSENT
+# unset, or the pull marker exists), nothing when absent, rc 0 either way; with
+# STUB_LS_RC != 0 it prints $STUB_LS_ERR on stderr and exits STUB_LS_RC (daemon down).
+# STUB_INSPECT_RC != 0 makes inspect fail on a present image. With STUB_PODMAN, inspect
+# behaves as podman-docker 5.7 (measured): a format with `println .Id}}` exits 125
+# ("can't evaluate field Id"; podman accepts `.ID`, and bare `{{.Id}}`); images
 # prints $STUB_IMAGE_ID only for --filter=reference=$STUB_REF; run and login print
 # their argv one ARG= line per argument.
 mkdir -p "$tmp/bin" "$tmp/keys" "$tmp/sub" "$tmp/rt"
@@ -85,8 +105,24 @@ if [ -n "${DOCKER_LOG:-}" ]; then { echo CALL; printf 'A=%s\n' "$@"; } >> "$DOCK
 case "${1:-}" in
     context) printf '%s\n' "$STUB_CTX" ;;
     info) printf '%s\n' "$STUB_SECOPTS"; exit "${STUB_INFO_RC:-0}" ;;
-    image) printf '%s\nDEV_UID=1000\nDEV_GID=1000\nDEV_USER=user\n' "$STUB_ID"
-           if [ -n "${STUB_NESTED:-}" ]; then printf '%s\n' "$STUB_NESTED"; fi ;;
+    image) if [ "${2:-}" = ls ]; then
+               if [ "${STUB_LS_RC:-0}" != 0 ]; then echo "${STUB_LS_ERR:-stub: image ls failed}" >&2; exit "$STUB_LS_RC"; fi
+               if [ -z "${STUB_ABSENT:-}" ] || [ -e "$STUB_PULLED" ]; then echo 0123456789ab; fi
+               exit 0; fi
+           if [ -n "${STUB_PODMAN:-}" ] && [[ "$*" == *'println .Id}}'* ]]; then
+               echo "Error: template: inspect:1:21: executing \"inspect\" at <.Id>: can't evaluate field Id in type interface {}" >&2; exit 125; fi
+           if [ "${STUB_INSPECT_RC:-0}" != 0 ]; then echo "stub: inspect failed" >&2; exit "$STUB_INSPECT_RC"; fi
+           if [ -n "${STUB_ABSENT:-}" ] && [ ! -e "$STUB_PULLED" ]; then
+               echo "Error response from daemon: No such image: ${*: -1}" >&2; exit 1; fi
+           id="$STUB_ID"; if [ -e "${STUB_PULLED:-/nonexistent}" ] && [ -n "${STUB_PULLED_ID:-}" ]; then id="$STUB_PULLED_ID"; fi
+           printf '%s\n' "$id"
+           if [ -z "${STUB_NODEV:-}" ]; then printf 'DEV_UID=1000\nDEV_GID=1000\nDEV_USER=user\n'; fi
+           if [ -n "${STUB_NESTED:-}" ]; then printf '%s\n' "$STUB_NESTED"; fi
+           if [ -n "${STUB_DIGEST:-}" ]; then printf '@digest %s\n' "$STUB_DIGEST"; fi ;;
+    pull) echo "stub pull progress"
+          if compgen -G "${XDG_RUNTIME_DIR:-/nonexistent}/docker-ubuntu.*" >/dev/null; then echo SECDIR-AT-PULL >&2; fi
+          if [ "${STUB_PULL_RC:-0}" != 0 ]; then echo "${STUB_PULL_ERR:-Error response from daemon: stub pull refused}" >&2; exit "$STUB_PULL_RC"; fi
+          if [ -z "${STUB_PULL_NOMARK:-}" ]; then : > "$STUB_PULLED"; fi ;;
     images) for a in "$@"; do
                 if [ -n "${STUB_REF:-}" ] && [ "$a" = "--filter=reference=$STUB_REF" ]; then printf '%s\n' "$STUB_IMAGE_ID"; fi
             done ;;
@@ -114,7 +150,7 @@ ln -s "$DSOCK" "$tmp/s/link.sock"
 for sp in "$DSOCK" "$PSOCK" "$tmp/s/link.sock"; do [ -S "$sp" ] || { echo "harness: $sp is not a socket" >&2; exit 2; }; done
 [ ! -S "$tmp/s/regular" ] || { echo "harness: the regular-file control is a socket" >&2; exit 2; }
 SGID="$(stat -Lc %g -- "$DSOCK")"
-STUB=(PATH="$tmp/bin:$PATH" XDG_RUNTIME_DIR="$tmp/rt" DOCKER_LOG="$DLOG" STUB_ID="$GOOD_ID"
+STUB=(PATH="$tmp/bin:$PATH" XDG_RUNTIME_DIR="$tmp/rt" DOCKER_LOG="$DLOG" STUB_ID="$GOOD_ID" STUB_PULLED="$tmp/pulled"
       STUB_CTX="unix://$DSOCK" STUB_SECOPTS='[name=apparmor name=seccomp,profile=builtin name=cgroupns]'
       STUB_NESTED=DEV_NESTED_OPTINS=1)
 UBV="$(sed -n 's/^UBUNTU_VERSION := //p' "$here/Makefile")"
@@ -137,10 +173,27 @@ fails=0 n=0
 # content for .env.example (default: the repo's own .env.example), dir=subdir of the
 # throwaway tree to run make in, post='shell test that must succeed afterwards'.
 envs=() args=() not='' example='' dir='' post=''
+# ncalls VERB: how many logged docker calls had VERB as their first argument.
+ncalls() { [ -e "$DLOG" ] || { echo 0; return; }; awk -v v="$1" 'f{c+=($0=="A=" v); f=0} /^CALL$/{f=1} END{print c+0}' "$DLOG"; }
+# verbs: the first argument of every logged docker call (image calls as image:SUBCMD),
+# in order, space-separated.
+verbs() { [ -e "$DLOG" ] || return 0; awk '
+    /^CALL$/ { if (c != "") printf "%s ", c; c = ""; k = 0; next }
+    { k++; a = substr($0, 3); if (k == 1) c = a; else if (k == 2 && c == "image") c = c ":" a }
+    END { if (c != "") printf "%s ", c }' "$DLOG"; }
+# argv_of VERB: the argv of the first logged call whose first argument is VERB, \x1f-joined.
+argv_of() { [ -e "$DLOG" ] || return 0; awk -v v="$1" '
+    /^CALL$/ { if (done == 0 && f == v) { printf "%s", g; done = 1 } g = ""; f = ""; first = 1; next }
+    { a = substr($0, 3); if (first) { f = a; first = 0 } g = g a "\037" }
+    END { if (done == 0 && f == v) printf "%s", g }' "$DLOG"; }
+# Global invariant, checked in every case: an image that is present (no STUB_ABSENT)
+# is never pulled. present_runs counts the cases that inspected an image (denominator).
+present_runs=0
 case_() {
     local name="$1" want="$2" reason="$3" out rc got why=""
     n=$((n + 1))
-    rm -f "$tmp/.env" "$tmp/.env.example" "$tmp/pwned" "$tmp/sub/pwned" "$DLOG"
+    rm -f "$tmp/.env" "$tmp/.env.example" "$tmp/pwned" "$tmp/sub/pwned" "$DLOG" "$tmp/pulled"
+    rm -rf "$tmp/rt"/docker-ubuntu.*
     cat > "$tmp/.env"
     if [ -n "$example" ]; then printf '%s\n' "$example" > "$tmp/.env.example"
     else cp "$here/.env.example" "$tmp/.env.example"; fi
@@ -150,6 +203,10 @@ case_() {
     grep -E "$reason" <<< "$out" >/dev/null || why="$why; reason /$reason/ not in output"
     if [ -n "$not" ] && grep -E "$not" <<< "$out" >/dev/null; then why="$why; /$not/ appeared"; fi
     if [ -n "$post" ] && ! eval "$post"; then why="$why; post-check failed: $post"; fi
+    if [[ " ${envs[*]} " != *" STUB_ABSENT=1 "* ]] && [ "$(ncalls image)" -gt 0 ]; then
+        present_runs=$((present_runs + 1))
+        [ "$(ncalls pull)" = 0 ] || why="$why; the image was present, yet run-* pulled"
+    fi
     if [ -z "$why" ]; then
         printf '  %-30s %s OK\n' "$name" "$want"
     else
@@ -352,8 +409,8 @@ case_ run-by-image-id          pass "^ARG=$GOOD_ID\$"                      <<< '
 envs=("${STUB[@]}" STUB_ID=not-an-id) args=(run-base) not='^ARG=run$'
 case_ run-refuses-non-id       fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
 # run-go mounts the launch dir under the DEV_USER of that same single inspect.
-# (Counts the IMAGE inspect: `docker context inspect` is another inspect.)
-envs=("${STUB[@]}") args=(run-go) post='[ "$(grep -cx "A=image" "$DLOG")" = 1 ]' not='docker\.sock'
+# (Counts IMAGE inspects: `docker context inspect` is another inspect, `image ls` is not one.)
+envs=("${STUB[@]}") args=(run-go) post='[ "$(verbs)" = "image:ls image:inspect run " ]' not='docker\.sock'
 case_ run-go-one-inspect       pass '^ARG=.*:/home/user/host_launchdir$'  <<< 'USER_UID=1000'
 envs=("${STUB[@]}") args=(help) post='[ ! -e "$DLOG" ]'
 case_ help-zero-docker-calls   pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
@@ -406,7 +463,7 @@ case_ delete-label-literal     pass ''                                    <<< 'U
 envs=("${STUB[@]}") args=(smoke-red 'IMAGE_NAME=x$$(touch pwned)')
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "S=x\$(touch pwned)" "$DLOG"'
 case_ smoke-red-args           pass ''                                    <<< 'USER_UID=1000'
-# podman-docker answers .Id as bare hex: accepted, and that id is what runs.
+# podman-docker answers .ID as bare hex: accepted, and that id is what runs.
 envs=("${STUB[@]}" STUB_ID="${GOOD_ID#sha256:}") args=(run-base)
 post='[ "$(tail -n 2 <<< "$out" | tr "\n" " ")" = "ARG=${GOOD_ID#sha256:} ARG=bash " ]'
 case_ run-bare-hex-id          pass "^ARG=${GOOD_ID#sha256:}\$"            <<< 'USER_UID=1000'
@@ -515,7 +572,7 @@ case_ notfwd-trusted-silent     pass '^ARG=bash$'                          <<< '
 # The nested opt-ins need this image's entry.sh/containers.conf/storage dir: an image
 # without the DEV_NESTED_OPTINS=1 marker (built before them) is refused, not silently
 # half-working. The socket opt-ins need nothing from the image.
-OLD='image .* has no DEV_NESTED_OPTINS=1 \(built before the nested opt-ins\); rebuild it \(make build-\*\) or pull a newer one'"$SEE"
+OLD='image .* has no DEV_NESTED_OPTINS=1 \(built before the nested opt-ins\); rebuild it \(make build-[a-z]+\) or update it: docker pull -- [^ ]+'"$SEE"
 for var in DOCKER_NESTED PODMAN_NESTED; do
     envs=("${STUB[@]}" STUB_NESTED= "$var=1") args=(run-dotnet) not='^ARG=run$'
     case_ "old-image-$var"          fail "^ERROR: $var=1: $OLD"           <<< 'USER_UID=1000'
@@ -609,6 +666,110 @@ case_ help-optin-junk           pass 'check-env[^ ]* +[^ ]* - Check'       <<< '
 envs=("${STUB[@]}" "${JUNK[@]}") args=(check-env) post='[ ! -e "$tmp/pwned" ]'
 case_ check-env-optin-junk      pass 'docker'                              <<< 'USER_UID=1000'
 
+# --- run-* pulls an ABSENT image (image ls -q prints nothing, rc 0), once, never a present one --
+# (The present-image half is the global invariant in case_: zero pulls in every case
+# without STUB_ABSENT.) A pull goes `docker pull -- REF`, its output and docker's own
+# error on stderr, BEFORE the secret dir exists (GITHUB_PAT exported in the pull
+# cases; the stub flags SECDIR-AT-PULL); then exactly one inspect, and run starts the
+# id it returned. Call order: image ls, [pull,] image inspect, run.
+ABSENT=(STUB_ABSENT=1)
+JREF="ghcr.io/example-owner/docker-ubuntu-java:$UBV"
+PULLED_ID="sha256:$(printf 'fedcba9876543210%.0s' 1 2 3 4)"
+# shellcheck disable=SC2034  # JDIG is read by the eval'd post check
+JDIG="ghcr.io/example-owner/docker-ubuntu-java@sha256:$(printf 'ab%.0s' $(seq 32))"
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULLED_ID="$PULLED_ID" STUB_DIGEST="$JDIG" GITHUB_PAT=x) args=(run-java) not='SECDIR-AT-PULL'
+post='[ "$(argv_of pull)" = "$(printf "pull\037--\037%s\037" "$JREF")" ] && [ "$(verbs)" = "image:ls pull image:inspect run " ] &&
+      [ "$(tail -n 2 <<< "$out" | tr "\n" " ")" = "ARG=$PULLED_ID ARG=bash " ] && grep -qxF "run: pulled $JDIG" <<< "$out"'
+case_ pull-absent-ok            pass "^run: $JREF is not local; pulling it\$" <<< 'USER_UID=1000'
+PF="^ERROR: docker pull $JREF failed \\(docker's error is above\\); build it locally: make build-java\$"
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1 GITHUB_PAT=x) args=(run-java) not='^ARG=run$|not published|SECDIR-AT-PULL'
+post='[ "$(verbs)" = "image:ls pull " ] && ! compgen -G "$tmp/rt/docker-ubuntu.*" >/dev/null &&
+      grep -q "linux/amd64 only" <<< "$out" && grep -q "docker logout ghcr\.io" <<< "$out" &&
+      grep -q "REGISTRY_OWNER=andriykalashnykov" <<< "$out"'
+case_ pull-absent-fails         fail "$PF"                                <<< 'USER_UID=1000'
+# The upstream owner itself gets no "use the upstream images" hint.
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1) args=(run-java REGISTRY_OWNER=andriykalashnykov) not='REGISTRY_OWNER=andriykalashnykov|^ARG=run$'
+case_ pull-fails-upstream-owner fail 'build it locally: make build-java$'  <<< 'USER_UID=1000'
+# A pull that "succeeds" but leaves nothing to inspect: the cannot-resolve error, one pull.
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_NOMARK=1) args=(run-java) not='^ARG=run$'
+post='[ "$(verbs)" = "image:ls pull image:inspect " ]'
+case_ pull-ok-still-absent      fail "^ERROR: cannot resolve image .*docker-ubuntu-java.* to an image id.*make build-java" <<< 'USER_UID=1000'
+# A pull whose own error is docker's (shown, not silenced); never guesses "not published".
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1 STUB_PULL_ERR='Error response from daemon: denied')
+args=(run-java) not='not published|^ARG=run$' post='grep -qE "$PF" <<< "$out"'
+case_ pull-error-shown          fail '^Error response from daemon: denied$'  <<< 'USER_UID=1000'
+# Daemon down: image ls fails, so absence is NOT proven: docker's error, one ERROR
+# line, no "is not local", no pull, no inspect, no run.
+DD='Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'
+envs=("${STUB[@]}" STUB_LS_RC=1 STUB_LS_ERR="$DD") args=(run-java) not='is not local|pulling|^ARG=run$'
+post='[ "$(verbs)" = "image:ls " ] && grep -qxF "$DD" <<< "$out"'
+case_ ls-daemon-down            fail "^ERROR: docker image ls failed \\(docker's error is above\\): is the Docker daemon running\\?\$" <<< 'USER_UID=1000'
+# podman-docker: a PRESENT image must not read as absent (podman rejects `println .Id`).
+envs=("${STUB[@]}" STUB_PODMAN=1 STUB_ID="${GOOD_ID#sha256:}") args=(run-base) not='is not local|pulling'
+post='[ "$(verbs)" = "image:ls image:inspect run " ] && [ "$(tail -n 2 <<< "$out" | tr "\n" " ")" = "ARG=${GOOD_ID#sha256:} ARG=bash " ]'
+case_ podman-present-no-pull    pass "^ARG=${GOOD_ID#sha256:}\$"          <<< 'USER_UID=1000'
+# ls says present, inspect then fails: the hard refusal, never a pull.
+envs=("${STUB[@]}" STUB_INSPECT_RC=1) args=(run-base) not='is not local|^ARG=run$'
+post='[ "$(verbs)" = "image:ls image:inspect " ]'
+case_ ls-present-inspect-fails  fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_ID=not-an-id) args=(run-base) not='^ARG=run$'
+post='[ "$(ncalls pull)" = 1 ]'
+case_ pull-then-non-id          fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
+envs=("${STUB[@]}" STUB_ID=not-an-id) args=(run-base) not='^ARG=run$' post='[ "$(ncalls pull)" = 0 ]'
+case_ present-non-id-no-pull    fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
+# go is not in PUBLISHED_IMAGES: no "use the upstream images" hint for it.
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1) args=(run-go) not='REGISTRY_OWNER=|^ARG=run$'
+case_ pull-fails-go-no-upstream fail "^ERROR: docker pull .*docker-ubuntu-go.* failed .*make build-go\$" <<< 'USER_UID=1000'
+# Every refusal that needs nothing from the image runs before the inspect: no image
+# call, no pull, with the image absent.
+NOIMG='[ "$(ncalls image)" = 0 ] && [ "$(ncalls pull)" = 0 ]'
+envs=("${STUB[@]}" "${ABSENT[@]}" DOCKER_SOCKET=yes) args=(run-base) post="$NOIMG"
+case_ prepull-optin-bad         fail "^ERROR: DOCKER_SOCKET: $OB"         <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}" DOCKER_SOCKET=1 DOCKER_NESTED=1) args=(run-base) post="$NOIMG"
+case_ prepull-dsock-dnested     fail '^ERROR: DOCKER_SOCKET=1 and DOCKER_NESTED=1' <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}" PODMAN_SOCKET=1 PODMAN_NESTED=1) args=(run-base) post="$NOIMG"
+case_ prepull-psock-pnested     fail '^ERROR: PODMAN_SOCKET=1 and PODMAN_NESTED=1' <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}" DOCKER_NESTED=1 DOCKERD_WAIT_SECONDS=abc) args=(run-base) post="$NOIMG"
+case_ prepull-dws-bad           fail "$DW"                                <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/regular") args=(run-base) post="$NOIMG"
+case_ prepull-dsock-regular     fail "^ERROR: DOCKER_SOCKET_PATH .*regular: $NS" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}" PODMAN_SOCKET=1 XDG_RUNTIME_DIR=) args=(run-base) post="$NOIMG"
+case_ prepull-psock-no-xdg      fail 'XDG_RUNTIME_DIR is empty'           <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}" DOCKER_SOCKET=1 STUB_SECOPTS='[]' STUB_INFO_RC=1) args=(run-base) post="$NOIMG"
+case_ prepull-docker-info-fails fail "$DI"                                <<< 'USER_UID=1000'
+# Pulled, but the published image lacks the nested marker: refused after the pull,
+# without the useless "pull a newer one" / "docker pull" advice.
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_NESTED= DOCKER_NESTED=1) args=(run-base) not='pull a newer one|docker pull --|^ARG=run$'
+post='[ "$(ncalls pull)" = 1 ]'
+case_ pulled-no-nested-marker   fail "^ERROR: DOCKER_NESTED=1: the published image .* has no DEV_NESTED_OPTINS=1; build it locally: make build-base$SEE" <<< 'USER_UID=1000'
+# A present image from an older base (no DEV_*): the exact pull command and build target.
+envs=("${STUB[@]}" STUB_NODEV=1) args=(run-base) not='^ARG=run$'
+case_ present-old-base          fail "^ERROR: cannot read DEV_UID/DEV_GID/DEV_USER from image .*: rebuild it \\(make build-base\\) or update it: docker pull -- ghcr\\.io/example-owner/docker-ubuntu-base:$UBV\$" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_NODEV=1) args=(run-base) not='^ARG=run$|docker pull --'
+case_ pulled-old-base           fail '^ERROR: cannot read DEV_UID/DEV_GID/DEV_USER from the published image .*; build it locally: make build-base$' <<< 'USER_UID=1000'
+# A hostile image name is ONE literal word after `--` in the pull, and runs nothing.
+# shellcheck disable=SC2034  # H_JIMG is read by the eval'd post check
+H_JIMG="a b'c\$(touch pwned)"
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1) args=(run-java "IMAGE_JAVA_NAME=a b'c\$\$(touch pwned)")
+post='[ ! -e "$tmp/pwned" ] && [ "$(argv_of pull)" = "$(printf "pull\037--\037%s\037" "$H_JIMG")" ]'
+case_ pull-hostile-name         fail 'build it locally: make build-java$'  <<< 'USER_UID=1000'
+# Pull progress (stdout of docker pull) goes to stderr: run-*'s stdout carries only
+# what the container prints (here the stub run's ARG= lines).
+n=$((n + 1)); rm -f "$DLOG" "$tmp/pulled"
+cp "$here/.env.example" "$tmp/.env.example"; printf 'USER_UID=1000\n' > "$tmp/.env"
+pso="$(cd "$tmp" && env -i PATH="$PATH" HOME="$HOME" "${STUB[@]}" "${ABSENT[@]}" make -s run-java 2>/dev/null)"; psrc=$?
+if [ "$psrc" -eq 0 ] && ! grep -q 'stub pull progress' <<< "$pso" && [ "$(ncalls pull)" = 1 ] && grep -qx 'ARG=bash' <<< "$pso"; then
+    printf '  %-30s %s OK\n' pull-progress-not-stdout pass
+else
+    printf '  %-30s WRONG: rc=%s pulls=%s stdout: %s\n' pull-progress-not-stdout "$psrc" "$(ncalls pull)" "$(head -3 <<< "$pso" | tr '\n' ' ')"
+    fails=$((fails + 1))
+fi
+# Parse and dry-run ask docker nothing, image absent or not.
+envs=("${STUB[@]}" "${ABSENT[@]}") args=(help) post='[ ! -e "$DLOG" ]'
+case_ pull-help-zero-calls      pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${ABSENT[@]}") args=(-n run-java) post='[ ! -e "$DLOG" ]'
+case_ pull-dry-run-zero-calls   pass 'docker pull --'                      <<< 'USER_UID=1000'
+
 # --- .env.example: check-env greps it for secrets and runs the loader over it -----
 for line in 'GITHUB_PAT=x' 'run-go: GITHUB_PAT = x' 'define USER_PWD' '  export  ROOT_PWD ?= x'; do
     example="$line" args=(check-env)
@@ -640,5 +801,13 @@ else
     fails=$((fails + 1))
 fi
 
+# The no-pull invariant must have looked at the present-image run cases, not at none.
+n=$((n + 1))
+if [ "$present_runs" -ge 50 ]; then
+    printf '  %-30s %s OK (%s cases inspected a present image)\n' present-image-never-pulled pass "$present_runs"
+else
+    printf '  %-30s WRONG: only %s cases inspected a present image (floor 50)\n' present-image-never-pulled "$present_runs"
+    fails=$((fails + 1))
+fi
 echo "CHECK-ENV-TEST: $((n - fails)) passed, $fails failed (of $n)"
 [ "$fails" -eq 0 ]

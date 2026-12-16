@@ -164,6 +164,12 @@ IMAGE      := docker-ubuntu-base
 IMAGE_JAVA := docker-ubuntu-java
 IMAGE_GO   := docker-ubuntu-go
 IMAGE_DOTNET := docker-ubuntu-dotnet
+# The images CI publishes (main.yml/build-images.yml; go is local-only by policy).
+# build-push-all is derived from it, and a failed run-* pull offers the upstream
+# namespace only for these. UPSTREAM_OWNER: the namespace this repo publishes to
+# (documented convention, the GitHub owner of AndriyKalashnykov/docker-ubuntu).
+PUBLISHED_IMAGES := base java dotnet
+UPSTREAM_OWNER   := andriykalashnykov
 
 IMAGE_NAME                   := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE):$(UBUNTU_VERSION)
 IMAGE_INLINE_CACHE_NAME      := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE)-cache:$(UBUNTU_VERSION)
@@ -284,9 +290,13 @@ RUN_CREDS += $(if $(GIT_USER_NAME),-e GIT_USER_NAME) \
 # say what the NEXT build would use. TRUST_CONTAINER is decided here, at make time
 # ($(filter 1,...)), never pasted raw into the shell. $(comma) keeps the Docker-
 # socket warning one $(if) argument.
-# The image is resolved ONCE, by one `docker image inspect` that returns its id and
-# its DEV_UID/DEV_GID/DEV_USER, and `docker run` starts that id (sha256:<hex>, or the
-# bare <hex> podman-docker returns): a tag re-pointed
+# Absence is decided POSITIVELY: `docker image ls -q -- REF` exits 0 and prints
+# nothing (a failed ls, e.g. the daemon down, is refused without a pull; an inspect
+# failure is never read as "absent": podman-docker fails `{{println .Id}}` with rc
+# 125 on a present image, hence `.ID`, which docker and podman both answer). Only then
+# is REF pulled. The image is then resolved ONCE, by one `docker image inspect` that
+# returns its id and its DEV_UID/DEV_GID/DEV_USER, and `docker run` starts that id
+# (sha256:<hex> from docker, bare <hex> from podman-docker): a tag re-pointed
 # between the inspect and the run (a concurrent build or pull) cannot hand the
 # container a uid/user read from a different image. $(2) (extra docker args) may use
 # the shell variables rt_user/rt_uid/rt_gid set here (run-go mounts under rt_user).
@@ -325,6 +335,10 @@ RUN_CREDS += $(if $(GIT_USER_NAME),-e GIT_USER_NAME) \
 comma := ,
 # Ends every opt-in refusal of run-image: where the fix for each one is written down.
 OPTIN_SEE := ; see README.md: Containers inside a dev container (Docker and podman) > Troubleshooting
+# In a run-* recipe: the image's short name (run-java -> java), for "make build-java",
+# and the active nested opt-ins, for the missing-marker refusal.
+_RUN_IMG = $(patsubst run-%,%,$@)
+_NESTED_ON = $(strip $(if $(call _opt_on,DOCKER_NESTED),DOCKER_NESTED=1) $(if $(call _opt_on,PODMAN_NESTED),PODMAN_NESTED=1))
 define run-image
 	@set -euo pipefail; \
 	$(if $(_OPT_BAD),echo "ERROR: $(_OPT_BAD): must be exactly 1 (on) or empty/0 (off)$(OPTIN_SEE)" >&2; exit 1;) \
@@ -342,19 +356,6 @@ define run-image
 		g="$$(stat -Lc %g -- "$$p" 2>/dev/null || true)"; \
 		if ! [[ "$$g" =~ ^[0-9]+$$ ]]; then printf 'ERROR: %s %q: cannot read its group$(OPTIN_SEE)\n' "$$v" "$$p" >&2; return 1; fi; \
 		printf '%s' "$$g"; }; \
-	meta="$$(docker image inspect -f '{{println .Id}}{{range .Config.Env}}{{println .}}{{end}}' $(call _shq,$(1)) 2>/dev/null || true)"; \
-	rt_id="$$(sed -n 1p <<< "$$meta")"; \
-	rt_uid="$$(sed -n '2,$$ {/^DEV_UID=/{s///p;q;}}' <<< "$$meta")"; rt_gid="$$(sed -n '2,$$ {/^DEV_GID=/{s///p;q;}}' <<< "$$meta")"; \
-	rt_user="$$(sed -n '2,$$ {/^DEV_USER=/{s///p;q;}}' <<< "$$meta")"; \
-	if ! [[ "$$rt_id" =~ ^(sha256:)?[0-9a-f]{64}$$ ]]; then \
-		echo "ERROR: cannot resolve image "$(call _shq,$(1))" to an image id (not built?); build it first" >&2; exit 1; fi; \
-	if ! [[ "$$rt_uid" =~ ^[0-9]+$$ && "$$rt_gid" =~ ^[0-9]+$$ && "$$rt_user" =~ ^[a-z_][a-z0-9_-]*$$ ]]; then \
-		echo "ERROR: cannot read DEV_UID/DEV_GID/DEV_USER from image "$(call _shq,$(1))" (built from an older base?); build it first" >&2; exit 1; fi; \
-	if [ "$$want_dn" = 1 ] || [ "$$want_pn" = 1 ]; then \
-		rt_nested="$$(sed -n '2,$$ {/^DEV_NESTED_OPTINS=/{s///p;q;}}' <<< "$$meta")"; \
-		if [ "$$rt_nested" != 1 ]; then \
-			echo "ERROR: $(strip $(if $(call _opt_on,DOCKER_NESTED),DOCKER_NESTED=1) $(if $(call _opt_on,PODMAN_NESTED),PODMAN_NESTED=1)): image "$(call _shq,$(1))" has no DEV_NESTED_OPTINS=1 (built before the nested opt-ins); rebuild it (make build-*) or pull a newer one$(OPTIN_SEE)" >&2; exit 1; fi; \
-	fi; \
 	trust=$(if $(filter 1,$(TRUST_CONTAINER)),1,0); o=(); \
 	if [ "$$want_ds" = 1 ] || [ "$$want_ps" = 1 ]; then \
 		if ! secopts="$$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" || [ -z "$$secopts" ]; then \
@@ -382,6 +383,40 @@ define run-image
 		fi; \
 		pgid="$$(sock_gid PODMAN_SOCKET_PATH "$$psp" ' (start it: systemctl --user enable --now podman.socket)')"; \
 		o+=(--group-add "$$pgid" -v "$$psp:/run/podman/podman.sock" -e CONTAINER_HOST=unix:///run/podman/podman.sock); \
+	fi; \
+	ref=$(call _shq,$(1)); pulled=0; \
+	fmt='{{println .ID}}{{range .Config.Env}}{{println .}}{{end}}{{range .RepoDigests}}{{printf "@digest %s\n" .}}{{end}}'; \
+	if ! ids="$$(docker image ls -q -- "$$ref")"; then \
+		echo "ERROR: docker image ls failed (docker's error is above): is the Docker daemon running?" >&2; exit 1; fi; \
+	if [ -z "$$ids" ]; then \
+		printf 'run: %s is not local; pulling it\n' "$$ref" >&2; \
+		if ! docker pull -- "$$ref" >&2; then \
+			echo "ERROR: docker pull $$ref failed (docker's error is above); build it locally: make build-$(_RUN_IMG)" >&2; \
+			echo "  hint: the images are linux/amd64 only" >&2; \
+			echo "  hint: a stale GHCR login can refuse public pulls: docker logout "$(call _shq,$(IMAGE_REGISTRY)) >&2; \
+			$(if $(and $(filter $(_RUN_IMG),$(PUBLISHED_IMAGES)),$(filter-out $(UPSTREAM_OWNER),$(REGISTRY_OWNER))),echo "  hint: or use the upstream images: make $@ REGISTRY_OWNER=$(UPSTREAM_OWNER)" >&2;) \
+			exit 1; fi; \
+		pulled=1; \
+	fi; \
+	meta="$$(docker image inspect -f "$$fmt" "$$ref" 2>/dev/null || true)"; \
+	rt_id="$$(sed -n 1p <<< "$$meta")"; \
+	rt_uid="$$(sed -n '2,$$ {/^DEV_UID=/{s///p;q;}}' <<< "$$meta")"; rt_gid="$$(sed -n '2,$$ {/^DEV_GID=/{s///p;q;}}' <<< "$$meta")"; \
+	rt_user="$$(sed -n '2,$$ {/^DEV_USER=/{s///p;q;}}' <<< "$$meta")"; \
+	if ! [[ "$$rt_id" =~ ^(sha256:)?[0-9a-f]{64}$$ ]]; then \
+		echo "ERROR: cannot resolve image $$ref to an image id; build it: make build-$(_RUN_IMG)" >&2; exit 1; fi; \
+	if [ "$$pulled" = 1 ]; then \
+		dg="$$(awk -v r="$${ref%:*}@" 'index($$0, "@digest " r) == 1 { print substr($$0, 9); exit }' <<< "$$meta")"; \
+		printf 'run: pulled %s\n' "$${dg:-$$rt_id (no registry digest reported)}" >&2; fi; \
+	if ! [[ "$$rt_uid" =~ ^[0-9]+$$ && "$$rt_gid" =~ ^[0-9]+$$ && "$$rt_user" =~ ^[a-z_][a-z0-9_-]*$$ ]]; then \
+		if [ "$$pulled" = 1 ]; then echo "ERROR: cannot read DEV_UID/DEV_GID/DEV_USER from the published image $$ref; build it locally: make build-$(_RUN_IMG)" >&2; \
+		else echo "ERROR: cannot read DEV_UID/DEV_GID/DEV_USER from image $$ref (built from an older base?): rebuild it (make build-$(_RUN_IMG)) or update it: docker pull -- $$ref" >&2; fi; \
+		exit 1; fi; \
+	if [ "$$want_dn" = 1 ] || [ "$$want_pn" = 1 ]; then \
+		rt_nested="$$(sed -n '2,$$ {/^DEV_NESTED_OPTINS=/{s///p;q;}}' <<< "$$meta")"; \
+		if [ "$$rt_nested" != 1 ]; then \
+			if [ "$$pulled" = 1 ]; then echo "ERROR: $(_NESTED_ON): the published image $$ref has no DEV_NESTED_OPTINS=1; build it locally: make build-$(_RUN_IMG)$(OPTIN_SEE)" >&2; \
+			else echo "ERROR: $(_NESTED_ON): image $$ref has no DEV_NESTED_OPTINS=1 (built before the nested opt-ins); rebuild it (make build-$(_RUN_IMG)) or update it: docker pull -- $$ref$(OPTIN_SEE)" >&2; fi; \
+			exit 1; fi; \
 	fi; \
 	if [ "$$want_dn" = 1 ]; then o+=(--privileged --init -v /var/lib/docker -e DOCKER_NESTED=1); \
 		if [ -n "$$dws" ]; then o+=(-e "DOCKERD_WAIT_SECONDS=$$dws"); fi; fi; \
@@ -674,7 +709,7 @@ check-local-push:
 		exit 1; }
 
 #build-push-all: @ Build and push the publishable images (base + java + dotnet; go is local-only)
-build-push-all: check-env build-base-inline-cache build-base push-base build-java-inline-cache build-java push-java build-dotnet-inline-cache build-dotnet push-dotnet
+build-push-all: check-env $(foreach i,$(PUBLISHED_IMAGES),build-$(i)-inline-cache build-$(i) push-$(i))
 
 #cleanup: @ Cleanup docker images, containers, volumes, networks, build cache
 cleanup: delete-go delete-dotnet delete-java delete-base

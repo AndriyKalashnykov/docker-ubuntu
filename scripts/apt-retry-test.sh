@@ -21,6 +21,8 @@
 #   heals-*        index healed after 1 attempt: rc 0, exactly one retry line
 #   never          never healed, 3 attempts: rc 100, two retry lines (1s, 2s), the
 #                  exact final message, 3 attempts made
+#   never-last-rc  never healed, 2 attempts, the step ending `|| (exit 42)`: rc 42,
+#                  the last attempt's own status (not a fixed 100)
 #   healthy        rc 0, one attempt, no apt-retry line, apt output still printed
 #   deb-heals      .deb 404 healed after 1 attempt: rc 0, one retry
 #   deterministic  `install nosuchpkg` on a healthy mirror: fails on attempt 1 with
@@ -177,6 +179,11 @@ loop() {
   printf '%s' '. /usr/local/lib/docker-ubuntu/apt-retry.sh && until { apt-get update && apt-get install -y --no-install-recommends '"$1"'; } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done && apt_retry_done'
 }
 
+# loopb BODY: the same loop shape around an arbitrary step BODY.
+loopb() {
+  printf '%s' '. /usr/local/lib/docker-ubuntu/apt-retry.sh && until { '"$1"'; } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done && apt_retry_done'
+}
+
 # run SHELLFORM CMD [ENV=VAL...]: run CMD in the image against the mirror; sets RC, OUT.
 run() {
   local shellform=$1 cmd=$2
@@ -236,6 +243,12 @@ check never '[ "$RC" = 100 ]' '[ "$(attempts)" = 3 ]' \
   'has "apt-retry: attempt 1/3 failed; retrying in 1s"' 'has "apt-retry: attempt 2/3 failed; retrying in 2s"' \
   '! has "attempt 3/3 failed; retrying"' '[ "$(grep -cxF -- "$FINAL" <<<"$OUT" || true)" = 1 ]' \
   '[ "$(count "Mirror sync in progress?")" -ge 3 ]'
+
+serve index 999
+run 'bash -o pipefail -c' "$(loopb 'apt-get update || (exit 42)')" APT_RETRY_ATTEMPTS=2 APT_RETRY_BASE_DELAY=1
+stop
+check never-last-rc '[ "$RC" = 42 ]' '[ "$(attempts)" = 2 ]' 'has "apt-retry: attempt 1/2 failed; retrying in 1s"' \
+  'has "apt-retry: apt-get failed on all 2 attempts"' '[ "$(count "Mirror sync in progress?")" -ge 2 ]'
 
 serve ok 0
 run 'bash -o pipefail -c' "$(loop foo) && echo DONE"

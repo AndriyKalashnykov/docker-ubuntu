@@ -14,13 +14,13 @@ All workflows go through the Makefile (`make help` lists every target):
 ```bash
 make check-env        # Verify docker is installed; .env/.env.example must parse as .env data and set no secret
 make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts
-make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see) + docker-pull-retry-test (stub-docker fixtures of the lint-image pull retry) + check-apt-retry (every RUN that runs apt/aptitude/add-apt-repository, `sudo`, option values and absolute paths included, or get.docker.com sources base/build/apt-retry.sh and runs the step inside its loop; an exec-form apt RUN fails; also `--no-install-recommends`, the apt-lists `rm`, and `-o pipefail` for a piped RUN; prints `checked N apt RUN(s) of M RUN(s)`, fails closed on 0) + check-apt-retry-test (fixture tests incl. the real tree reverted)
+make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see) + docker-pull-retry-test (stub-docker fixtures of the lint-image pull retry) + check-apt-retry (every apt or get.docker.com RUN runs inside the apt-retry loop; its rules and the forms it cannot see: "apt-retry" under Cross-cutting build mechanics) + check-apt-retry-test (fixture tests incl. the real tree reverted)
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
 make smoke-base|smoke-java|smoke-go|smoke-dotnet  # build the image, run every mise tool in it, assert its pinned version
 make smoke-image IMG=... MANIFESTS="..."  # same check on an already-built image (no build; CI uses this)
 make smoke-red        # RED-prove the smoke check on throwaway broken images (needs base+java+dotnet built; local only: CI does not run it)
-make apt-retry-test   # behaviour-test base/build/apt-retry.sh against a fake signed mirror (mid-publish index, .deb 404, never-heals, healthy, deterministic error) under bash -o pipefail, bash -c and sh, in the image base/Dockerfile's FROM resolves to (local only: CI does not run it; needs docker --network host, python3, gpg, dpkg-deb)
+make apt-retry-test   # behaviour-test base/build/apt-retry.sh against a fake signed mirror (mid-publish index, .deb 404, never-heals incl. the last attempt's own exit status, healthy, deterministic error) under bash -o pipefail, bash -c and sh, in the image base/Dockerfile's FROM resolves to (local only: CI does not run it; needs docker --network host, python3, gpg, dpkg-deb)
 make ci               # Local CI: lint + actionlint + renovate-validate + smoke-base/java/go/dotnet
 make login            # Log in to GHCR (needs GITHUB_PAT with write:packages, shell env)
 make build-base       # Build base; build-java/build-go/build-dotnet depend on this
@@ -440,9 +440,11 @@ arbitrary uid still runs the command.
   status) and is printed after every attempt. Only a log with `Failed to fetch`,
   `Hash Sum mismatch`, `Mirror sync in progress` or `unexpected size` is retried
   (`APT_RETRY_ATTEMPTS`, default 4; `APT_RETRY_BASE_DELAY`, default 30 s, doubling:
-  sleeps 30/60/120 = 210 s per RUN); anything else fails at once; exhaustion exits 100 with
-  "re-run later". Shell defaults only (no ARG/ENV), so a build cannot change them
-  without editing the RUN. `Acquire::Retries` and `Acquire::By-Hash force` were
+  sleeps 30/60/120 = 210 s per RUN); anything else fails at once; both stops exit
+  with the last attempt's own status (apt's 100, curl's, sh's), exhaustion with
+  "re-run later". They are constants for the image build, not tunables: no build
+  ARG or ENV sets them (do not add one); only `scripts/apt-retry-test.sh`
+  overrides them, through the container environment. `Acquire::Retries` and `Acquire::By-Hash force` were
   measured NOT to recover from the CI failure (stale by-path index after a by-hash
   404), and a snapshot pin was rejected: do not add them back. A 404 from ONE bad
   backend (security.ubuntu.com 91.189.91.83, 2026-12-16) is retried only because
@@ -452,11 +454,28 @@ arbitrary uid still runs the command.
   210 s = 14 min of sleep; the build job's `timeout-minutes: 60` covers it (longest
   measured green job 21m48s). The get.docker.com download also has curl's own
   `--retry 3 --retry-all-errors` (a curl error has no mirror pattern, so the loop
-  would not retry it). `check-apt-retry` also requires, per apt RUN: the exec form
-  refused (no shell to wrap); `--no-install-recommends` on every `apt-get`/`apt
-  install` and `rm -rf /var/lib/apt/lists/*` after the loop of a RUN that updates
-  the lists (hadolint's DL3015/DL3009 do not fire behind `sudo`); and a piped RUN
-  under a same-stage `SHELL` with `-o pipefail` (an inherited SHELL counts as none).
+  would not retry it). A retry re-runs the whole get.docker.com script; it warns
+  and sleeps 20 s only when `docker` already exists, which a fetch-failed attempt
+  does not leave behind (see the base Dockerfile comment).
+  `check-apt-retry` (in `make lint`) is the one place these rules are enforced. It
+  sees a RUN as an apt step when it runs `apt`/`apt-get`/`aptitude` with
+  update, install, reinstall, upgrade, dist-upgrade, full-upgrade, safe-upgrade,
+  dselect-upgrade, build-dep or source (option words and values before the verb,
+  an absolute path, `sudo`, inside a quoted `bash -c '…'`, the verb ended by any
+  non-word character: `update>/dev/null`, `update&&…`), `add-apt-repository`, or
+  names get.docker.com in any case. Per such RUN it requires: the helper sourced
+  before exactly one loop, the step inside it and none outside, `apt_retry_done`
+  after it; the exec form refused (no shell to wrap); `--no-install-recommends` on
+  every `apt-get`/`apt install` and `rm -rf /var/lib/apt/lists/*` after the loop
+  of a RUN that updates the lists (hadolint's DL3015/DL3009 do not fire behind
+  `sudo`); a piped RUN under a same-stage `SHELL` with `-o pipefail` (an inherited
+  SHELL counts as none); base COPYs the helper from a source that exists. It
+  prints `checked N apt RUN(s) of M RUN(s)` and fails closed on 0. It does NOT
+  see: apt run from a script file (`RUN ./install.sh`, a COPY'd installer), a
+  variable or command substitution holding the command (`RUN $APT update`), an
+  alias or a function, a command word split by quotes (`apt-g'et'`), or apt run
+  by another program (a Makefile, a maintainer script); a RUN heredoc and a
+  `# escape=` directive are refused (exit 2), not parsed.
 - **Reproducible caching**: pinned tools make builds reproducible, so the old `random.org`
   cache-busting `ADD`s were removed; `build-*-inline-cache` targets push a `-cache` tag.
 - **No build leftovers in a layer**: every `mise install` RUN (base, java, go,

@@ -14,10 +14,14 @@
 #
 # The step's output goes to $APT_RETRY_LOG (a file, not `| tee`: a SHELL without
 # pipefail would lose apt's exit status) and is printed after every attempt.
-# Tunables, read when a retry is decided (shell defaults only, no ARG/ENV):
+# Constants for the image build (no build ARG or ENV sets them, on purpose; only
+# scripts/apt-retry-test.sh overrides them, through the environment), read when a
+# retry is decided:
 #   APT_RETRY_ATTEMPTS   total attempts           (default 4)
 #   APT_RETRY_BASE_DELAY first wait in seconds; doubles per retry (default 30:
 #                        30, 60, 120 = 210 s of waiting at most per RUN)
+# Exit status: the last attempt's own (apt's 100, curl's, sh's), on the
+# no-transient-error stop and when every attempt failed; 2 on a bad setting.
 # POSIX sh: a RUN may run under /bin/sh, bash, or bash -o pipefail.
 
 APT_RETRY_N=0
@@ -55,7 +59,7 @@ apt_retry_wait() {
     printf 'apt-retry: apt-get failed on all %s attempts; if the errors above say "Mirror sync in progress?", "Hash Sum mismatch" or "404  Not Found", the Ubuntu archive is mid-publish: re-run later. Any other error is not transient.\n' \
       "$_ar_max" >&2
     rm -f "$APT_RETRY_LOG"
-    exit 100
+    exit "$_ar_rc"
   fi
   _ar_d=$((_ar_base * (1 << (APT_RETRY_N - 1))))
   printf 'apt-retry: attempt %s/%s failed; retrying in %ss\n' "$APT_RETRY_N" "$_ar_max" "$_ar_d" >&2

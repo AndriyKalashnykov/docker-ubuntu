@@ -88,6 +88,12 @@ RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
 # (measured: exit 6, DNS) leaves the log empty, and only curl's own error names it.
 # --retry 3 --retry-all-errors: curl retries the script download itself (any
 # failure, 1/2/4 s back-off) before the loop sees it; base's curl 8.18.0 has the flag.
+# A retry re-runs the whole script (read at get.docker.com commit 8ad27bd): it
+# rewrites docker.list and the key and re-runs apt-get install, so a re-run is
+# idempotent; it warns and sleeps 20 s only when `docker` already exists
+# (do_install's command_exists check). The apt layer above installs no docker
+# command (simulated: 410 packages, no docker* or podman-docker), and apt fetches
+# every .deb before dpkg runs, so an attempt that failed on a fetch leaves none.
 RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
     && until { curl -fsSL --show-error --retry 3 --retry-all-errors https://get.docker.com/ | sudo sh; } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
     && apt_retry_done \

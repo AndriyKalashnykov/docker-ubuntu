@@ -208,6 +208,44 @@ RUN '"$SRC"' && until { sudo add-apt-repository -y ppa:x/y; } '"$LOOPEND"' && ap
 RUN '"$SRC"' && until { sudo apt-get dist-upgrade -y; } '"$LOOPEND"' && apt_retry_done'
 expect forms-wrapped 0 'checked 3 apt RUN(s) of 3 RUN(s)' "$TMP/forms-wrapped/Dockerfile"
 
+# Each form the gate once let through, ALONE in a Dockerfile whose line 3 is a valid
+# looped RUN (a file with only the bypass fails on "checked 0" and hides it): the
+# bypass RUN on line 4 must be reported, and the file must count 2 apt RUNs.
+GOODRUN="RUN $SRC && until { sudo apt-get update; } $LOOPEND && apt_retry_done && sudo rm -rf /var/lib/apt/lists/*"
+i=0
+while IFS= read -r form; do
+  [ -n "$form" ] || continue
+  i=$((i + 1))
+  fx "bypass$i" "ARG BASE_IMAGE
+FROM \${BASE_IMAGE}:26.04
+$GOODRUN
+RUN $form"
+  F="$TMP/bypass$i/Dockerfile"
+  expect_all "bypass-next-to-a-valid-loop: RUN $form" 1 "$F" \
+    "$F:4: apt/get.docker.com RUN without exactly one" 'checked 2 apt RUN(s) of 2 RUN(s)'
+done <<'FORMS'
+bash -c 'apt-get update'
+bash -c "sudo apt-get update"
+apt-get update>/dev/null
+apt-get update&&true
+sudo apt-get build-dep -y x
+sudo apt-get reinstall -y x
+sudo apt-get dselect-upgrade -y
+apt-get source x
+sudo add-apt-repository'ppa:x/y'
+curl -fsSL https://GET.DOCKER.COM/ -o /tmp/g.sh && sudo sh /tmp/g.sh
+FORMS
+[ "$i" = 10 ] || { echo "check-apt-retry-test: ERROR: ran $i bypass fixtures, want 10" >&2; exit 2; }
+
+# The same new forms wrapped pass (the wider terminator, the new verbs and the
+# case-folded host do not break a correct loop).
+fx newforms-wrapped 'ARG BASE_IMAGE
+FROM ${BASE_IMAGE}:26.04
+RUN '"$SRC"' && until { bash -c '"'"'sudo apt-get update>/dev/null'"'"'; } '"$LOOPEND"' && apt_retry_done && sudo rm -rf /var/lib/apt/lists/*
+RUN '"$SRC"' && until { sudo apt-get build-dep -y x&&sudo apt-get reinstall -y x; } '"$LOOPEND"' && apt_retry_done
+RUN '"$SRC"' && until { curl -fsSL https://GET.DOCKER.COM/ -o /tmp/g.sh && sudo sh /tmp/g.sh; } '"$LOOPEND"' && apt_retry_done && sudo rm -rf /var/lib/apt/lists/*'
+expect newforms-wrapped 0 'checked 3 apt RUN(s) of 3 RUN(s)' "$TMP/newforms-wrapped/Dockerfile"
+
 # --no-install-recommends per install command; rm of the lists after an update.
 fx hygiene 'ARG BASE_IMAGE
 FROM ${BASE_IMAGE}:26.04

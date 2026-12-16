@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Every Dockerfile RUN that runs apt (apt-get/apt/aptitude update|install|upgrade|
-# dist-upgrade|full-upgrade|safe-upgrade, option words and values before the verb,
-# an absolute path, sudo forms included: hadolint does not see apt-get behind sudo),
-# add-apt-repository (it runs apt update) or the get.docker.com script must go
-# through base/build/apt-retry.sh:
+# Every Dockerfile RUN that runs apt (apt-get/apt/aptitude update|install|reinstall|
+# upgrade|dist-upgrade|full-upgrade|safe-upgrade|dselect-upgrade|build-dep|source,
+# option words and values before the verb, an absolute path, sudo forms included:
+# hadolint does not see apt-get behind sudo; inside a quoted `bash -c '…'` too, and
+# with the verb ended by any non-word character: `update>/dev/null`, `update&&…`),
+# add-apt-repository (it runs apt update) or the get.docker.com script (any case)
+# must go through base/build/apt-retry.sh:
 #   RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
 #       && until { <apt or get.docker.com step>; } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
 #       && apt_retry_done ...
@@ -25,9 +27,13 @@
 # A Dockerfile whose FROM does not use ${BASE_IMAGE} (base itself) must also COPY
 # the helper to /usr/local/lib/docker-ubuntu/apt-retry.sh before its first such RUN,
 # from a source that exists in its build context.
-# NOT seen (stated, not solved): apt reached through a variable, an alias, a
-# function or a script file (`RUN ./install.sh`); a RUN heredoc and a `# escape=`
-# directive are REFUSED (exit 2) rather than parsed.
+# NOT seen (stated, not solved): apt reached through a script file
+# (`RUN ./install.sh`, a COPY'd installer), a variable or command substitution
+# holding the command (`RUN $APT update`, `RUN "$(echo apt-get)" update`), an
+# alias or a function, a word split by quotes (`apt-g'et' update`) or by a
+# continuation inside the word, or apt run by another program (a Makefile, a
+# package's maintainer script). A RUN heredoc and a `# escape=` directive are
+# REFUSED (exit 2) rather than parsed.
 # Usage: scripts/check-apt-retry.sh [DOCKERFILE...]
 #   default: every tracked or untracked-not-ignored *Dockerfile (git ls-files).
 # Exit: 0 pass, 1 a RUN is unprotected or nothing was checked, 2 usage/parse error.
@@ -50,15 +56,17 @@ fi
 # An apt command word: not preceded by a word char, `.` or `-` (so `add-apt-…` and
 # `foo.apt` are not), `/` allowed (`/usr/bin/apt-get`); then any option words and
 # option VALUES (`-o Dpkg::Options::=--force-confold`), none containing ; & | ( ) { },
-# then the verb.
+# then the verb, ended by any character that cannot continue a command word (a quote,
+# a redirection, an operator, a space) or the end of the text.
 APTW='(^|[^A-Za-z0-9_.-])(apt|apt-get|aptitude)([[:space:]]+[^[:space:];&|(){}]+)*[[:space:]]+'
-APTEND='([[:space:]]|;|\)|\}|$)'
-APT="${APTW}(update|install|upgrade|dist-upgrade|full-upgrade|safe-upgrade)${APTEND}"
+APTEND='([^A-Za-z0-9_-]|$)'
+APT="${APTW}(update|install|reinstall|upgrade|dist-upgrade|full-upgrade|safe-upgrade|dselect-upgrade|build-dep|source)${APTEND}"
 APTUPD="${APTW}update${APTEND}"
-ADDAPT='(^|[^A-Za-z0-9_.-])add-apt-repository([[:space:]]|;|$)'
+ADDAPT="(^|[^A-Za-z0-9_.-])add-apt-repository${APTEND}"
+# matched against the LOWERCASED text (is_gd): a URL host is case-insensitive.
 DOCKERSH='get\.docker\.com'
 # apt-get/apt install (DL3015's scope), checked per command segment.
-APTINST='(^|[^A-Za-z0-9_.-])(apt|apt-get)([[:space:]]+[^[:space:];&|(){}]+)*[[:space:]]+install([[:space:]]|$)'
+APTINST='(^|[^A-Za-z0-9_.-])(apt|apt-get)([[:space:]]+[^[:space:];&|(){}]+)*[[:space:]]+install([^A-Za-z0-9_-]|$)'
 RMLISTS='(^|[;&|[:space:]])rm[[:space:]]+(-[A-Za-z]+[[:space:]]+)*[^;&|]*/var/lib/apt/lists/\*'
 PIPE='(^|[^|])\|([^|]|$)'
 PIPEFAIL='"-[A-Za-z]*o"[[:space:]]*,[[:space:]]*"pipefail"'
@@ -86,7 +94,9 @@ logical() {
 nfiles=0 nrun=0 nchecked=0 nbad=0
 report() { echo "  $1"; nbad=$((nbad + 1)); }
 # is_apt TEXT: TEXT runs apt, add-apt-repository or get.docker.com.
-is_apt() { [[ $1 =~ $APT || $1 =~ $ADDAPT || $1 =~ $DOCKERSH ]]; }
+is_apt() { [[ $1 =~ $APT || $1 =~ $ADDAPT ]] || is_gd "$1"; }
+# is_gd TEXT: TEXT names get.docker.com, in any case.
+is_gd() { local l="${1,,}"; [[ $l =~ $DOCKERSH ]]; }
 # segments TEXT: one shell command per line (split on && || ; | { } ( ) and newlines).
 segments() {
   local t=$1
@@ -148,7 +158,7 @@ for f in "${files[@]}"; do
           report "$f:$ln: apt/get.docker.com RUN with a pipe, but no SHELL [\"…\", \"-o\", \"pipefail\", …] earlier in this stage (a failed left side would be lost)"
         fi
         while IFS= read -r seg; do
-          if [[ $seg =~ $APTINST ]] && ! [[ $seg =~ (^|[[:space:]])--no-install-recommends([[:space:]]|$) ]]; then
+          if [[ $seg =~ $APTINST ]] && ! [[ $seg =~ (^|[[:space:]])--no-install-recommends([^A-Za-z0-9_-]|$) ]]; then
             report "$f:$ln: apt install without --no-install-recommends (DL3015; hadolint does not see it behind sudo)"
           fi
         done < <(segments "$text")
@@ -174,7 +184,7 @@ for f in "${files[@]}"; do
         if ! [[ $after =~ (^|[;&|[:space:]])apt_retry_done([[:space:];&|]|$) ]]; then
           report "$f:$ln: no apt_retry_done after the loop (the successful attempt's output is never printed)"
         fi
-        if [[ $body =~ $APTUPD || $body =~ $ADDAPT || $body =~ $DOCKERSH ]] && ! [[ $after =~ $RMLISTS ]]; then
+        if { [[ $body =~ $APTUPD || $body =~ $ADDAPT ]] || is_gd "$body"; } && ! [[ $after =~ $RMLISTS ]]; then
           report "$f:$ln: the RUN updates the apt lists but does not rm -rf /var/lib/apt/lists/* after the loop (DL3009)"
         fi ;;
     esac

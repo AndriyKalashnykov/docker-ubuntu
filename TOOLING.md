@@ -27,6 +27,7 @@ reproducible and dependency bumps are automated. There is one rule:
 | .NET SDK installer | mise's core dotnet backend fetches the current `dotnet-install` script from dot.net at build time; the SDK VERSIONS are pinned, but the script is not, and the SDK tarball is checked by TLS only (no checksum) | `dotnet/.mise.toml` (versions) | versions: Renovate; script: — |
 | Lint tools (hadolint, actionlint, renovate validator) | pinned container images (tag@digest, run with `--network none`); not mise, because the `.mise.toml` files are image manifests installed INTO the images | `Makefile` (`*_VERSION`) | Renovate (`# renovate:`, tag + digest) |
 | Trivy CLI used in CI | trivy-action `version:` | `main.yml` (`TRIVY_CLI_VERSION`, passed to `build-images.yml` as an input) | Renovate (`customManagers:githubActionsVersions`, 7-day hold) |
+| SBOM generator used in CI | BuildKit `--attest type=sbom,generator=` | `build-images.yml` job `env:` (`SBOM_GENERATOR`, tag@digest) | Renovate (workflow tag@digest regex manager, 7-day hold, no automerge) |
 
 ## Why mise for "everything possible"
 

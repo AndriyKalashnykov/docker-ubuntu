@@ -18,7 +18,7 @@ pinned version; a missing, wrong-version or unmapped tool fails the check),
 Trivy-scanned (filesystem + image OS packages, plus an all-severity secret scan of
 the whole repo and of every image; language packages inside images, e.g. the .NET
 SDK's own NuGet deps, are not gated), cosign keyless-signed (each published image
-also gets an SPDX SBOM workflow artifact), and published to GHCR through a
+holds an SPDX SBOM in its image index), and published to GHCR through a
 Renovate-managed GitHub Actions pipeline.
 
 **Contents:** [Image hierarchy](#image-hierarchy) ·
@@ -54,8 +54,9 @@ All CLI tools are managed by **[mise](https://mise.jdx.dev)** and pinned in
 per-image `.mise.toml` files (`base/.mise.toml`, `java/.mise.toml`,
 `go/.mise.toml`, `dotnet/.mise.toml`); the base OS (tag + digest) and mise itself are pinned via
 Dockerfile `ARG`s, the host-side lint images (hadolint, actionlint, renovate) as
-tag@digest in the Makefile, and the CI Trivy CLI as `TRIVY_CLI_VERSION` in
-`main.yml`. Everything is kept current automatically by Renovate.
+tag@digest in the Makefile, the CI Trivy CLI as `TRIVY_CLI_VERSION` in
+`main.yml`, and the CI SBOM generator as `SBOM_GENERATOR` (tag@digest) in
+`build-images.yml`. Everything is kept current automatically by Renovate.
 The full strategy and the list of what is/ isn't mise-managed is documented in
 **[TOOLING.md](./TOOLING.md)**.
 
@@ -525,17 +526,17 @@ marked in the table; [`.env.example`](.env.example) documents the runtime ones.
   secret scan must find) → build base + java → offline smoke test → Trivy image
   scans (OS-package CVEs, CRITICAL/HIGH; then secrets in the layers and the image
   config, all severities) → push (`:26.04` + `:latest` + `:sha-…`) → cosign keyless
-  signing by digest → SBOM artifacts (base, java) → dotnet: when its inputs changed,
+  signing by digest → SBOM check (base, java) → dotnet: when its inputs changed,
   `make check-dotnet-support MODE=--pr` (a new GA line only warns; an index outage
   stops only dotnet/go, never the base/java publish) → build → smoke → Trivy scans →
-  push → sign → SBOM artifact → build, smoke-test and secret-scan go. Push, sign
-  and SBOM run only on a publish run in this repository
+  push → sign → SBOM check → build, smoke-test and secret-scan go. Push, sign
+  and the SBOM check run only on a publish run in this repository
   (`AndriyKalashnykov/docker-ubuntu`). `ci-pass` is the single required status check.
   The **go** image is built and smoke-tested in CI but never published (local-only
   by policy). dotnet and go run after the base/java publish, so a dotnet- or
-  go-only failure cannot block it. Each SBOM is a workflow artifact
-  (`sbom-base.spdx.json`, `sbom-java.spdx.json`, `sbom-dotnet.spdx.json`) kept 90
-  days on the publishing run.
+  go-only failure cannot block it. Each published image's index holds its SPDX SBOM
+  (a BuildKit attestation), covered by the image's cosign signature; images
+  published before the SBOM moved into the index have none.
 - **.NET support lines** ([`dotnet-support.yml`](./.github/workflows/dotnet-support.yml))
   — weekly cron + `workflow_dispatch`: `make check-dotnet-support` (strict). Red
   means a line must be added to or dropped from `dotnet/.mise.toml`.
@@ -544,7 +545,8 @@ marked in the table; [`.env.example`](.env.example) documents the runtime ones.
 
 Dependency updates are handled by **Renovate** (`renovate.json`): the Ubuntu base
 tag (+ pinned digest), GitHub Action SHAs, the mise `ARG`, every mise-pinned tool,
-the Makefile lint images (tag + digest) and the CI Trivy CLI (`TRIVY_CLI_VERSION`).
+the Makefile lint images (tag + digest), the CI Trivy CLI (`TRIVY_CLI_VERSION`)
+and the CI SBOM generator (`SBOM_GENERATOR`, tag + digest; merged by hand).
 The .NET SDK lines in `dotnet/.mise.toml` are a TOML array the mise manager cannot
 track (unsupported-datasource), so each line carries
 `# renovate: datasource=dotnet-version depName=dotnet-sdk`, read by a regex custom
@@ -567,6 +569,15 @@ cosign verify ghcr.io/andriykalashnykov/docker-ubuntu-base:26.04 \
 Keep `--certificate-github-workflow-repository`: the signing identity is the
 reusable `build-images.yml`, which any public repository can call, and this flag is
 what proves the signature came from a run in this repository.
+
+To read an image's SBOM, verify it as above (here `docker-ubuntu-java:26.04`), take
+the digest it verified (`.[0].critical.image."docker-manifest-digest"` in its JSON
+output) and read the SBOM by that digest, never by tag:
+
+```bash
+docker buildx imagetools inspect ghcr.io/andriykalashnykov/docker-ubuntu-java@sha256:<verified digest> \
+  --format '{{ json .SBOM.SPDX }}' > sbom.spdx.json
+```
 
 Images signed before the build moved into `build-images.yml` carry the `main.yml`
 identity; verify those with the same command and this regexp instead:

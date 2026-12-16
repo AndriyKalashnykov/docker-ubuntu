@@ -475,6 +475,80 @@ else
   lf="$lf volumes-from-setup-failed"
 fi
 legv volumes-from-home "$lf"
+
+# --- Containers inside the dev container (make run-* opt-ins), offline. Same flags
+# as the run-image recipe in the Makefile (keep the two in step).
+# The nested engines must RUN a container, not just answer `info`: each nested leg
+# feeds scripts/smoke-nested-in-image.sh (bash -s MODE; -i is load-bearing) into the
+# dev container, which runs the image's static yq as a container (docker: a FROM
+# scratch image built by the nested dockerd; podman: --rootfs) and prints KEY=value
+# verdicts on stdout. Timings are printed for the record.
+nested_in="$(dirname "$0")/smoke-nested-in-image.sh"
+# (n1) DOCKER_NESTED=1: --privileged --init and /var/lib/docker on an anonymous volume
+# (--rm removes it and everything the nested dockerd stored); entry.sh starts
+# dockerd. stdout must be exactly the verdicts (nothing else may write there), stderr
+# carries the success line. DOCKERD_WAIT_SECONDS=08 (bash would read it as bad octal)
+# must be reported and replaced by the default, not kill start-dockerd.sh. Needs
+# --privileged on the host running the smoke (GitHub's hosted runners allow it).
+lf=""; t0=$SECONDS
+o="$(dr --rm -i --network none --privileged --init -v /var/lib/docker -e DOCKER_NESTED=1 -e DOCKERD_WAIT_SECONDS=08 \
+  "${RTMNT[@]}" "$img_id" bash -s docker < "$nested_in" 2>"$work/dn-stderr")" || true
+t_dn=$((SECONDS - t0))
+[ "$o" = "$(printf 'YQ=static\nDINFO=ok\nBUILD=ok\nRUN=ok')" ] \
+  || lf="$lf docker-nested:[$(tr '\n' ' ' <<< "${o:0:160}")|$(tail -n 3 "$work/dn-stderr" | tr '\n' ' ' | head -c 200)]"
+grep -q '^docker-nested: dockerd is running inside this container' "$work/dn-stderr" || lf="$lf docker-nested-no-success-line"
+grep -q '^docker-nested: DOCKERD_WAIT_SECONDS 08 is not 0-9999' "$work/dn-stderr" || lf="$lf docker-nested-no-wait-fallback-line"
+legv docker-nested "$lf"
+# (n2) DOCKER_NESTED=1 WITHOUT --privileged: dockerd cannot start and exits; the wait
+# stops as soon as it is gone (not after DOCKERD_WAIT_SECONDS, default 20), the
+# failure is reported on stderr without the cgroup-preparation noise (the cgroup fs
+# is read-only here), and the user's command still runs.
+lf=""; t0=$SECONDS
+o="$(dr --rm --network none -e DOCKER_NESTED=1 "${RTMNT[@]}" "$img_id" \
+  bash -c 'echo CMD=ran' 2>"$work/dn2-stderr")" || true
+t_dn2=$((SECONDS - t0))
+[ "$o" = "CMD=ran" ] || lf="$lf docker-nested-unprivileged-cmd:[${o:0:80}]"
+grep -q '^docker-nested: dockerd exited before it was ready' "$work/dn2-stderr" \
+  || lf="$lf docker-nested-unprivileged-no-exit-line:[$(grep -m1 '^docker-nested:' "$work/dn2-stderr" || true)]"
+# The noise has the shape of the root shell's own errors (measured with the group's
+# 2>/dev/null removed: `start-dockerd: line N: /sys/fs/cgroup/...: Read-only file
+# system` and a pathless `mkdir: Read-only file system`), never a dockerd log line
+# (those start `time=` or `failed to start`), so an unpinned dockerd mentioning
+# cgroup in the appended log tail cannot turn this red.
+if grep -Eq '^(start-dockerd: line [0-9]+: |(mkdir|xargs|sed|sleep|setsid): )' "$work/dn2-stderr"; then
+  lf="$lf docker-nested-unprivileged-cgroup-noise:[$(grep -Em1 '^(start-dockerd: line [0-9]+: |(mkdir|xargs|sed|sleep|setsid): )' "$work/dn2-stderr" | head -c 120)]"
+fi
+legv docker-nested-unprivileged "$lf"
+# (n2b) DOCKERD_WAIT_SECONDS=0: no wait, so no failure report and no log tail, only
+# the "starting in the background" line (unprivileged, so dockerd then dies unseen).
+lf=""
+o="$(dr --rm --network none -e DOCKER_NESTED=1 -e DOCKERD_WAIT_SECONDS=0 "${RTMNT[@]}" "$img_id" \
+  bash -c 'echo CMD=ran' 2>"$work/dn3-stderr")" || true
+[ "$o" = "CMD=ran" ] || lf="$lf docker-nested-nowait-cmd:[${o:0:80}]"
+grep -qx 'docker-nested: not waiting (DOCKERD_WAIT_SECONDS=0); dockerd starting in the background (log: /var/log/dockerd-nested.log)' "$work/dn3-stderr" \
+  || lf="$lf docker-nested-nowait-no-line:[$(grep -m1 '^docker-nested:' "$work/dn3-stderr" || true)]"
+if grep -Eq '^docker-nested: dockerd (exited|did not)|^entry\.sh: DOCKER_NESTED=1 but' "$work/dn3-stderr"; then
+  lf="$lf docker-nested-nowait-failure-reported"
+fi
+legv docker-nested-nowait "$lf"
+# (n3) PODMAN_NESTED=1: the four relaxations, /dev/net/tun and an anonymous volume at
+# ~/.local/share/containers (owned by the user because base pre-creates the dir):
+# overlay storage, slirp4netns from the shipped containers.conf (passt is not
+# installed), a working user namespace, and a container that runs.
+lf=""; t0=$SECONDS
+o="$(dr --rm -i --network none --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
+  --security-opt systempaths=unconfined --device /dev/net/tun -v "/home/$dev_user/.local/share/containers" "${RTMNT[@]}" "$img_id" \
+  bash -s podman < "$nested_in" 2>"$work/pn-stderr")" || true
+t_pn=$((SECONDS - t0))
+want "YQ=static" podman-nested-yq
+want "GD=overlay" podman-nested-graphdriver
+want "NET=slirp4netns" podman-nested-network
+want "UNSHARE=ok" podman-nested-unshare
+want "OWN=$dev_user" podman-nested-storage-owner
+want "RUN=ok" podman-nested-run
+[ -z "$lf" ] || lf="$lf podman-nested-stderr:[$(tail -n 2 "$work/pn-stderr" | tr '\n' ' ' | head -c 200)]"
+legv podman-nested "$lf"
+echo "smoke: nested leg timings: docker-nested=${t_dn}s docker-nested-unprivileged=${t_dn2}s podman-nested=${t_pn}s"
 fi
 # gpg works where the entrypoint never runs (-u 0, --entrypoint, as `docker exec`,
 # CI `container:` steps and k8s `command:` do): no image ENV may point it at a

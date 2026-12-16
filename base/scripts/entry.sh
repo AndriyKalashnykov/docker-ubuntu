@@ -21,6 +21,11 @@ if [ -n "${DEV_USER:-}" ] && [ -x "/home/$DEV_USER/scripts/setup-credentials.sh"
     # its messages go to stderr.
     "/home/$DEV_USER/scripts/setup-credentials.sh" 1>&2 || echo "entry.sh: credential setup reported a problem (see above)" >&2
 fi
+# 3) DOCKER_NESTED=1 (make run-* sets it with --privileged): start dockerd inside.
+#    A child, messages on stderr only; a failure is reported, never fatal.
+if [ "${DOCKER_NESTED:-}" = 1 ] && [ -n "${DEV_USER:-}" ] && [ -x "/home/$DEV_USER/scripts/start-dockerd.sh" ]; then
+    "/home/$DEV_USER/scripts/start-dockerd.sh" 1>&2 || echo "entry.sh: DOCKER_NESTED=1 but dockerd is not running (see above)" >&2
+fi
 # GNUPGHOME only once setup created it on the private tmpfs, ours and no symlink
 # (it is not an image ENV: a container that skips this hook, e.g. `-u 0` or
 # `--entrypoint`, would point gpg at a missing dir).

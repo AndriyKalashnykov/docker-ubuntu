@@ -25,7 +25,21 @@
 #     in smoke-base (through its sub-make), smoke-image, build-base, delete-base
 #     (reference and label filters) and smoke-red (stub scripts log their argv);
 #     a bare-hex image id (podman-docker) is accepted; a newline in a registry or
-#     image selector is refused at parse time.
+#     image selector is refused at parse time;
+#   - the container opt-ins (DOCKER_SOCKET, PODMAN_SOCKET, DOCKER_NESTED,
+#     PODMAN_NESTED), for EVERY run-*: none adds nothing (run-go: no docker.sock);
+#     each adds exactly its flags, contiguous, and its one warning; 0/empty is off;
+#     any other value, a .env value, DOCKER_SOCKET+DOCKER_NESTED, a missing or
+#     non-socket path (a real AF_UNIX socket is the positive control), a relative
+#     path or one with `:`/`,`, a non-unix docker context, a rootless/userns engine
+#     and an empty XDG_RUNTIME_DIR (PODMAN_SOCKET) are refused before docker run;
+#     so are PODMAN_SOCKET+PODMAN_NESTED, a failing `docker info` (daemon down:
+#     `[]` + rc 1; podman-docker: rc 125), a nested opt-in on an image without the
+#     DEV_NESTED_OPTINS=1 marker, and a bad DOCKERD_WAIT_SECONDS (a good one is
+#     forwarded by value, only with DOCKER_NESTED); each warning ends in what it
+#     grants (root on the host / your host account), and the "NOT forwarded" notice
+#     names every active opt-in;
+#     help/check-env with junk values exported still pass with zero docker calls.
 # The .env fixtures are literal make/shell text on purpose (single-quoted).
 # shellcheck disable=SC2016
 set -uo pipefail
@@ -54,8 +68,13 @@ printf 'override IMAGE_REGISTRY := evil.example\n' > "$tmp/evil.mk"
 printf 'override IMAGE_REGISTRY := evil.example\noverride MAKEFILES :=\n' > "$tmp/evil-hide.mk"
 # A stub docker (first on PATH only in the cases that set envs=(PATH=...)). Every
 # call is logged to $DOCKER_LOG (a CALL line, then one A= line per argument). image
+# context (inspect) prints $STUB_CTX; info prints $STUB_SECOPTS and exits
+# $STUB_INFO_RC (default 0: real docker 29 with the daemon down prints `[]` and exits
+# 1; podman-docker fails the template and exits 125). image
 # inspect answers as `-f '{{println .Id}}{{range .Config.Env}}...'` would: the id
-# ($STUB_ID, default a well-formed sha256 id), then DEV_UID/DEV_GID/DEV_USER; images
+# ($STUB_ID, default a well-formed sha256 id), then DEV_UID/DEV_GID/DEV_USER and,
+# when non-empty, $STUB_NESTED (the image's nested-opt-in marker; empty = an image
+# built before the opt-ins); images
 # prints $STUB_IMAGE_ID only for --filter=reference=$STUB_REF; run and login print
 # their argv one ARG= line per argument.
 mkdir -p "$tmp/bin" "$tmp/keys" "$tmp/sub" "$tmp/rt"
@@ -64,7 +83,10 @@ cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 if [ -n "${DOCKER_LOG:-}" ]; then { echo CALL; printf 'A=%s\n' "$@"; } >> "$DOCKER_LOG"; fi
 case "${1:-}" in
-    image) printf '%s\nDEV_UID=1000\nDEV_GID=1000\nDEV_USER=user\n' "$STUB_ID" ;;
+    context) printf '%s\n' "$STUB_CTX" ;;
+    info) printf '%s\n' "$STUB_SECOPTS"; exit "${STUB_INFO_RC:-0}" ;;
+    image) printf '%s\nDEV_UID=1000\nDEV_GID=1000\nDEV_USER=user\n' "$STUB_ID"
+           if [ -n "${STUB_NESTED:-}" ]; then printf '%s\n' "$STUB_NESTED"; fi ;;
     images) for a in "$@"; do
                 if [ -n "${STUB_REF:-}" ] && [ "$a" = "--filter=reference=$STUB_REF" ]; then printf '%s\n' "$STUB_IMAGE_ID"; fi
             done ;;
@@ -79,7 +101,22 @@ for s in smoke-image.sh smoke-red-test.sh; do
     chmod +x "$tmp/scripts/$s"
 done
 DLOG="$tmp/docker.log"
-STUB=(PATH="$tmp/bin:$PATH" XDG_RUNTIME_DIR="$tmp/rt" DOCKER_LOG="$DLOG" STUB_ID="$GOOD_ID")
+# Real AF_UNIX sockets for the socket opt-ins (a bound socket inode outlives python),
+# a regular file as the negative control, and a symlink to a socket.
+mkdir -p "$tmp/s" "$tmp/rt/podman"
+DSOCK="$tmp/s/docker.sock" PSOCK="$tmp/rt/podman/podman.sock"
+for sp in "$DSOCK" "$PSOCK" "$tmp/s/a:b.sock" "$tmp/s/a,b.sock"; do
+    python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$sp" \
+        || { echo "harness: cannot create the socket fixture $sp" >&2; exit 2; }
+done
+: > "$tmp/s/regular"
+ln -s "$DSOCK" "$tmp/s/link.sock"
+for sp in "$DSOCK" "$PSOCK" "$tmp/s/link.sock"; do [ -S "$sp" ] || { echo "harness: $sp is not a socket" >&2; exit 2; }; done
+[ ! -S "$tmp/s/regular" ] || { echo "harness: the regular-file control is a socket" >&2; exit 2; }
+SGID="$(stat -Lc %g -- "$DSOCK")"
+STUB=(PATH="$tmp/bin:$PATH" XDG_RUNTIME_DIR="$tmp/rt" DOCKER_LOG="$DLOG" STUB_ID="$GOOD_ID"
+      STUB_CTX="unix://$DSOCK" STUB_SECOPTS='[name=apparmor name=seccomp,profile=builtin name=cgroupns]'
+      STUB_NESTED=DEV_NESTED_OPTINS=1)
 UBV="$(sed -n 's/^UBUNTU_VERSION := //p' "$here/Makefile")"
 [ -n "$UBV" ] || { echo "harness: no UBUNTU_VERSION in the Makefile" >&2; exit 2; }
 # A key file whose name would run `touch pwned` if the shell ever saw it unquoted.
@@ -315,7 +352,8 @@ case_ run-by-image-id          pass "^ARG=$GOOD_ID\$"                      <<< '
 envs=("${STUB[@]}" STUB_ID=not-an-id) args=(run-base) not='^ARG=run$'
 case_ run-refuses-non-id       fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
 # run-go mounts the launch dir under the DEV_USER of that same single inspect.
-envs=("${STUB[@]}") args=(run-go) post='[ "$(grep -cx "A=inspect" "$DLOG")" = 1 ]'
+# (Counts the IMAGE inspect: `docker context inspect` is another inspect.)
+envs=("${STUB[@]}") args=(run-go) post='[ "$(grep -cx "A=image" "$DLOG")" = 1 ]' not='docker\.sock'
 case_ run-go-one-inspect       pass '^ARG=.*:/home/user/host_launchdir$'  <<< 'USER_UID=1000'
 envs=("${STUB[@]}") args=(help) post='[ ! -e "$DLOG" ]'
 case_ help-zero-docker-calls   pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
@@ -375,6 +413,201 @@ case_ run-bare-hex-id          pass "^ARG=${GOOD_ID#sha256:}\$"            <<< '
 # A newline in an image/registry selector is refused at parse time, by name only.
 envs=("${STUB[@]}") args=(help "IMAGE_REGISTRY=a"$'\n'"touch pwned") not='touch pwned' post='[ ! -e "$tmp/pwned" ]'
 case_ newline-selector         fail 'IMAGE_REGISTRY IMAGE_NAME .*: contains a newline' <<< 'USER_UID=1000'
+
+# --- container opt-ins, for EVERY run-* (stub docker) ------------------------------
+# runargs: the docker run argv as one \x1f-joined line; nargs: how many.
+runargs() { sed -n 's/^ARG=//p' <<< "$out" | tr '\n' '\037'; }
+nargs() { grep -c '^ARG=' <<< "$out" || true; }
+# has_seq TARGET K TOKEN...: the run argv holds TOKEN... contiguously AND has exactly
+# K more arguments than TARGET's default run (recorded by rec_base): its flags, no more.
+declare -A BASE_N=()
+rec_base() { BASE_N[$1]="$(nargs)"; [ "${BASE_N[$1]}" -gt 2 ]; }
+has_seq() {
+    local t="$1" k="$2" want; shift 2
+    want="$(printf '%s\037' "$@")"
+    [[ "$(runargs)" == *"$want"* ]] && [ "$(nargs)" -eq $(( ${BASE_N[$t]:-0} + k )) ]
+}
+OPT_WARN='run: (DOCKER|PODMAN)_(SOCKET|NESTED)=1'
+# What each warning must say it grants (the whole line, to its end): DOCKER_SOCKET,
+# DOCKER_NESTED and PODMAN_NESTED are root on the host (measured for PODMAN_NESTED:
+# sudo can write the host-global /proc/sys/kernel/core_pattern); PODMAN_SOCKET is
+# your host account (it can mount your home), and so root the next time you use sudo
+# or docker (it can rewrite ~/.bashrc or ~/.ssh there).
+ROOT_HOST='any process in this container is root on the host$'
+HOST_ACCT='it acts as your host account \(it can mount your home\), and so as root on the host the next time you use sudo or docker$'
+OPT_FLAGS='^ARG=(--privileged|--init|--cap-add|--device|--security-opt|--group-add|DOCKER_NESTED=1|CONTAINER_HOST=.*|.*:/var/run/docker\.sock|.*:/run/podman/podman\.sock|/var/lib/docker|.*/\.local/share/containers)$'
+# shellcheck disable=SC2034  # the *_SEQ arrays are read by the eval'd post checks
+DS_SEQ=(--group-add "$SGID" -v "$DSOCK:/var/run/docker.sock")
+# shellcheck disable=SC2034
+PS_SEQ=(--group-add "$(stat -Lc %g -- "$PSOCK")" -v "$PSOCK:/run/podman/podman.sock" -e CONTAINER_HOST=unix:///run/podman/podman.sock)
+# shellcheck disable=SC2034
+DN_SEQ=(--privileged --init -v /var/lib/docker -e DOCKER_NESTED=1)
+# shellcheck disable=SC2034
+PN_SEQ=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined
+        --security-opt systempaths=unconfined --device /dev/net/tun -v /home/user/.local/share/containers)
+for t in run-base run-java run-go run-dotnet; do
+    envs=("${STUB[@]}") args=("$t") not="$OPT_WARN|$OPT_FLAGS" post="rec_base $t"
+    case_ "$t-no-optin"             pass '^ARG=bash$'                     <<< 'USER_UID=1000'
+    envs=("${STUB[@]}" DOCKER_SOCKET=1) args=("$t") not='run: (PODMAN_|DOCKER_NESTED)'
+    post="has_seq $t 4 \"\${DS_SEQ[@]}\""
+    case_ "$t-docker-socket"        pass "^run: DOCKER_SOCKET=1: the host Docker socket is mounted: $ROOT_HOST" <<< 'USER_UID=1000'
+    envs=("${STUB[@]}" PODMAN_SOCKET=1) args=("$t") not='run: (DOCKER_|PODMAN_NESTED)'
+    post="has_seq $t 6 \"\${PS_SEQ[@]}\""
+    case_ "$t-podman-socket"        pass "^run: PODMAN_SOCKET=1: the host podman socket is forwarded: $HOST_ACCT" <<< 'USER_UID=1000'
+    envs=("${STUB[@]}" DOCKER_NESTED=1) args=("$t") not='run: (PODMAN_|DOCKER_SOCKET)'
+    post="has_seq $t 6 \"\${DN_SEQ[@]}\" && ! grep -qx A=info \"\$DLOG\""
+    case_ "$t-docker-nested"        pass "^run: DOCKER_NESTED=1: --privileged.*: $ROOT_HOST" <<< 'USER_UID=1000'
+    envs=("${STUB[@]}" PODMAN_NESTED=1) args=("$t") not='run: (DOCKER_|PODMAN_SOCKET)'
+    post="has_seq $t 12 \"\${PN_SEQ[@]}\""
+    case_ "$t-podman-nested"        pass "^run: PODMAN_NESTED=1: .*CAP_SYS_ADMIN.*: $ROOT_HOST" <<< 'USER_UID=1000'
+done
+# Combinations: the two sockets; dockerd + podman nested (--privileged covers podman's
+# relaxations, only its storage volume is added).
+envs=("${STUB[@]}" DOCKER_SOCKET=1 PODMAN_SOCKET=1) args=(run-base)
+post='has_seq run-base 10 "${DS_SEQ[@]}" "${PS_SEQ[@]}"'
+case_ optin-both-sockets        pass '^run: PODMAN_SOCKET=1: '            <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_NESTED=1 PODMAN_NESTED=1) args=(run-base) not='^ARG=(--cap-add|--security-opt|--device)$'
+post='has_seq run-base 8 "${DN_SEQ[@]}" -v /home/user/.local/share/containers && grep -q "^run: DOCKER_NESTED=1: " <<< "$out"'
+case_ optin-both-nested         pass '^run: PODMAN_NESTED=1: '            <<< 'USER_UID=1000'
+# Off: 0 and empty add nothing.
+for v in 0 ''; do
+    envs=("${STUB[@]}" DOCKER_SOCKET="$v" PODMAN_SOCKET="$v" DOCKER_NESTED="$v" PODMAN_NESTED="$v") args=(run-base)
+    not="$OPT_WARN|$OPT_FLAGS" post='[ "$(nargs)" -eq "${BASE_N[run-base]}" ]'
+    case_ "optin-off-[$v]"          pass '^ARG=bash$'                     <<< 'USER_UID=1000'
+done
+# Any other value is refused by the recipe, naming the variable, before any docker call.
+# Every opt-in refusal of run-image ends with the README pointer (the Makefile's
+# OPTIN_SEE): each pattern below ends in $SEE.
+SEE='; see README\.md: Containers inside a dev container \(Docker and podman\) > Troubleshooting$'
+OB="must be exactly 1 \\(on\\) or empty/0 \\(off\\)$SEE"
+for var in DOCKER_SOCKET PODMAN_SOCKET DOCKER_NESTED PODMAN_NESTED; do
+    envs=("${STUB[@]}" "$var=yes") args=(run-base) not='^ARG=run$' post='[ ! -e "$DLOG" ]'
+    case_ "optin-$var-yes"          fail "^ERROR: $var: $OB"              <<< 'USER_UID=1000'
+done
+args=(run-java 'DOCKER_SOCKET=1 1') envs=("${STUB[@]}") not='^ARG=run$'
+case_ optin-two-words           fail "^ERROR: DOCKER_SOCKET: $OB"          <<< 'USER_UID=1000'
+args=(run-go DOCKER_NESTED=true) envs=("${STUB[@]}") not='^ARG=run$'
+case_ optin-command-line-junk   fail "^ERROR: DOCKER_NESTED: $OB"          <<< 'USER_UID=1000'
+# .env cannot set any of them (shell/command line only).
+for var in DOCKER_SOCKET DOCKER_SOCKET_PATH DOCKER_NESTED PODMAN_SOCKET PODMAN_SOCKET_PATH PODMAN_NESTED DOCKERD_WAIT_SECONDS; do
+    args=(help)
+    case_ "env-file-$var"           fail "^\.env:1: $var $SHO"           <<< "$var=1"
+done
+envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_NESTED=1) args=(run-base) not='^ARG=run$' post='[ ! -e "$DLOG" ]'
+case_ optin-socket-and-dockerd  fail "^ERROR: DOCKER_SOCKET=1 and DOCKER_NESTED=1 both own /var/run/docker\\.sock.*$SEE" <<< 'USER_UID=1000'
+# PODMAN_SOCKET sets CONTAINER_HOST, which makes every podman call --remote: the
+# "nested" podman would silently run on the host. Refused like the Docker pair.
+envs=("${STUB[@]}" PODMAN_SOCKET=1 PODMAN_NESTED=1) args=(run-base) not='^ARG=run$' post='[ ! -e "$DLOG" ]'
+case_ optin-psock-and-pnested   fail "^ERROR: PODMAN_SOCKET=1 and PODMAN_NESTED=1: CONTAINER_HOST would send every podman call to the host.*$SEE" <<< 'USER_UID=1000'
+# The "NOT forwarded" notice must not reassure while an opt-in can reach the host's
+# agents, keys and token anyway: it names the active opt-ins.
+NF='^run: host ssh/gpg agents, ~/\.ssh keys and the gh token are NOT forwarded \(TRUST_CONTAINER=1 forwards them; see README\)'
+envs=("${STUB[@]}") args=(run-base) not='can read them from the host'
+case_ notfwd-no-optin           pass "$NF\$"                               <<< 'USER_UID=1000'
+for var in DOCKER_SOCKET PODMAN_SOCKET DOCKER_NESTED PODMAN_NESTED; do
+    envs=("${STUB[@]}" "$var=1") args=(run-java)
+    case_ "notfwd-$var"             pass "$NF, but $var=1 can read them from the host\$" <<< 'USER_UID=1000'
+done
+envs=("${STUB[@]}" DOCKER_NESTED=1 PODMAN_SOCKET=1) args=(run-go)
+case_ notfwd-two-optins         pass "$NF, but DOCKER_NESTED=1, PODMAN_SOCKET=1 can read them from the host\$" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 TRUST_CONTAINER=1) args=(run-base) not='NOT forwarded'
+case_ notfwd-trusted-silent     pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+# The nested opt-ins need this image's entry.sh/containers.conf/storage dir: an image
+# without the DEV_NESTED_OPTINS=1 marker (built before them) is refused, not silently
+# half-working. The socket opt-ins need nothing from the image.
+OLD='image .* has no DEV_NESTED_OPTINS=1 \(built before the nested opt-ins\); rebuild it \(make build-\*\) or pull a newer one'"$SEE"
+for var in DOCKER_NESTED PODMAN_NESTED; do
+    envs=("${STUB[@]}" STUB_NESTED= "$var=1") args=(run-dotnet) not='^ARG=run$'
+    case_ "old-image-$var"          fail "^ERROR: $var=1: $OLD"           <<< 'USER_UID=1000'
+done
+envs=("${STUB[@]}" STUB_NESTED=DEV_NESTED_OPTINS=2 DOCKER_NESTED=1) args=(run-base) not='^ARG=run$'
+case_ old-image-wrong-marker    fail "^ERROR: DOCKER_NESTED=1: $OLD"      <<< 'USER_UID=1000'
+envs=("${STUB[@]}" STUB_NESTED= DOCKER_SOCKET=1 PODMAN_SOCKET=1) args=(run-base)
+post='has_seq run-base 10 "${DS_SEQ[@]}" "${PS_SEQ[@]}"'
+case_ old-image-sockets-ok      pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+envs=("${STUB[@]}" STUB_NESTED=) args=(run-base) not='DEV_NESTED_OPTINS'
+case_ old-image-no-optin-ok     pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+# DOCKERD_WAIT_SECONDS (shell/command line only) reaches the container only with
+# DOCKER_NESTED=1, as a validated decimal (start-dockerd.sh validates it again).
+envs=("${STUB[@]}" DOCKER_NESTED=1 DOCKERD_WAIT_SECONDS=45) args=(run-base)
+post='has_seq run-base 8 "${DN_SEQ[@]}" -e DOCKERD_WAIT_SECONDS=45' not='DOCKERD_WAIT_SECONDS ignored'
+case_ dws-forwarded             pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+args=(run-base DOCKER_NESTED=1 DOCKERD_WAIT_SECONDS=0) envs=("${STUB[@]}")
+post='has_seq run-base 8 "${DN_SEQ[@]}" -e DOCKERD_WAIT_SECONDS=0'
+case_ dws-zero-command-line     pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+DW="^ERROR: DOCKERD_WAIT_SECONDS .*: must be a whole number of seconds, 0-9999, without a leading zero$SEE"
+for v in 08 abc -1 10000 '1 2' '$(touch pwned)'; do
+    envs=("${STUB[@]}" DOCKER_NESTED=1 "DOCKERD_WAIT_SECONDS=$v") args=(run-base) not='^ARG=run$' post='[ ! -e "$tmp/pwned" ]'
+    case_ "dws-refused-[$v]"        fail "$DW"                            <<< 'USER_UID=1000'
+done
+envs=("${STUB[@]}" DOCKER_NESTED=1 DOCKERD_WAIT_SECONDS=$'1\n2') args=(run-base) not='^ARG=run$'
+case_ dws-refused-newline       fail "^ERROR: DOCKERD_WAIT_SECONDS: contains a newline.*$SEE" <<< 'USER_UID=1000'
+# Set without DOCKER_NESTED=1: not passed, one warning naming it (by name only, like
+# SIGN_COMMITS), and the run goes on.
+DWI='^run: DOCKERD_WAIT_SECONDS ignored \(DOCKER_NESTED is not 1\)$'
+envs=("${STUB[@]}" DOCKERD_WAIT_SECONDS=abc) args=(run-base) not='DOCKERD_WAIT_SECONDS='
+post='[ "$(nargs)" -eq "${BASE_N[run-base]}" ] && grep -x "ARG=bash" <<< "$out" >/dev/null'
+case_ dws-unused-ignored        pass "$DWI"                                <<< 'USER_UID=1000'
+args=(run-base DOCKER_NESTED=0 DOCKERD_WAIT_SECONDS=30) envs=("${STUB[@]}") not='DOCKERD_WAIT_SECONDS='
+post='[ "$(nargs)" -eq "${BASE_N[run-base]}" ] && grep -x "ARG=bash" <<< "$out" >/dev/null'
+case_ dws-nested-off-ignored    pass "$DWI"                                <<< 'USER_UID=1000'
+# Socket path checks (all before docker run).
+NS='no socket there'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/missing.sock") args=(run-base) not='^ARG=run$'
+case_ dsock-missing             fail "^ERROR: DOCKER_SOCKET_PATH .*missing\.sock: $NS \(start the daemon: sudo systemctl enable --now docker; or check docker context ls\)$SEE" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/regular") args=(run-base) not='^ARG=run$'
+case_ dsock-regular-file        fail "^ERROR: DOCKER_SOCKET_PATH .*regular: $NS.*$SEE" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$DSOCK" STUB_CTX=tcp://192.0.2.1:2376) args=(run-base)
+post='has_seq run-base 4 "${DS_SEQ[@]}" && ! grep -qx A=context "$DLOG"'
+case_ dsock-path-override       pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/link.sock") args=(run-base)
+post='has_seq run-base 4 --group-add "$SGID" -v "$tmp/s/link.sock:/var/run/docker.sock"'
+case_ dsock-symlink-followed    pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/a:b.sock") args=(run-base) not='^ARG=run$'
+case_ dsock-colon               fail "^ERROR: DOCKER_SOCKET_PATH .*: must be an absolute path without : or ,$SEE" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" PODMAN_SOCKET=1 PODMAN_SOCKET_PATH="$tmp/s/a,b.sock") args=(run-base) not='^ARG=run$'
+case_ psock-comma               fail "^ERROR: PODMAN_SOCKET_PATH .*: must be an absolute path without : or ,$SEE" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH=s/docker.sock) dir=. args=(run-base) not='^ARG=run$'
+case_ dsock-relative            fail "^ERROR: DOCKER_SOCKET_PATH .*: must be an absolute path.*$SEE" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_CTX=tcp://192.0.2.1:2376) args=(run-base) not='^ARG=run$'
+case_ dsock-tcp-context         fail "^ERROR: DOCKER_SOCKET=1: docker context endpoint .* is not a local unix socket.*$SEE" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_CTX=) args=(run-base) not='^ARG=run$'
+case_ dsock-no-context          fail "^ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint.*$SEE" <<< 'USER_UID=1000'
+RL="with a rootless or userns-remapped Docker engine is not supported yet.*$SEE"
+envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_SECOPTS='[name=seccomp,profile=builtin name=rootless name=cgroupns]') args=(run-base) not='^ARG=run$'
+case_ dsock-rootless-engine     fail "$RL"                                 <<< 'USER_UID=1000'
+envs=("${STUB[@]}" PODMAN_SOCKET=1 STUB_SECOPTS='[name=seccomp,profile=builtin name=userns]') args=(run-base) not='^ARG=run$'
+case_ psock-userns-engine       fail "$RL"                                 <<< 'USER_UID=1000'
+# `docker info` failing must refuse (fail closed), whatever it printed: real docker 29
+# with the daemon down prints `[]` and exits 1 (measured); podman-docker cannot
+# evaluate the template and exits 125 with nothing on stdout.
+DI="docker info failed: the Docker daemon is not running, or docker is podman-docker.*$SEE"
+envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_SECOPTS='[]' STUB_INFO_RC=1) args=(run-base) not='^ARG=run$'
+case_ dsock-daemon-down         fail "$DI"                                 <<< 'USER_UID=1000'
+envs=("${STUB[@]}" PODMAN_SOCKET=1 STUB_SECOPTS= STUB_INFO_RC=125) args=(run-base) not='^ARG=run$'
+case_ psock-podman-docker       fail "podman-docker; these opt-ins support a Docker engine only$SEE"             <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET=1 STUB_SECOPTS=) args=(run-base) not='^ARG=run$'
+case_ dsock-empty-docker-info   fail "$DI"                                 <<< 'USER_UID=1000'
+envs=("${STUB[@]}" PODMAN_SOCKET=1 XDG_RUNTIME_DIR=) args=(run-base) not='^ARG=run$'
+case_ psock-no-xdg-runtime-dir  fail "XDG_RUNTIME_DIR is empty.*systemctl --user enable --now podman\\.socket.*$SEE" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" PODMAN_SOCKET=1 XDG_RUNTIME_DIR= PODMAN_SOCKET_PATH="$PSOCK") args=(run-base)
+post='has_seq run-base 6 "${PS_SEQ[@]}"'
+case_ psock-path-no-xdg         pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+envs=("${STUB[@]}" PODMAN_SOCKET=1 PODMAN_SOCKET_PATH="$tmp/s/missing.sock") args=(run-base) not='^ARG=run$'
+case_ psock-missing             fail "^ERROR: PODMAN_SOCKET_PATH .*: $NS \(start it: systemctl --user enable --now podman\.socket\)$SEE" <<< 'USER_UID=1000'
+# A path with whitespace is refused (check-host-paths) only while its opt-in is on.
+envs=("${STUB[@]}" DOCKER_SOCKET=1 DOCKER_SOCKET_PATH="$tmp/s/sp ace.sock") args=(run-base) not='^ARG=run$'
+case_ dsock-path-space          fail "ERROR: DOCKER_SOCKET_PATH: a host path for run-\* $HP" <<< 'USER_UID=1000'
+envs=("${STUB[@]}" DOCKER_SOCKET_PATH="$tmp/s/sp ace.sock") args=(run-base) not="$OPT_FLAGS"
+case_ dsock-path-unused-ok      pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+# help and check-env stay usable with every one exported, junk included, and ask
+# docker nothing (a $(...) in a value stays data).
+JUNK=(DOCKER_SOCKET=junk DOCKER_NESTED='1 1' PODMAN_SOCKET=yes PODMAN_NESTED=2
+      DOCKER_SOCKET_PATH='a b*' 'PODMAN_SOCKET_PATH=$(shell touch pwned)' 'DOCKERD_WAIT_SECONDS=$(shell touch pwned)')
+envs=("${STUB[@]}" "${JUNK[@]}") args=(help) post='[ ! -e "$DLOG" ] && [ ! -e "$tmp/pwned" ]'
+case_ help-optin-junk           pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
+envs=("${STUB[@]}" "${JUNK[@]}") args=(check-env) post='[ ! -e "$tmp/pwned" ]'
+case_ check-env-optin-junk      pass 'docker'                              <<< 'USER_UID=1000'
 
 # --- .env.example: check-env greps it for secrets and runs the loader over it -----
 for line in 'GITHUB_PAT=x' 'run-go: GITHUB_PAT = x' 'define USER_PWD' '  export  ROOT_PWD ?= x'; do

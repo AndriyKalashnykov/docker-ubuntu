@@ -60,6 +60,15 @@ RENOVATE_VERSION := 45.25.0@sha256:649f85f5fccae41ccccd27fba1338d118c645478ac70a
 #                                   an exported key (+ trust) to mount (default: none)
 #   TRUST_CONTAINER=1               forward the host's ssh-agent, gpg-agent, ~/.ssh keys and
 #                                   `gh` login token into run-* (default: off; see RUN_CREDS)
+#   Containers inside run-* (every image; each only for exactly 1; see OPTIN_VARS and
+#   README "Containers inside a dev container"):
+#   DOCKER_SOCKET=1  [DOCKER_SOCKET_PATH]  mount the host Docker socket: root on the host
+#   PODMAN_SOCKET=1  [PODMAN_SOCKET_PATH]  forward the host's rootless podman socket: your
+#                                   host account (it can mount your home), and so root
+#                                   on the host the next time you use sudo or docker
+#   DOCKER_NESTED=1  [DOCKERD_WAIT_SECONDS]  dockerd inside (--privileged): root on the host
+#   PODMAN_NESTED=1                 podman containers inside (CAP_SYS_ADMIN, no seccomp,
+#                                   AppArmor or /proc masking): root on the host
 # Secrets (SECRET_VARS) are read from the SHELL ENV only and reach containers as
 # read-only files, never -e. make refuses one set in a makefile or on the command line
 # (argv is visible in `ps`), judged by $(origin), and env-load.sh refuses one in .env.
@@ -77,7 +86,9 @@ endif
 # for the keys that must never come from a file. Any other key is refused.
 ENV_FILE_VARS := USER_UID:uint USER_GID:uint USER_NAME:user GITHUB_USER:login REGISTRY_USER:login \
                  SIGN_COMMITS:one GOPRIVATE:goprivate GIT_USER_NAME:text GIT_USER_EMAIL:text GPG_SIGNING_KEY:text
-SHELL_ONLY_VARS := TRUST_CONTAINER GPG_SECRET_KEY_FILE GPG_OWNERTRUST_FILE
+SHELL_ONLY_VARS := TRUST_CONTAINER GPG_SECRET_KEY_FILE GPG_OWNERTRUST_FILE \
+                   DOCKER_SOCKET DOCKER_SOCKET_PATH DOCKER_NESTED PODMAN_SOCKET PODMAN_SOCKET_PATH PODMAN_NESTED \
+                   DOCKERD_WAIT_SECONDS
 ENV_SPEC := $(ENV_FILE_VARS) $(addsuffix :shell,$(SHELL_ONLY_VARS) ALLOW_LOCAL_PUSH ALLOW_GO_PUSH) \
             $(addsuffix :cmdline,IMAGE_REGISTRY REGISTRY_OWNER) $(addsuffix :secret,$(SECRET_VARS))
 ENV_FILE_KEYS := $(foreach s,$(ENV_FILE_VARS),$(firstword $(subst :, ,$(s))))
@@ -117,6 +128,13 @@ GPG_SIGNING_KEY     ?= $(shell git config --global user.signingkey 2>/dev/null)
 GPG_SECRET_KEY_FILE ?=
 GPG_OWNERTRUST_FILE ?=
 TRUST_CONTAINER     ?=
+DOCKER_SOCKET       ?=
+DOCKER_SOCKET_PATH  ?=
+DOCKER_NESTED       ?=
+PODMAN_SOCKET       ?=
+PODMAN_SOCKET_PATH  ?=
+PODMAN_NESTED       ?=
+DOCKERD_WAIT_SECONDS ?=
 SIGN_COMMITS        ?=
 GOPRIVATE           ?= $(if $(GITHUB_USER),github.com/$(GITHUB_USER))
 # Identity reaches `docker run` BY NAME (-e VAR), never pasted into the command line,
@@ -213,9 +231,23 @@ ifneq ($(_NL_BAD),)
 $(error $(_NL_BAD): contains a newline; a registry or image name must be a single line)
 endif
 _bad_path = $(or $(findstring $(space),$(1)),$(findstring $(tab),$(1)),$(findstring $(_nl),$(1)),$(findstring *,$(1)),$(findstring ?,$(1)),$(findstring [,$(1)))
+# Container opt-ins for every run-* (README "Containers inside a dev container").
+# Each is ON only for exactly 1; empty or 0 is off; anything else is refused by the
+# run-* RECIPE (never a parse-time $(error): help/lint must keep working with any
+# value exported). Decided here at make time, so a value is never pasted into a shell.
+OPTIN_VARS := DOCKER_SOCKET DOCKER_NESTED PODMAN_SOCKET PODMAN_NESTED
+# _opt_bad VAR: non-empty unless VAR is empty, 0 or 1 (one word: "1 1" is refused).
+_opt_bad = $(strip $(filter-out 0 1,$($(1))) $(filter-out 0 1,$(words $($(1)))))
+# _opt_on VAR: 1 when VAR is exactly 1, else empty.
+_opt_on = $(if $(call _opt_bad,$(1)),,$(filter 1,$($(1))))
+_OPT_BAD = $(strip $(foreach v,$(OPTIN_VARS),$(if $(call _opt_bad,$(v)),$(v))))
+# The active opt-ins as "VAR=1, VAR=1" (for the "NOT forwarded" notice).
+_OPT_ON_LIST = $(subst $(space),$(comma)$(space),$(strip $(foreach v,$(OPTIN_VARS),$(if $(call _opt_on,$(v)),$(v)=1))))
 # Every host path that goes through $(wildcard) below (the agent sockets and ~/.ssh
-# only matter with TRUST_CONTAINER=1).
-_HOST_PATH_VARS := GPG_SECRET_KEY_FILE GPG_OWNERTRUST_FILE $(if $(filter 1,$(TRUST_CONTAINER)),SSH_AUTH_SOCK HOST_GPG_AGENT_SOCK HOME)
+# only matter with TRUST_CONTAINER=1), plus the socket paths an opt-in pastes into
+# the run-* recipe (only while that opt-in is on): a newline there would split it.
+_HOST_PATH_VARS := GPG_SECRET_KEY_FILE GPG_OWNERTRUST_FILE $(if $(filter 1,$(TRUST_CONTAINER)),SSH_AUTH_SOCK HOST_GPG_AGENT_SOCK HOME) \
+                   $(if $(call _opt_on,DOCKER_SOCKET),DOCKER_SOCKET_PATH) $(if $(call _opt_on,PODMAN_SOCKET),PODMAN_SOCKET_PATH)
 _BAD_HOST_PATHS := $(strip $(foreach v,$(_HOST_PATH_VARS),$(if $(call _bad_path,$($(v))),$(v))))
 RUN_CREDS :=
 ifeq ($(TRUST_CONTAINER),1)
@@ -258,9 +290,58 @@ RUN_CREDS += $(if $(GIT_USER_NAME),-e GIT_USER_NAME) \
 # between the inspect and the run (a concurrent build or pull) cannot hand the
 # container a uid/user read from a different image. $(2) (extra docker args) may use
 # the shell variables rt_user/rt_uid/rt_gid set here (run-go mounts under rt_user).
+# Container opt-ins (OPTIN_VARS; on/off decided at make time, flags collected in o):
+#   DOCKER_SOCKET  the host Docker socket at /var/run/docker.sock: its path from the
+#                  current `docker context` (unix:// only) unless DOCKER_SOCKET_PATH.
+#   PODMAN_SOCKET  the host's rootless podman socket at /run/podman/podman.sock with
+#                  CONTAINER_HOST (podman then runs --remote); default path
+#                  $XDG_RUNTIME_DIR/podman/podman.sock unless PODMAN_SOCKET_PATH.
+#   Both: the path must be absolute, without `:` or `,` (docker -v syntax), and a
+#   socket (stat follows a symlink); its gid is read into a variable BEFORE docker run
+#   (a failed substitution inside the docker run arguments does not trip set -e), and a
+#   rootless or userns-remapped outer engine is refused (the socket would be owned by
+#   an unmapped root inside).
+#   DOCKER_NESTED  dockerd inside: --privileged --init, /var/lib/docker on an anonymous
+#                  volume (--rm removes it); entry.sh starts dockerd (start-dockerd.sh).
+#   PODMAN_NESTED  podman inside: the four measured minimum relaxations (CAP_SYS_ADMIN,
+#                  apparmor/seccomp/systempaths unconfined; dropping any one fails),
+#                  /dev/net/tun for slirp4netns, container storage on an anonymous
+#                  volume at ~/.local/share/containers (base pre-creates it owned by the
+#                  user, so the volume inherits that). Under DOCKER_NESTED, --privileged
+#                  already covers the relaxations; only the volume is added.
+#   DOCKER_SOCKET with DOCKER_NESTED is refused: both own /var/run/docker.sock.
+#   PODMAN_SOCKET with PODMAN_NESTED is refused: CONTAINER_HOST makes every podman
+#   call --remote, so the "nested" podman would silently run on the host.
+#   The nested opt-ins need the image's own support (entry.sh starting dockerd,
+#   containers.conf, the storage dir): an image whose Env lacks DEV_NESTED_OPTINS=1
+#   (built before them) is refused, read from the same single inspect.
+#   DOCKERD_WAIT_SECONDS (DOCKER_NESTED only): validated here as 0-9999 and passed by
+#   value (-e NAME=digits); start-dockerd.sh validates it again.
+#   `docker info` must SUCCEED for the socket opt-ins (daemon down: docker 29 prints
+#   `[]` and exits 1; podman-docker exits 125): its status is tested, not its output.
+# Each active opt-in prints one warning line on stderr saying what it grants, and the
+# "NOT forwarded" notice names every active opt-in, since each can read the host's
+# agents, keys and token without TRUST_CONTAINER.
 comma := ,
+# Ends every opt-in refusal of run-image: where the fix for each one is written down.
+OPTIN_SEE := ; see README.md: Containers inside a dev container (Docker and podman) > Troubleshooting
 define run-image
 	@set -euo pipefail; \
+	$(if $(_OPT_BAD),echo "ERROR: $(_OPT_BAD): must be exactly 1 (on) or empty/0 (off)$(OPTIN_SEE)" >&2; exit 1;) \
+	$(if $(and $(call _opt_on,DOCKER_SOCKET),$(call _opt_on,DOCKER_NESTED)),echo "ERROR: DOCKER_SOCKET=1 and DOCKER_NESTED=1 both own /var/run/docker.sock in the container; use one$(OPTIN_SEE)" >&2; exit 1;) \
+	$(if $(and $(call _opt_on,PODMAN_SOCKET),$(call _opt_on,PODMAN_NESTED)),echo "ERROR: PODMAN_SOCKET=1 and PODMAN_NESTED=1: CONTAINER_HOST would send every podman call to the host$(comma) so nothing would run nested; use one$(OPTIN_SEE)" >&2; exit 1;) \
+	$(if $(and $(call _opt_on,DOCKER_NESTED),$(findstring $(_nl),$(DOCKERD_WAIT_SECONDS))),echo "ERROR: DOCKERD_WAIT_SECONDS: contains a newline; must be a whole number of seconds$(OPTIN_SEE)" >&2; exit 1;) \
+	dws=$(if $(and $(call _opt_on,DOCKER_NESTED),$(if $(findstring $(_nl),$(DOCKERD_WAIT_SECONDS)),,1)),$(call _shq,$(DOCKERD_WAIT_SECONDS)),''); \
+	if [ -n "$$dws" ] && ! [[ "$$dws" =~ ^(0|[1-9][0-9]{0,3})$$ ]]; then \
+		printf 'ERROR: DOCKERD_WAIT_SECONDS %q: must be a whole number of seconds, 0-9999, without a leading zero$(OPTIN_SEE)\n' "$$dws" >&2; exit 1; fi; \
+	want_ds=$(if $(call _opt_on,DOCKER_SOCKET),1,0); want_ps=$(if $(call _opt_on,PODMAN_SOCKET),1,0); \
+	want_dn=$(if $(call _opt_on,DOCKER_NESTED),1,0); want_pn=$(if $(call _opt_on,PODMAN_NESTED),1,0); \
+	sock_gid() { local v="$$1" p="$$2" hint="$$3" g; \
+		if [[ "$$p" != /* || "$$p" == *[:,]* ]]; then printf 'ERROR: %s %q: must be an absolute path without : or ,$(OPTIN_SEE)\n' "$$v" "$$p" >&2; return 1; fi; \
+		if [ ! -S "$$p" ]; then printf 'ERROR: %s %q: no socket there%s$(OPTIN_SEE)\n' "$$v" "$$p" "$$hint" >&2; return 1; fi; \
+		g="$$(stat -Lc %g -- "$$p" 2>/dev/null || true)"; \
+		if ! [[ "$$g" =~ ^[0-9]+$$ ]]; then printf 'ERROR: %s %q: cannot read its group$(OPTIN_SEE)\n' "$$v" "$$p" >&2; return 1; fi; \
+		printf '%s' "$$g"; }; \
 	meta="$$(docker image inspect -f '{{println .Id}}{{range .Config.Env}}{{println .}}{{end}}' $(call _shq,$(1)) 2>/dev/null || true)"; \
 	rt_id="$$(sed -n 1p <<< "$$meta")"; \
 	rt_uid="$$(sed -n '2,$$ {/^DEV_UID=/{s///p;q;}}' <<< "$$meta")"; rt_gid="$$(sed -n '2,$$ {/^DEV_GID=/{s///p;q;}}' <<< "$$meta")"; \
@@ -269,7 +350,45 @@ define run-image
 		echo "ERROR: cannot resolve image "$(call _shq,$(1))" to an image id (not built?); build it first" >&2; exit 1; fi; \
 	if ! [[ "$$rt_uid" =~ ^[0-9]+$$ && "$$rt_gid" =~ ^[0-9]+$$ && "$$rt_user" =~ ^[a-z_][a-z0-9_-]*$$ ]]; then \
 		echo "ERROR: cannot read DEV_UID/DEV_GID/DEV_USER from image "$(call _shq,$(1))" (built from an older base?); build it first" >&2; exit 1; fi; \
-	trust=$(if $(filter 1,$(TRUST_CONTAINER)),1,0); \
+	if [ "$$want_dn" = 1 ] || [ "$$want_pn" = 1 ]; then \
+		rt_nested="$$(sed -n '2,$$ {/^DEV_NESTED_OPTINS=/{s///p;q;}}' <<< "$$meta")"; \
+		if [ "$$rt_nested" != 1 ]; then \
+			echo "ERROR: $(strip $(if $(call _opt_on,DOCKER_NESTED),DOCKER_NESTED=1) $(if $(call _opt_on,PODMAN_NESTED),PODMAN_NESTED=1)): image "$(call _shq,$(1))" has no DEV_NESTED_OPTINS=1 (built before the nested opt-ins); rebuild it (make build-*) or pull a newer one$(OPTIN_SEE)" >&2; exit 1; fi; \
+	fi; \
+	trust=$(if $(filter 1,$(TRUST_CONTAINER)),1,0); o=(); \
+	if [ "$$want_ds" = 1 ] || [ "$$want_ps" = 1 ]; then \
+		if ! secopts="$$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" || [ -z "$$secopts" ]; then \
+			echo "ERROR: DOCKER_SOCKET/PODMAN_SOCKET: docker info failed: the Docker daemon is not running, or docker is podman-docker; these opt-ins support a Docker engine only$(OPTIN_SEE)" >&2; exit 1; fi; \
+		case "$$secopts" in *name=rootless*|*name=userns*) echo "ERROR: DOCKER_SOCKET/PODMAN_SOCKET with a rootless or userns-remapped Docker engine is not supported yet: the socket is root-owned inside the container$(OPTIN_SEE)" >&2; exit 1 ;; esac; \
+	fi; \
+	if [ "$$want_ds" = 1 ]; then \
+		dsp=$(if $(call _opt_on,DOCKER_SOCKET),$(call _shq,$(DOCKER_SOCKET_PATH)),''); \
+		if [ -z "$$dsp" ]; then \
+			ep="$$(docker context inspect -f '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"; \
+			case "$$ep" in \
+				unix:///*) dsp="$${ep#unix://}" ;; \
+				'') echo "ERROR: DOCKER_SOCKET=1: cannot read the current docker context endpoint; set DOCKER_SOCKET_PATH$(OPTIN_SEE)" >&2; exit 1 ;; \
+				*) printf 'ERROR: DOCKER_SOCKET=1: docker context endpoint %q is not a local unix socket; only a local socket can be mounted (set DOCKER_SOCKET_PATH)$(OPTIN_SEE)\n' "$$ep" >&2; exit 1 ;; \
+			esac; \
+		fi; \
+		dgid="$$(sock_gid DOCKER_SOCKET_PATH "$$dsp" ' (start the daemon: sudo systemctl enable --now docker; or check docker context ls)')"; \
+		o+=(--group-add "$$dgid" -v "$$dsp:/var/run/docker.sock"); \
+	fi; \
+	if [ "$$want_ps" = 1 ]; then \
+		psp=$(if $(call _opt_on,PODMAN_SOCKET),$(call _shq,$(PODMAN_SOCKET_PATH)),''); \
+		if [ -z "$$psp" ]; then \
+			if [ -z "$${XDG_RUNTIME_DIR:-}" ]; then echo "ERROR: PODMAN_SOCKET=1: XDG_RUNTIME_DIR is empty, so the default socket path cannot be derived; run from a login session where systemctl --user enable --now podman.socket works, or set PODMAN_SOCKET_PATH$(OPTIN_SEE)" >&2; exit 1; fi; \
+			psp="$$XDG_RUNTIME_DIR/podman/podman.sock"; \
+		fi; \
+		pgid="$$(sock_gid PODMAN_SOCKET_PATH "$$psp" ' (start it: systemctl --user enable --now podman.socket)')"; \
+		o+=(--group-add "$$pgid" -v "$$psp:/run/podman/podman.sock" -e CONTAINER_HOST=unix:///run/podman/podman.sock); \
+	fi; \
+	if [ "$$want_dn" = 1 ]; then o+=(--privileged --init -v /var/lib/docker -e DOCKER_NESTED=1); \
+		if [ -n "$$dws" ]; then o+=(-e "DOCKERD_WAIT_SECONDS=$$dws"); fi; fi; \
+	if [ "$$want_pn" = 1 ]; then \
+		if [ "$$want_dn" != 1 ]; then o+=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined --security-opt systempaths=unconfined --device /dev/net/tun); fi; \
+		o+=(-v "/home/$$rt_user/.local/share/containers"); \
+	fi; \
 	sec="$$(mktemp -d -p "$${XDG_RUNTIME_DIR:-/dev/shm}" docker-ubuntu.XXXXXX)"; \
 	trap 'rm -rf "$$sec"' EXIT; chmod 700 "$$sec"; m=(); \
 	if [ -n "$${GITHUB_PAT:-}" ]; then printf '%s' "$$GITHUB_PAT" > "$$sec/github_pat"; \
@@ -283,10 +402,14 @@ define run-image
 			chmod 644 "$$sec/public.key"; m+=(-v "$$sec/public.key:/run/host-gpg/public.key:ro" -e GPG_SIGNING_KEY); \
 		else echo "run: GPG_SIGNING_KEY not found in the host keyring; signing stays off" >&2; fi; \
 	fi; \
-	if [ "$$trust" != 1 ]; then echo "run: host ssh/gpg agents, ~/.ssh keys and the gh token are NOT forwarded (TRUST_CONTAINER=1 forwards them; see README)" >&2; fi; \
-	$(if $(findstring docker.sock,$(2)),echo "run: the host Docker socket is mounted$(comma) which gives this container root on the host$(comma) with or without TRUST_CONTAINER=1" >&2;) \
+	if [ "$$trust" != 1 ]; then echo "run: host ssh/gpg agents, ~/.ssh keys and the gh token are NOT forwarded (TRUST_CONTAINER=1 forwards them; see README)$(if $(_OPT_ON_LIST),$(comma) but $(_OPT_ON_LIST) can read them from the host)" >&2; fi; \
+	$(if $(call _opt_on,DOCKER_SOCKET),echo "run: DOCKER_SOCKET=1: the host Docker socket is mounted: any process in this container is root on the host" >&2;) \
+	$(if $(call _opt_on,PODMAN_SOCKET),echo "run: PODMAN_SOCKET=1: the host podman socket is forwarded: it acts as your host account (it can mount your home)$(comma) and so as root on the host the next time you use sudo or docker" >&2;) \
+	$(if $(call _opt_on,DOCKER_NESTED),echo "run: DOCKER_NESTED=1: --privileged (every host device and capability$(comma) no seccomp/AppArmor) plus passwordless sudo: any process in this container is root on the host" >&2;) \
+	$(if $(call _opt_on,PODMAN_NESTED),echo "run: PODMAN_NESTED=1: CAP_SYS_ADMIN with no seccomp$(comma) AppArmor or /proc masking lets sudo write host-global /proc/sys (kernel.core_pattern): any process in this container is root on the host" >&2;) \
 	$(if $(and $(SIGN_COMMITS),$(filter-out 1,$(SIGN_COMMITS))),echo "run: SIGN_COMMITS is set but not 1; ignored (only exactly 1 enables it)" >&2;) \
-	docker run -it --rm --tmpfs "/run/docker-ubuntu:uid=$$rt_uid,gid=$$rt_gid,mode=0700,size=16m" $(RUN_CREDS) "$${m[@]}" $(2) "$$rt_id" bash
+	$(if $(and $(DOCKERD_WAIT_SECONDS),$(if $(call _opt_on,DOCKER_NESTED),,1)),echo "run: DOCKERD_WAIT_SECONDS ignored (DOCKER_NESTED is not 1)" >&2;) \
+	docker run -it --rm --tmpfs "/run/docker-ubuntu:uid=$$rt_uid,gid=$$rt_gid,mode=0700,size=16m" $(RUN_CREDS) "$${m[@]}" "$${o[@]}" $(2) "$$rt_id" bash
 endef
 
 # make sure docker is installed
@@ -449,7 +572,7 @@ build-base-inline-cache: check-local-push check-env check-registry login
 build-base: check-env check-registry
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) --build-arg USER_UID=$(call _shq,$(USER_UID)) --build-arg USER_GID=$(call _shq,$(USER_GID)) --build-arg USER_NAME=$(call _shq,$(USER_NAME)) -t $(call _shq,$(IMAGE_NAME)) ./base
 
-#run-base: @ Run base image
+#run-base: @ Run base image (opt-ins: DOCKER_SOCKET=1 PODMAN_SOCKET=1 DOCKER_NESTED=1 PODMAN_NESTED=1; README "Containers inside")
 run-base: check-env check-registry check-host-paths
 	$(call run-image,$(IMAGE_NAME))
 
@@ -474,7 +597,7 @@ build-java-inline-cache: check-local-push check-env build-base login
 build-java: check-env build-base
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE_JAVA) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_JAVA_NAME)) ./java
 
-#run-java: @ Run java dev image
+#run-java: @ Run java dev image (container opt-ins as run-base)
 run-java: check-env check-registry check-host-paths
 	$(call run-image,$(IMAGE_JAVA_NAME))
 
@@ -499,7 +622,7 @@ build-dotnet-inline-cache: check-local-push check-env build-base login
 build-dotnet: check-env build-base
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_DOTNET_NAME)) ./dotnet
 
-#run-dotnet: @ Run dotnet dev image
+#run-dotnet: @ Run dotnet dev image (container opt-ins as run-base)
 run-dotnet: check-env check-registry check-host-paths
 	$(call run-image,$(IMAGE_DOTNET_NAME))
 
@@ -518,9 +641,9 @@ delete-dotnet: check-env
 build-go: check-env build-base
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE_GO) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_GO_NAME)) ./go
 
-#run-go: @ Run go dev image (DooD socket + cwd mount + the same runtime credentials as every run-*)
+#run-go: @ Run go dev image (+ cwd at ~/host_launchdir; container opt-ins as run-base; no Docker socket unless DOCKER_SOCKET=1)
 run-go: check-env check-registry check-host-paths
-	$(call run-image,$(IMAGE_GO_NAME),--group-add "$$(stat -c '%g' /var/run/docker.sock)" -v /var/run/docker.sock:/var/run/docker.sock -v "$$(pwd):/home/$$rt_user/host_launchdir" $(if $(GOPRIVATE),-e GOPRIVATE) --name docker-ubuntu-go)
+	$(call run-image,$(IMAGE_GO_NAME),-v "$$(pwd):/home/$$rt_user/host_launchdir" $(if $(GOPRIVATE),-e GOPRIVATE) --name docker-ubuntu-go)
 
 #push-go: @ Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1)
 push-go: check-go-push login build-go

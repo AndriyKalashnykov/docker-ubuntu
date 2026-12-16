@@ -7,7 +7,7 @@
 
 A layered set of Ubuntu-based development-environment Docker images. A common
 **base** image ships a broad cloud-native / DevOps toolchain (kubectl, helm,
-kustomize, k9s, kind, flux, conftest, opa, Docker-in-Docker, …); the **java**,
+kustomize, k9s, kind, flux, conftest, opa, Docker, podman, …); the **java**,
 **go** and **dotnet** variants build on it with their respective language stacks
 (dotnet ships every Microsoft-supported .NET SDK line side by side). Every
 mise-managed tool is pinned and Renovate-tracked (the Docker engine and apt packages
@@ -21,11 +21,21 @@ SDK's own NuGet deps, are not gated), cosign keyless-signed (each published imag
 also gets an SPDX SBOM workflow artifact), and published to GHCR through a
 Renovate-managed GitHub Actions pipeline.
 
+**Contents:** [Image hierarchy](#image-hierarchy) ·
+[Tooling & versions](#tooling--versions) · [Prerequisites](#prerequisites) ·
+[Quick start](#quick-start) ·
+[Containers inside a dev container (Docker and podman)](#containers-inside-a-dev-container-docker-and-podman) ·
+[Identity and credentials](#identity-and-credentials) ·
+[Shell profile](#shell-profile-and-per-language-settings) ·
+[Build an app inside the container](#build-a-java-go-or-net-app-inside-the-container) ·
+[Select a .NET SDK](#select-a-net-sdk) · [Make targets](#make-targets) ·
+[Environment variables](#environment-variables) · [CI/CD](#cicd) · [License](#license)
+
 ## Image hierarchy
 
 ```text
 ubuntu:26.04 (LTS)
-  └─ docker-ubuntu-base   base + DevOps toolchain (mise-managed) + Docker-in-Docker,
+  └─ docker-ubuntu-base   base + DevOps toolchain (mise-managed) + Docker and podman CLIs,
        │                   git, gpg, shared shell profile, runtime identity setup
        ├─ docker-ubuntu-java   + Java 25 LTS / Maven / Gradle
        ├─ docker-ubuntu-go     + Go toolchain & dev CLIs, kubebuilder, goreleaser,
@@ -61,6 +71,7 @@ The full strategy and the list of what is/ isn't mise-managed is documented in
 | `curl` + network | only for `make check-dotnet-support` (fetches Microsoft's `releases-index.json`) |
 | `gh`, logged in (optional) | your GitHub login inside `run-*`; with `TRUST_CONTAINER=1` also the `gh` token |
 | `gpg` with `user.signingkey` set (optional) | commit signing through your forwarded gpg-agent |
+| rootless podman with `podman.socket` (optional) | only for `PODMAN_SOCKET=1` (`systemctl --user enable --now podman.socket`) |
 | `GITHUB_PAT` (write:packages), `trivy` | only for `make login` / a local `push-*` to GHCR (CI publishes) |
 
 **All four images build with no host secrets and carry no identity**: the git
@@ -78,6 +89,7 @@ make run-java                   # pulls the published image (base, java, dotnet)
 make run-java TRUST_CONTAINER=1 # + your ssh-agent, gpg-agent signing, ~/.ssh keys and gh token
 make build-go && make run-go    # go is not published: build it first
 make build-dotnet               # build any image locally from this checkout
+make run-java DOCKER_SOCKET=1   # + docker inside, using your host's Docker: root on the host (see "Containers inside")
 ```
 
 `run-*` drops you into an interactive `bash` shell with the full toolchain on
@@ -86,9 +98,113 @@ make build-dotnet               # build any image locally from this checkout
 tmpfs at `/run/docker-ubuntu` for its runtime credentials; `run-base` / `run-java` /
 `run-dotnet` mount nothing else, so to work on a project, use the
 [`docker run -v` examples](#build-a-java-go-or-net-app-inside-the-container).
-`run-go` additionally bind-mounts the host Docker socket (Docker-out-of-Docker) and
-this repository's checkout at `~/host_launchdir`, and names the container
-`docker-ubuntu-go` (`--name`), so one runs at a time.
+`run-go` additionally bind-mounts this repository's checkout at `~/host_launchdir`
+and names the container `docker-ubuntu-go` (`--name`), so one runs at a time. No
+`run-*` mounts the host Docker socket unless you ask for it: running containers
+from inside a dev container is an opt-in, see
+[Containers inside a dev container](#containers-inside-a-dev-container-docker-and-podman).
+
+## Containers inside a dev container (Docker and podman)
+
+Every image (base, java, go, dotnet) has the `docker` CLI and `dockerd`, plus
+`podman`, `buildah` and `skopeo` **installed**. In a plain `make run-*` none of them
+can run a container: there is no Docker daemon to talk to, and podman fails with
+`cannot clone: Operation not permitted` because the default container profile
+forbids what it needs. Four opt-ins make them usable. Each works with every
+`run-*` target, is on only for exactly `1` (empty or `0` is off; any other value is
+refused), and is set on the command line or exported in your shell (a `.env` value
+is refused, as for `TRUST_CONTAINER`).
+
+**Read this first: three of the four make the container root on your host, and the
+fourth makes it you.** Use them only for containers you would trust with that.
+
+| Opt-in | What you get inside | What it grants or costs | Host needs | Example |
+|--------|---------------------|-------------------------|------------|---------|
+| `DOCKER_SOCKET=1` | `docker` uses your **host's** Docker daemon (Docker-out-of-Docker): containers you start are siblings on the host | **root on the host**: anyone with the Docker socket can mount `/` | a rootful Docker engine; the socket of your current `docker context` (`unix://` only), or `DOCKER_SOCKET_PATH` | `make run-go DOCKER_SOCKET=1` |
+| `PODMAN_SOCKET=1` | `podman` (as `podman --remote`, via `CONTAINER_HOST`) uses your host's **rootless** podman | **your host account**: it can mount your home directory (keys, tokens, shell profile), and so **root on the host** the next time you use `sudo` or `docker` (it can rewrite your `~/.bashrc` or `~/.ssh`) | `systemctl --user enable --now podman.socket`; the socket at `$XDG_RUNTIME_DIR/podman/podman.sock`, or `PODMAN_SOCKET_PATH` | `make run-java PODMAN_SOCKET=1` |
+| `DOCKER_NESTED=1` | a **separate** `dockerd` runs inside the container (Docker-in-Docker); its images and containers live in an anonymous volume that `--rm` deletes on exit | **root on the host**: `--privileged` (every host device and capability, no seccomp or AppArmor) plus the image's passwordless `sudo` | nothing beyond Docker | `make run-base DOCKER_NESTED=1` |
+| `PODMAN_NESTED=1` | rootless `podman` runs its own containers inside (storage in an anonymous volume, network through slirp4netns) | **root on the host**: `CAP_SYS_ADMIN` with no seccomp, AppArmor or `/proc` masking lets `sudo` write host-global `/proc/sys` settings such as `kernel.core_pattern` (a command the host kernel runs as root; measured writable) | nothing beyond Docker | `make run-dotnet PODMAN_NESTED=1` |
+
+**Combinations.** Two pairs are refused: `DOCKER_SOCKET=1` with
+`DOCKER_NESTED=1` (both own `/var/run/docker.sock` inside), and `PODMAN_SOCKET=1`
+with `PODMAN_NESTED=1` (`CONTAINER_HOST` sends every podman call to the host, so
+nothing would run nested). Any other combination works: for example
+`make run-java DOCKER_SOCKET=1 PODMAN_SOCKET=1` gives both host engines,
+`make run-base DOCKER_NESTED=1 PODMAN_NESTED=1` runs both inside (`--privileged`
+already covers what podman needs), and `make run-go DOCKER_NESTED=1 PODMAN_SOCKET=1`
+pairs an inner dockerd with your host's podman.
+
+**The warnings.** Each active opt-in prints one line on stderr when the container
+starts, so the grant is never silent; each line ends with what it grants:
+
+| Line starts with | Ends with |
+|------------------|-----------|
+| `run: DOCKER_SOCKET=1: the host Docker socket is mounted` | `any process in this container is root on the host` |
+| `run: PODMAN_SOCKET=1: the host podman socket is forwarded` | `it acts as your host account (it can mount your home), and so as root on the host the next time you use sudo or docker` |
+| `run: DOCKER_NESTED=1: --privileged` | `any process in this container is root on the host` |
+| `run: PODMAN_NESTED=1: CAP_SYS_ADMIN with no seccomp` | `any process in this container is root on the host` |
+| `docker-nested: dockerd is running inside this container` | (`DOCKER_NESTED=1`) the inner daemon is up; its log is `/var/log/dockerd-nested.log` |
+| `docker-nested: not waiting (DOCKERD_WAIT_SECONDS=0)` | (`DOCKER_NESTED=1`) dockerd is still starting; `docker` may find no socket for a few seconds |
+
+**An opt-in voids what `TRUST_CONTAINER` off protects.** Leaving
+`TRUST_CONTAINER` off keeps your agents, `~/.ssh` keys and `gh` token out of the
+container, but a container that is root on the host, or acts as your host account,
+can read them from the host anyway. So with any opt-in on, the start-up notice says
+so: `... are NOT forwarded (...), but DOCKER_SOCKET=1 can read them from the host`
+(naming every active opt-in). With `TRUST_CONTAINER=1` as well nothing changes:
+the container could already reach them.
+
+**Troubleshooting.**
+
+- `no socket there` for `DOCKER_SOCKET_PATH`: the Docker daemon is not running
+  (start it: `sudo systemctl enable --now docker`), or your current context points
+  elsewhere. Check `docker context ls`; a `tcp://`
+  or `ssh://` context is refused (only a local socket can be mounted), so set
+  `DOCKER_SOCKET_PATH=/path/to/docker.sock`.
+- `no socket there` for `PODMAN_SOCKET_PATH`, or `XDG_RUNTIME_DIR is empty`:
+  start the user socket with `systemctl --user enable --now podman.socket` (in a
+  login session, where `XDG_RUNTIME_DIR` is set), or pass `PODMAN_SOCKET_PATH`.
+- `rootless or userns-remapped Docker engine is not supported yet`: with a rootless
+  (or `userns-remap`) Docker engine, a forwarded socket is owned by an unmapped
+  root inside the container. Not supported; `DOCKER_NESTED=1` and `PODMAN_NESTED=1`
+  on a rootless engine are untested.
+- A path with `:` or `,` is refused (it would break `docker run -v`), as is one
+  with whitespace or `* ? [`.
+- Restarted the host daemon or `podman.socket`? Restart the container: the old
+  bind mount still points at the removed socket.
+- `docker info failed: the Docker daemon is not running, or docker is
+  podman-docker`: all four opt-ins require a Docker engine as the outer engine; a
+  host whose `docker` is the podman-docker shim is not supported. The socket
+  opt-ins check it (`docker info`, plus `docker context` for `DOCKER_SOCKET`); the
+  nested ones are untested there.
+- `has no DEV_NESTED_OPTINS=1 (built before the nested opt-ins)`: the image
+  predates `DOCKER_NESTED`/`PODMAN_NESTED` (it has no dockerd start-up and no
+  podman storage set-up), so they would silently do nothing. Rebuild it
+  (`make build-java`, …) or pull a newer published one.
+- `DOCKER_NESTED=1` but `docker info` fails inside: the start-up line says
+  `dockerd exited before it was ready` or `did not come up within Ns`, followed by
+  the tail of `/var/log/dockerd-nested.log`; it needs the `--privileged` the opt-in
+  adds. `DOCKERD_WAIT_SECONDS` (shell or command line, `0`-`9999`, default 20)
+  bounds the wait: `make run-base DOCKER_NESTED=1 DOCKERD_WAIT_SECONDS=60` (`0`
+  does not wait: dockerd keeps starting in the background, so the first `docker`
+  command may find no socket yet). Set without `DOCKER_NESTED=1` it is ignored, with
+  one warning line. Under
+  `--network none` sudo also prints `unable to resolve host`; it is harmless.
+- Docker Desktop for Linux: `DOCKER_SOCKET=1` is not supported there (untested).
+  Its context socket (`~/.docker/desktop/docker.sock`) is on your host while the
+  daemon runs in Desktop's VM, and the path the recipe checks and mounts is the
+  host's, not the VM's socket.
+- `PODMAN_SOCKET=1` and a podman version mismatch (untested): the container's
+  podman is Ubuntu 26.04's, used as a remote client of your host's podman service.
+  A client and service of different major versions may refuse each other or fail
+  on some commands; compare `podman --version` inside with `podman version` on the
+  host.
+
+The smoke test runs `DOCKER_NESTED` (the nested dockerd builds a `FROM scratch`
+image from the image's static `yq` and runs it) and `PODMAN_NESTED` (it runs the
+same binary with `podman run --rootfs`; overlay storage, slirp4netns, `podman
+unshare`) offline in every image; the make side (flags, refusals, warnings) is
+covered by `make lint`.
 
 ## Identity and credentials
 
@@ -124,10 +240,15 @@ make run-go SIGN_COMMITS=1                     # nothing forwarded; sign with a 
 process in the container can *use* them while it runs: ssh to any host with any key
 in your agent (and remove keys from it), sign, and **decrypt** anything encrypted to
 a GPG key whose passphrase is cached. The `gh` token can write to all your
-repositories. `run-go` also mounts the Docker socket, which is root on the host
-whatever this setting. Turn it on for containers you trust. Without it, `run-*`
-prints a notice that nothing was forwarded; with it, only the signing result is
-reported.
+repositories. Turn it on for containers you trust. Without it, `run-*` prints a
+notice that nothing was forwarded; with it, only the signing result is reported.
+Leaving it off protects you only while no container opt-in is on:
+`DOCKER_SOCKET=1`, `DOCKER_NESTED=1` and `PODMAN_NESTED=1` make the container root
+on the host, and `PODMAN_SOCKET=1` makes it your host account (and so root the next
+time you use `sudo` or `docker`), so any of them can
+read your agents, keys and token from the host whatever this setting (the notice
+then names the opt-in; see
+[Containers inside](#containers-inside-a-dev-container-docker-and-podman)).
 
 Forwarded sockets, mounted key files (`~/.ssh/id_*`, `GPG_SECRET_KEY_FILE`, mode
 0600) and files written to bind mounts work only when your host uid is the image
@@ -323,21 +444,21 @@ Run `make help` for the authoritative list.
 | `smoke-red` | RED-prove the smoke check on throwaway broken images (needs base + java + dotnet built) |
 | `build-base-inline-cache` | Build remote cache for the base image |
 | `build-base` | Build base image |
-| `run-base` | Run base image |
+| `run-base` | Run base image (opt-ins: DOCKER_SOCKET=1 PODMAN_SOCKET=1 DOCKER_NESTED=1 PODMAN_NESTED=1; [README "Containers inside"](#containers-inside-a-dev-container-docker-and-podman)) |
 | `push-base` | Push base image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image) |
 | `delete-base` | Delete base image locally |
 | `build-java-inline-cache` | Build remote cache for the java dev image |
 | `build-java` | Build java dev image |
-| `run-java` | Run java dev image |
+| `run-java` | Run java dev image ([container opt-ins](#containers-inside-a-dev-container-docker-and-podman) as run-base) |
 | `push-java` | Push java dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image) |
 | `delete-java` | Delete java dev image locally |
 | `build-dotnet-inline-cache` | Build remote cache for the dotnet dev image |
 | `build-dotnet` | Build dotnet dev image (supported .NET SDK lines, default = newest) |
-| `run-dotnet` | Run dotnet dev image |
+| `run-dotnet` | Run dotnet dev image ([container opt-ins](#containers-inside-a-dev-container-docker-and-podman) as run-base) |
 | `push-dotnet` | Push dotnet dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image) |
 | `delete-dotnet` | Delete dotnet dev image locally |
 | `build-go` | Build go dev image (no secrets — image is credential-free) |
-| `run-go` | Run go dev image (DooD socket + cwd mount + the same runtime credentials as every run-*) |
+| `run-go` | Run go dev image (+ cwd at ~/host_launchdir; [container opt-ins](#containers-inside-a-dev-container-docker-and-podman) as run-base; no Docker socket unless DOCKER_SOCKET=1) |
 | `push-go` | Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1) |
 | `delete-go` | Delete go dev image locally |
 | `build-all` | Build base + go + java + dotnet images |
@@ -356,7 +477,7 @@ Run `make help` for the authoritative list.
 ## Environment variables
 
 All optional. Precedence for the runtime variables (`USER_*`, `GIT_USER_*`,
-`GITHUB_USER`, `GPG_*`, `TRUST_CONTAINER`, `SIGN_COMMITS`, `GOPRIVATE`): make command line > shell
+`GITHUB_USER`, `GPG_*`, `TRUST_CONTAINER`, `SIGN_COMMITS`, `GOPRIVATE`, the container opt-ins): make command line > shell
 env (an empty export switches a value off) > `.env` > default. `.env` is data, not
 make code: `scripts/env-load.sh` validates it line by line, and make refuses the
 whole file on any bad line or disallowed key. `make -e` is refused. Exceptions are
@@ -368,6 +489,9 @@ marked in the table; [`.env.example`](.env.example) documents the runtime ones.
 | `GITHUB_USER` | GitHub login for the HTTPS credential and `make login` (default: host `gh` login) |
 | `GPG_SIGNING_KEY` | signing key for the forwarded gpg-agent (default: host `user.signingkey`) |
 | `TRUST_CONTAINER` | **command line or shell only** (refused in `.env`). `1` forwards your ssh-agent, gpg-agent, `~/.ssh` keys and `gh` token into `run-*` |
+| `DOCKER_SOCKET`, `PODMAN_SOCKET`, `DOCKER_NESTED`, `PODMAN_NESTED` | **command line or shell only** (refused in `.env`). `1` lets containers run inside `run-*`: see [Containers inside a dev container](#containers-inside-a-dev-container-docker-and-podman) |
+| `DOCKER_SOCKET_PATH`, `PODMAN_SOCKET_PATH` | **command line or shell only** (refused in `.env`). the host socket to forward (default: the current `docker context`'s `unix://` socket; `$XDG_RUNTIME_DIR/podman/podman.sock`) |
+| `DOCKERD_WAIT_SECONDS` | **command line or shell only** (refused in `.env`). With `DOCKER_NESTED=1`: how long the container waits for its dockerd, `0`-`9999` seconds (default 20; `0` does not wait); any other value is refused. Without `DOCKER_NESTED=1` it is ignored with a warning |
 | `SIGN_COMMITS` | `1` signs commits with the container's throwaway SSH key when no agent is forwarded and no key or key file is mounted |
 | `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE` | **command line or shell only** (refused in `.env`). GPG key file fallback for hosts without a gpg-agent |
 | `GOPRIVATE` | `run-go` only: your private module paths/hosts, comma-separated (default: `github.com/<GITHUB_USER>`); runtime only, never baked into an image |

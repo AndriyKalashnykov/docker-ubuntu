@@ -60,7 +60,7 @@ Besides the image and `pi-*` cases it has 16 shell-layer `s*` cases (s1–s16).
 Lint tools
 run as pinned container images (`HADOLINT_VERSION`/`ACTIONLINT_VERSION`/`RENOVATE_VERSION`
 in the Makefile, tag@digest, `--network none`, `--pull never`), so local and CI use the same versions.
-They are pulled off Docker Hub (anonymous CI pulls there were refused on 2026-12-16):
+They are not pulled from Docker Hub (anonymous CI pulls there were refused on 2026-12-16):
 `*_IMAGE` = `ghcr.io/hadolint/hadolint`, `mirror.gcr.io/rhysd/actionlint`,
 `ghcr.io/renovatebot/renovate` at the same tag@digest, made local first by
 `scripts/docker-pull-retry.sh` (3 attempts, waits 10/30 s, `DOCKER_PULL_ATTEMPTS`/
@@ -304,7 +304,7 @@ space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
 `HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
 the pattern unexpanded), and in `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` only while
 that opt-in is on, printing the variable names only. `scripts/check-env-test.sh` (in
-`make lint`, 226 cases) RED-proves the loader, that `OPTIN_SEE` names an existing
+`make lint`, 227 cases) RED-proves the loader, that `OPTIN_SEE` names an existing
 heading, make's guards (incl. `MAKEFILES`, `check-host-paths`, the derived grep),
 precedence, `make help` with a `.env` present, `run-*` starting the container by image
 ID (`sha256:` and bare hex), the pull of an absent image (argv, call order `image ls`,
@@ -509,10 +509,10 @@ manager reports dotnet as unsupported-datasource).
 The Dependency Dashboard's "Detected Dependencies" lists every update Renovate found,
 including ones a rule disables (`dotnet-sdk` major bumps); branches are planned only after
 disabled updates are filtered. "Pending Status Checks" entries are `minimumReleaseAge`
-holds, not failures. Read-only local check of what it would do: `export
-GITHUB_COM_TOKEN="$(gh auth token)"`, then `docker run --rm -e GITHUB_COM_TOKEN -e
+holds, not failures. Read-only local check of what it would do:
+`GITHUB_COM_TOKEN="$(gh auth token)" docker run --rm -e GITHUB_COM_TOKEN -e
 LOG_LEVEL=debug -e LOG_FORMAT=json -v "$PWD":/repo:ro -w /repo
-renovate/renovate:<RENOVATE_VERSION> --platform=local --dry-run=lookup`, and read the
+ghcr.io/renovatebot/renovate:<RENOVATE_VERSION> --platform=local --dry-run=lookup`, and read the
 "flattened updates found" and "Returning N branch(es)" lines. `mise latest <tool>` can lag
 upstream by about a day; for freshness use `gh api repos/<owner>/<repo>/releases/latest`
 or that lookup.

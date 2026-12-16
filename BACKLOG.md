@@ -226,7 +226,7 @@ a change must follow. Remove an item in the change that completes it.
   only evidence it honours the directive). Untested idea: print the daemon's
   BuildKit version next to the recorded one so a drift is visible.
 - **Watch: renovate/renovate 45.39.1 PR** — confirm Renovate opens the PR once the
-  7-day hold passes. A local lookup got no `releaseTimestamp` for this Docker Hub image,
-  so a timestamp-required hold could keep it back forever; the hosted app merged #355
-  (45.25.0) and #358 (45.25.2) after their holds, so it does get timestamps there. Close
+  7-day hold passes. A local lookup was refused by Docker Hub with HTTP 403 on the tags API,
+  so the release timestamp could not be read; the hosted app merged #355
+  (45.25.0) and #358 (45.25.2) after their holds. Close
   this item when the PR appears.

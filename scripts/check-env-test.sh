@@ -809,7 +809,7 @@ fi
 # deeper than that key. Entries may be '..', ".." or bare, with a trailing comment.
 see_filter_verdict() {  # $1 = workflow file, $2 = repo path; prints "" if matched, else the reason
     local see_in_filter=0 see_msg='' see_nlist=0 see_nparsed=0 see_key_ind see_block l r g
-    if grep -E '^[[:space:]]*predicate-quantifier:' "$1" >/dev/null 2>&1; then
+    if grep -E '^[[:space:]]*["'\'']?predicate-quantifier["'\'']?[[:space:]]*:' "$1" >/dev/null 2>&1; then
         printf '%s\n' "cannot evaluate: predicate-quantifier is set (only the default 'some' is modelled)"
         return 0
     fi
@@ -909,6 +909,7 @@ see_ki=8
 see_fx see-fx-key-indent-8     docs/x.md     '^$' "          - 'docs/**'"
 see_ki=12
 see_fx see-fx-quantifier       docs/x.md     '^cannot evaluate: predicate-quantifier is set' "              - 'docs/**'" "          predicate-quantifier: 'every'"
+see_fx see-fx-quantifier-quoted docs/x.md     '^cannot evaluate: predicate-quantifier is set' "              - 'docs/**'" "          \"predicate-quantifier\": every"
 
 # The no-pull invariant must have looked at the present-image run cases, not at none.
 n=$((n + 1))

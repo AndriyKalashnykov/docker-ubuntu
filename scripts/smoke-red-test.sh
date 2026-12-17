@@ -319,6 +319,24 @@ mkimg pi-gobuild-marker "$BASE_IMG" "mkdir -p $IMG_HOME/.cache/go-build && opens
 # A cache location the image user's go env names (a fake go here: base has none) is
 # checked like the default ones.
 mkimg pi-goenv-cache    "$BASE_IMG" "printf '#!/bin/sh\\necho /opt/gm\\necho /opt/gc\\n' | sudo tee /usr/local/bin/go >/dev/null && sudo chmod 755 /usr/local/bin/go && sudo mkdir -p /opt/gc/ab && printf 'x\\n' | sudo tee /opt/gc/ab/ab00-d >/dev/null && go env GOMODCACHE GOCACHE | tail -1 | grep -qx /opt/gc"
+# A go whose stderr carries a warning (real go 1.27.5 prints one when /tmp holds a
+# go.mod; the probe runs in /tmp) and whose stdout is the default paths must PASS:
+# stderr is not part of the answer.
+mkimg pi-goenv-stderr   "$BASE_IMG" "printf '#!/bin/sh\\necho go: warning: ignoring go.mod in system temp root /tmp >&2\\necho %s\\necho %s\\n' $IMG_HOME/go/pkg/mod $IMG_HOME/.cache/go-build | sudo tee /usr/local/bin/go >/dev/null && sudo chmod 755 /usr/local/bin/go && go env 2>&1 >/dev/null | grep -q '^go: warning'"
+# A go that never exits must fail the probe within its time limit (the limit runs
+# inside the container) and leave no container behind.
+mkimg pi-goenv-hang     "$BASE_IMG" "printf '#!/bin/sh\\nsleep 3600\\n' | sudo tee /usr/local/bin/go >/dev/null && sudo chmod 755 /usr/local/bin/go && test -x /usr/local/bin/go"
+# A go found only through the entrypoint (in a directory only `mise activate` puts on
+# PATH, not the image ENV's) must fail: both modes have to agree.
+mkimg pi-goenv-oneside  "$BASE_IMG" "d=\$(ls -d $INSTALLS/yq/*/ | head -1) && printf '#!/bin/sh\\necho %s\\necho %s\\n' $IMG_HOME/go/pkg/mod $IMG_HOME/.cache/go-build > \${d}go && chmod 755 \${d}go && ! command -v go"
+goenv_hang() {  # goenv_hang IMAGE: the check with a 3 s go env limit, then a leftover-container count
+  local rc=0 left
+  PUBLIC_IMAGE_GOENV_TIMEOUT=3 "$PUBLIC" "$1" || rc=$?
+  left="$(docker ps -aq --filter "ancestor=$1" || echo docker-ps-failed)"
+  echo "leftover-containers=$(grep -c . <<< "$left" || true)"
+  if [ -n "$left" ]; then xargs -r docker rm -f <<< "$left" >/dev/null 2>&1 || true; fi
+  return "$rc"
+}
 # No /home/* at all (and WORKDIR / so docker does not re-create it): only /root's two
 # Go cache paths are checked, below the floor of 4.
 mkenv pi-no-home        "$BASE_IMG" "RUN sudo rm -rf $IMG_HOME"$'\n'"WORKDIR /"
@@ -430,6 +448,9 @@ expect pi-gomod-empty-ok pass 'PUBLIC-IMAGE: PASS &&& go cache check \([^)]*\): 
 expect pi-cache-pem     fail "PEM private key\\(s\\) in the image: .*${IMG_HOME_RE}/\\.cache/probe/key\\.pem &&& PEM private key\\(s\\) in the image: .*${IMG_HOME_RE}/go/pkg/sumdb/probe/key\\.pem" "$PUBLIC" "${tag_prefix}-pi-cache-pem"
 expect pi-gobuild-marker fail "${IMG_HOME_RE}/\\.cache/go-build/README \\(a go marker holding a private-key or token header\\) &&& ${IMG_HOME_RE}/\\.cache/go-build/trim\\.txt \\(a go marker that is not one line of digits\\)" "$PUBLIC" "${tag_prefix}-pi-gobuild-marker"
 expect pi-goenv-cache   fail 'go cache check \([^)]*\): [0-9]+ default path\(s\) checked .* \+ 2 from go env &&& Go module/build cache content in the image .*/opt/gc \([1-9][0-9]* entries' "$PUBLIC" "${tag_prefix}-pi-goenv-cache"
+expect pi-goenv-stderr-ok pass "PUBLIC-IMAGE: PASS &&& go env probe \\([^)]*\\): entrypoint:ok,bypass:ok; GOMODCACHE=${IMG_HOME_RE}/go/pkg/mod GOCACHE=${IMG_HOME_RE}/\\.cache/go-build\$ &&& \\+ 0 from go env" "$PUBLIC" "${tag_prefix}-pi-goenv-stderr"
+expect pi-goenv-hang    fail 'the go env probe \(entrypoint\) failed: failed: timed out after 3s \(rc=124\) &&& the go env probe \(bypass\) failed: failed: timed out after 3s \(rc=124\) &&& ^leftover-containers=0$' goenv_hang "${tag_prefix}-pi-goenv-hang"
+expect pi-goenv-oneside fail 'go is found through the entrypoint or without it, not both \(entrypoint:ok,bypass:absent\)' "$PUBLIC" "${tag_prefix}-pi-goenv-oneside"
 expect pi-no-home       fail 'the Go cache check examined too few paths \(2 < 4' "$PUBLIC" "${tag_prefix}-pi-no-home"
 expect pi-ssh-host-key  fail 'credential files baked.*/etc/ssh/ssh_host_ed25519_key' "$PUBLIC" "${tag_prefix}-pi-ssh-host-key"
 expect pi-env-root-pwd   fail 'variable has a value in image history/env/labels: .*ROOT_PWD' "$PUBLIC" "${tag_prefix}-pi-env-root-pwd"

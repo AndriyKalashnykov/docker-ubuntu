@@ -176,20 +176,24 @@ pulls in `ssl-cert` fails on its snakeoil key; pruned, so left to the Trivy
 `--secrets`/CI scan: the same mise/Maven/NuGet/.NET trees); content in a Go cache
 (`go/pkg/mod` and `.cache/go-build` in `/root` and every `/home/*`, plus the image
 user's `go env GOMODCACHE GOCACHE` when they differ, asked offline through the
-entrypoint and without it, must be absent or empty real directories; go-build may
+entrypoint and without it (stdout only; each under `timeout` inside the container,
+`PUBLIC_IMAGE_GOENV_TIMEOUT`, default 60 s; a timeout, a failure, a relative path or
+go found in one mode only fails), must be absent or empty real directories; go-build may
 keep only the README (≤ 4096 B, no key/token header) and trim.txt (one line of
 digits) that `go clean -cache` writes back; a failed find is a failure, not an
 empty cache; fails when fewer than 4 default paths were checked); an unlocked
 `/etc/shadow` account; or a bare run whose commit is not unsigned-placeholder.
-`make smoke-red` has a failing `pi-*` case (43, plus the `pi-healthy`,
-`pi-env-pwd-ok` and `pi-gomod-empty-ok` pass controls) for 13 of
-check-public-image.sh's 29 `bad` sites — every content check (the Go cache one by
+`make smoke-red` has a failing `pi-*` case (45, plus the `pi-healthy`,
+`pi-env-pwd-ok`, `pi-gomod-empty-ok` and `pi-goenv-stderr-ok` pass controls) for 15 of
+check-public-image.sh's 30 `bad` sites — every content check (the Go cache one by
 `pi-gomod-pem`, `pi-gobuild-cache`, `pi-gobuild-marker` and `pi-goenv-cache`; a key
-under `~/.cache`/`~/go/pkg` by `pi-cache-pem`) and the Go cache path floor
-(`pi-no-home`); the real Trivy `--secrets` case runs only
+under `~/.cache`/`~/go/pkg` by `pi-cache-pem`), the Go cache path floor
+(`pi-no-home`), the go env probe failing (`pi-goenv-hang`: a `go` that never exits,
+3 s limit, and no container left behind) and go found in one mode only
+(`pi-goenv-oneside`); the real Trivy `--secrets` case runs only
 with the CI-pinned trivy on PATH (else it is a SKIP); the other probe-did-not-run guards
-(including the homes floor and the go env probe), the Go cache read-error and go env
-path checks, the bare-run commit checks (COMMIT/IDENT/GPGSIGN), the
+(including the homes floor), the Go cache read-error, go env relative-path and
+entrypoint/bypass disagreement checks, the bare-run commit checks (COMMIT/IDENT/GPGSIGN), the
 trivy-missing/unreadable-pin preconditions and the `SECRET_VARS` parse (exit 2) have
 no case.
 

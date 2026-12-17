@@ -43,8 +43,12 @@
 #      and .cache/go-build is absent or holds only the two markers `go clean -cache`
 #      re-creates (README: <= 4096 B, no key/token header; trim.txt: one line of
 #      digits; measured, go 1.27), and the same for the image user's own `go env
-#      GOMODCACHE GOCACHE` (asked offline through the entrypoint and bypassing it)
-#      when they name other paths; root's go env is not asked (root's defaults are
+#      GOMODCACHE GOCACHE` (asked offline through the entrypoint and bypassing it,
+#      each under `timeout` inside the container, PUBLIC_IMAGE_GOENV_TIMEOUT seconds,
+#      default 60; a timeout, a failure, or go present in one mode only, fails)
+#      when they name other paths; that answer comes from the image's own go, so a
+#      hostile image could name other paths, but the default paths above are always
+#      checked regardless; root's go env is not asked (root's defaults are
 #      the /root paths above, and an image ENV override reaches the image user's go
 #      env too), so a cache location set only for root (/root/.config/go/env) is
 #      covered only by the --secrets / CI Trivy layer scan;
@@ -60,6 +64,10 @@
 # Each check prints how much it examined, so an empty probe cannot pass silently.
 # Usage: scripts/check-public-image.sh [--secrets] IMAGE
 set -uo pipefail
+# Seconds the image's `go env` may take, per mode (section 3a); 1-3600.
+GOENV_TIMEOUT="${PUBLIC_IMAGE_GOENV_TIMEOUT:-60}"
+[[ $GOENV_TIMEOUT =~ ^[1-9][0-9]{0,3}$ ]] && [ "$GOENV_TIMEOUT" -le 3600 ] \
+  || { echo "ERROR: PUBLIC_IMAGE_GOENV_TIMEOUT must be 1-3600 seconds" >&2; exit 2; }
 secrets=0
 if [ "${1:-}" = --secrets ]; then secrets=1; shift; fi
 img="${1:?usage: $0 [--secrets] IMAGE}"
@@ -177,22 +185,43 @@ cfg="$(grep -h '^CFG=' <<< "$inside"$'\n'"$inside_root" | sort -u || true)"
 
 # 3a. where the image user's go puts its caches (GOMODCACHE, GOCACHE), offline, through
 # the entrypoint (what run-* sees) and bypassing it (docker exec / CI container steps).
-# Paths that differ from the defaults section 3 checks are checked there too.
+# Paths that differ from the defaults section 3 checks are checked there too (only
+# absolute ones are passed on; a relative one is reported here, once).
+# The answer comes from the image's own go: a hostile image could name other paths,
+# but section 3 always checks the default paths regardless.
+# Time limit: every probe in this script runs the image's own binaries (bash, git,
+# find, grep, ...), and an image that replaced one with something that never exits
+# would hang that probe; this is the one probe that runs a toolchain binary base does
+# not ship (go comes from a variant, or from any image), so it alone is bounded, by
+# `timeout` INSIDE the container: killing the host-side docker run would leave the
+# --rm container running. go's output goes to files, not a pipe, so a grandchild that
+# outlives the kill cannot hold the probe open; the probe's bash is PID 1, so its exit
+# stops the container and every process left in it. stdout is the answer; stderr
+# (e.g. "go: warning: ignoring go.mod in system temp root /tmp") is shown only when go
+# fails.
 # shellcheck disable=SC2016  # expanded inside the container, on purpose
 GOENVPROBE='command -v go >/dev/null 2>&1 || { echo GOENV=absent; exit 0; }
-  o="$(go env GOMODCACHE GOCACHE 2>&1)"; rc=$?
-  if [ "$rc" -ne 0 ]; then echo "GOENV=failed rc=$rc: $(head -c 200 <<< "$o" | tr "\n" " ")"; exit 0; fi
-  { IFS= read -r m; IFS= read -r b; } <<< "$o"
+  command -v timeout >/dev/null 2>&1 || { echo "GOENV=failed: no timeout command in the image"; exit 0; }
+  so="$(mktemp)" && se="$(mktemp)" || { echo "GOENV=failed: mktemp failed"; exit 0; }
+  rc=0; timeout -k 5 "$GOENV_TIMEOUT" go env GOMODCACHE GOCACHE >"$so" 2>"$se" </dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    124|137) echo "GOENV=failed: timed out after ${GOENV_TIMEOUT}s (rc=$rc)"; exit 0 ;;
+    *) echo "GOENV=failed: rc=$rc: $(head -c 200 "$se" | tr "\n" " ")"; exit 0 ;;
+  esac
+  { IFS= read -r m; IFS= read -r b; } < "$so"
   printf "GOENV_MOD=%s\nGOENV_BUILD=%s\nGOENV=ok\n" "$m" "$b"'
-go_mod=""; go_build=""; goenv_runs=""; goenv_seen=""
+go_mod=""; go_build=""; goenv_runs=""; goenv_seen=""; goenv_st=""
 for gmode in entrypoint bypass; do
+  grc=0
   if [ "$gmode" = entrypoint ]; then
-    gout="$(docker run --rm --network none -w /tmp "$img" bash -c "$GOENVPROBE" 2>/dev/null)"
+    gout="$(docker run --rm --network none -w /tmp -e GOENV_TIMEOUT="$GOENV_TIMEOUT" "$img" bash -c "$GOENVPROBE" 2>"$herr")" || grc=$?
   else
-    gout="$(docker run --rm --network none -w /tmp --entrypoint bash "$img" -c "$GOENVPROBE" 2>/dev/null)"
+    gout="$(docker run --rm --network none -w /tmp -e GOENV_TIMEOUT="$GOENV_TIMEOUT" --entrypoint bash "$img" -c "$GOENVPROBE" 2>"$herr")" || grc=$?
   fi
   gst="$(sed -n 's/^GOENV=//p' <<< "$gout" | head -1)"
-  goenv_runs="$goenv_runs${goenv_runs:+,}$gmode:${gst%% *}"
+  goenv_runs="$goenv_runs${goenv_runs:+,}$gmode:${gst%%[: ]*}"
+  goenv_st="$goenv_st${goenv_st:+ }${gst%%[: ]*}"
   case "$gst" in
     absent) ;;
     ok)
@@ -206,14 +235,21 @@ for gmode in entrypoint bypass; do
         bad "go env answers differently through the entrypoint and without it (GOMODCACHE $go_mod/$gm, GOCACHE $go_build/$gb)"
       fi
       go_mod="$gm"; go_build="$gb"; goenv_seen=1 ;;
-    *) bad "the go env probe ($gmode) failed: ${gst:-no verdict}" ;;
+    *) bad "the go env probe ($gmode) failed: ${gst:-no verdict} (docker rc=$grc; stderr: $(head -c 200 "$herr" | tr '\n' ' '))" ;;
   esac
 done
+case "$goenv_st" in
+  "ok absent"|"absent ok") bad "go is found through the entrypoint or without it, not both (${goenv_runs})" ;;
+esac
 echo "go env probe ($img): ${goenv_runs}; GOMODCACHE=${go_mod:-?} GOCACHE=${go_build:-?}"
+# Only absolute paths go on to section 3 (a relative one was reported above).
+go_mod_abs=""; go_build_abs=""
+[ "${go_mod:0:1}" != / ] || go_mod_abs="$go_mod"
+[ "${go_build:0:1}" != / ] || go_build_abs="$go_build"
 
 # 3. credential files in every home, and locked accounts (as root, entrypoint bypassed)
 # shellcheck disable=SC2016  # expanded inside the container, on purpose
-files="$(docker run --rm --network none -u 0 --entrypoint bash -e TOKEN_RE="$TOKEN_RE" -e NAME_RE="$NAME_RE" -e GO_MODCACHE="$go_mod" -e GO_BUILDCACHE="$go_build" "$img" -c '
+files="$(docker run --rm --network none -u 0 --entrypoint bash -e TOKEN_RE="$TOKEN_RE" -e NAME_RE="$NAME_RE" -e GO_MODCACHE="$go_mod_abs" -e GO_BUILDCACHE="$go_build_abs" "$img" -c '
   n=0
   for h in /root /home/*; do
     [ -d "$h" ] || continue
@@ -322,7 +358,7 @@ files="$(docker run --rm --network none -u 0 --entrypoint bash -e TOKEN_RE="$TOK
   done
   for x in "mod:${GO_MODCACHE:-}" "build:${GO_BUILDCACHE:-}"; do
     r="${x%%:*}"; d="${x#*:}"
-    case "$d" in ""|off) continue ;; /*) ;; *) echo "GOCACHE=$d (go env path is not absolute)"; continue ;; esac
+    case "$d" in /*) ;; *) continue ;; esac  # only absolute paths are passed (3a reports others)
     case "$gseen" in *"|$d|"*) continue ;; esac
     gx=$((gx+1)); gseen="$gseen|$d|"
     gcheck "$r" "$d"

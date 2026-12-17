@@ -267,7 +267,12 @@ run_case reuse-floating-refused     2 ''       'floating tags move only with --t
 run_case reuse-usage                2 ''       'usage: .*--reuse-local'   '^docker' 0 - -- "$PUB" --reuse-local "$R" 26.04
 run_case pub-usage                  2 ''       'usage:'                   '^docker' 0 - -- "$PUB" "$R" 26.04
 run_case pub-bad-tag                2 ''       'is not a valid tag'       '^docker' 0 - -- "$PUB" "$R" 26.04 'sha 1'
-run_case tags-only-bad-tag          2 ''       "'la test' is not a valid tag" '^docker' 0 - "PUBLISH_EXPECT_DIGEST=$DIG_A" \
+# <key-tag> must be sha-<7 hex> in every mode: a floating tag as the key is refused.
+run_case pub-key-not-sha            2 ''       '<key-tag> must be sha-<7' '^(docker|gh)' 0 - -- "$PUB" "$R" 26.04 latest
+run_case reuse-key-not-sha          2 ''       '<key-tag> must be sha-<7' '^(docker|gh)' 0 - -- "$PUB" --reuse-local "$R" 26.04 sha-123456
+run_case tags-only-key-not-sha      2 ''       '<key-tag> must be sha-<7' '^(docker|gh)' 0 - "PUBLISH_EXPECT_DIGEST=$DIG_A" \
+  -- "$PUB" --tags-only "$R" 26.04 latest
+run_case tags-only-bad-tag         2 ''       "'la test' is not a valid tag" '^docker' 0 - "PUBLISH_EXPECT_DIGEST=$DIG_A" \
   -- "$PUB" --tags-only "$R" sha-1234567 'la test'
 
 # --- "absent" is only buildx's own answer (`ERROR: <ref>: not found`) ---------------

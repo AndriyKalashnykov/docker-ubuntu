@@ -48,7 +48,8 @@
 # revision check alone cannot tell "labelled" from "inherited". The title is
 # per image, so an inherited one (docker-ubuntu-base on java) fails the check.
 #
-# <key-tag> is this commit's tag (sha-<7>). It is the ONLY tag uploaded, once per
+# <key-tag> is this commit's tag, sha-<7 hex> in every mode (anything else: exit 2,
+# nothing run). It is the ONLY tag uploaded, once per
 # commit (a re-run never uploads it again), and it decides what a run does:
 #
 #   key-tag ABSENT in the registry  -> the local <repo>:<local-tag> must carry the
@@ -171,6 +172,9 @@ tagre='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
 for t in "$src_tag" "${tags[@]}"; do
   [[ $t =~ $tagre ]] || { echo "$me: '$t' is not a valid tag" >&2; exit 2; }
 done
+# <key-tag> is this commit's sha-<7> in every mode: a floating tag in its place
+# (`publish-image.sh r 26.04 latest`) would push or reuse it as the key.
+[[ $key =~ ^sha-[0-9a-f]{7}$ ]] || { echo "$me: <key-tag> must be sha-<7 lowercase hex>, got '$key'" >&2; exit 2; }
 [[ $repo =~ ^[a-z0-9]([a-z0-9._/:-]*[a-z0-9])?$ ]] && [[ $repo != *@* ]] \
   || { echo "$me: '$repo' is not a valid repository" >&2; exit 2; }
 rev="${PUBLISH_REVISION:-${GITHUB_SHA:-}}"

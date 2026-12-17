@@ -635,7 +635,8 @@ cosign-installer's bootstrap verification: the header says why) and then trivy w
 verify-blob` against Trivy's release workflow identity. `COSIGN_VERSION` (job env in
 build-images.yml) is Renovate-tracked, 7-day hold, no automerge.
 `publish-image.sh <repo> <version> sha-<7>` (then, after signing,
-`publish-image.sh --tags-only <repo> sha-<7> <floating...>`): if `sha-<7>` is in GHCR
+`publish-image.sh --tags-only <repo> sha-<7> <floating...>`; a key other than
+`sha-<7 hex>` is refused, exit 2, in every mode): if `sha-<7>` is in GHCR
 the run pushes nothing and reuses that digest, but only when its
 `org.opencontainers.image.revision` label (set by every CI build to `GITHUB_SHA`)
 equals `PUBLISH_REVISION` (default `GITHUB_SHA`); else it uploads once as `sha-<7>`
@@ -693,9 +694,13 @@ unless in a `$(…)` within double quotes; the run: script read from a block, a
 plain scalar folded over its continuation lines, or `run :`; a multi-line quoted
 scalar, a one-line double-quoted one holding a backslash, and text after a closing
 quote other than ` # comment` are refused; a helper inside `$(…)`, backticks or
-`( )` covers only what is inside them; `$'…'` is modelled as quoting, and a
-terminated heredoc body is scanned line by line, data or not, so its quotes cannot
-desync the code after it; `<<` inside `$(( ))` is a shift), no pipe into a helper, the Trivy install (`install-tool.sh … trivy`) before every
+`( )` covers only what is inside them; `$'…'` is modelled as quoting; a heredoc
+body ends at its terminator, so its quotes cannot desync the code after it (the
+delimiter's quotes and backslashes removed as bash does: `E"O"F` is EOF); a body
+fed to a shell word is scanned as code, any other line by line as data, which a
+helper inside cannot satisfy for retry-helper, the Trivy prefetch or the counts;
+only an unterminated body runs on to the end; `<<` inside `$(( ))` is a shift),
+no pipe into a helper, the Trivy install (`install-tool.sh … trivy`) before every
 trivy-action (a trivy-action with no `scanners:` counts as a vuln scan), and refuses
 a `steps` key it cannot parse (quoted, anchored, flow) or a `runs-on:` file with zero
 parsed steps. Its BACKSTOP (the marker is the control): over every `run:` script and

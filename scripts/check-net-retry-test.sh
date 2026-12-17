@@ -681,6 +681,84 @@ expect sc-nested-quote-in-assignment 1 "$SCBAD" --workflows "$TMP/good" --makefi
 net1 l4 none "T=\"\$(scripts/retry.sh -- echo \")\")\" $DK $PS img:t"
 expect wf-nested-quote-in-assignment 1 "$BS" --workflows "$TMP/l4" --makefile "$GOODMK"
 
+# --- round 7 F1: a helper inside a DATA heredoc body proves nothing ---------------
+# (b), the helper count and the Trivy prefetch (c) read only code segments; a body
+# that `cat` prints is data. (No Makefile twin: a recipe is one logical line, so a
+# heredoc there never has a terminated body.)
+wf f1 "$(head_)
+      - name: Install trivy
+        $NM retry-helper
+        run: scripts/install-tool.sh trivy v0.77.0
+      - name: Prefetch in a data body
+        $NM retry-helper
+        run: |
+          cat <<EOF
+          scripts/retry.sh -- trivy image --download-db-only
+          EOF
+$TRIVY_VULN"
+expect wf-f1-prefetch-in-data-body 1 'no earlier DB prefetch' --workflows "$TMP/f1" --makefile "$GOODMK"
+expect wf-f1-retry-helper-in-data-body 1 'marked retry-helper but calls none' --workflows "$TMP/f1" --makefile "$GOODMK"
+net1 f1count none "cat <<'EOF'
+scripts/retry.sh -- true
+EOF"
+expect wf-f1-data-body-helper-not-counted 0 ', 0 helper command(s)' --workflows "$TMP/f1count" --makefile "$GOODMK"
+# Green control: a body fed to a shell is code, and its helper counts.
+net1 f1fed retry-helper "bash <<'EOF'
+scripts/retry.sh -- true
+EOF"
+expect wf-f1-shell-fed-body-helper-counts 0 'retry-helper calls verified 1 of 1' --workflows "$TMP/f1fed" --makefile "$GOODMK"
+
+# --- round 7 F2: every body ends at its terminator; each probe hid a bare push ----
+h7() {
+  i=$((i + 1))
+  sc "h7-$i" a.sh "$2"
+  expect "sc-h7-$1" 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-h7-$i"
+  net1 "h7-$i" none "$2"
+  expect "wf-h7-$1" 1 "$BS" --workflows "$TMP/h7-$i" --makefile "$GOODMK"
+}
+i=0
+h7 shell-word-in-comment "cat <<EOF # write this for sh later
+it's
+EOF
+$DK $PS x"
+h7 shell-fed-body-bounded "sh <<'EOF'
+echo it's
+EOF
+$DK $PS x"
+h7 delimiter-quote-inside "cat <<E\"O\"F
+it's
+EOF
+$DK $PS x"
+h7 delimiter-quote-leading "cat <<\"E\"OF
+it's
+EOF
+$DK $PS x"
+h7 delimiter-dollar "cat <<\$EOF
+it's
+\$EOF
+$DK $PS x"
+h7 delimiter-ansi-c "cat <<\$'EOF'
+it's
+EOF
+$DK $PS x"
+h7 delimiter-backslash-inside "cat <<E\\OF
+it's
+EOF
+$DK $PS x"
+# A shell word in the comment after the delimiter does not make the body code: its
+# helper still proves nothing (the push after it is seen either way, bounded).
+net1 h7comment retry-helper "cat <<'EOF' # for sh later
+scripts/retry.sh -- true
+EOF"
+expect wf-h7-comment-shell-word-body-is-data 1 'marked retry-helper but calls none' --workflows "$TMP/h7comment" --makefile "$GOODMK"
+# Green control: a mixed-quote delimiter's body ends at EOF, and the helper after
+# it is code.
+sc h7ok a.sh "cat <<E\"O\"F
+it's
+EOF
+scripts/$DK-$PS-retry.sh img:t"
+expect sc-h7-mixed-delimiter-then-helper-ok 0 'bare 0' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-h7ok"
+
 # --- round 5 Q7: nohup and stdbuf are command prefixes in the strict model --------
 i=0
 while IFS='|' read -r label cmd; do

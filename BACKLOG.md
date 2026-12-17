@@ -4,6 +4,22 @@ Open work for this repository: what is not done yet, why, and what a fix must
 respect. This file holds task state; [CLAUDE.md](./CLAUDE.md) holds the conventions
 a change must follow. Remove an item in the change that completes it.
 
+- **BuildKit's own pulls are not retried** — `docker build` pulls each `FROM`
+  (mirror.gcr.io/library/ubuntu for base, the local base for the variants) and,
+  with `--attest type=sbom`, the SBOM generator image, and no wrapper sees those
+  pulls (`scripts/check-net-retry.sh` marks the build steps `internal-retry` for
+  their RUN downloads only). Unmeasured: whether BuildKit retries a reset on a
+  layer fetch. Measure with the tier-B flaky proxy (a registry:2 behind a
+  resetting proxy as the FROM source); if it does not retry, pre-pull the FROM and
+  the generator through `scripts/docker-pull-retry.sh` before the build.
+
+- **Trivy DB download fallback is partial** — trivy 0.77.0 falls back from
+  mirror.gcr.io to ghcr.io only on a temporary transport error
+  (pkg/oci/artifact.go `shouldTryOtherRepo`); the CI prefetch wraps the whole
+  download in `scripts/retry.sh` (3 attempts), so a non-temporary error on one
+  repository is retried against the same one. Unmeasured whether a 429 from
+  mirror.gcr.io counts as temporary there.
+
 - **apt-retry fallback to snapshot.ubuntu.com** — when the loop exhausts, a
   fallback to `snapshot.ubuntu.com` (a consistent, dated archive) would build
   instead of failing. Blocked by a CA bootstrap problem: the bare `ubuntu` image

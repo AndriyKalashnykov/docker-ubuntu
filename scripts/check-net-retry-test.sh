@@ -1,0 +1,360 @@
+#!/usr/bin/env bash
+# Offline RED/GREEN proof of scripts/check-net-retry.sh (part of `make lint`):
+# fixture workflows and Makefiles (written into a mktemp dir, outside the repo) that
+# the gate must pass (rc 0) or fail (rc 1, with the named reason) or refuse (rc 2);
+# the real tree (rc 0); copies of the real tree with one wrapper, one
+# skip-setup-trivy or one marker removed (rc 1); and corpus starvation (empty
+# inputs: rc 1 with a reason). Also: the backstop verb list over workflow run:
+# scripts (each verb, the helper exemption and its limits), the command-position
+# model (every prefix, in a workflow and in a Makefile) and the steps keys the
+# parser refuses (quoted, anchored, flow, a job with zero parsed steps). Each case prints ok/WRONG; any WRONG, or zero cases,
+# exits 1.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+ROOT="$(pwd)"
+CHECK="$ROOT/scripts/check-net-retry.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+# Tokens composed at run time, so this file holds no literal of the forms the gate
+# flags in a Makefile.
+DK="dock""er" PS="pu""sh" NM="# ""net:"
+
+n=0 wrong=0
+# expect NAME RC PATTERN ARGS...: run the gate; rc must equal RC and the output
+# must contain PATTERN (fixed string; '' = any).
+expect() {
+  local name=$1 want=$2 pat=$3 out rc
+  shift 3
+  n=$((n + 1))
+  rc=0; out="$("$CHECK" "$@" 2>&1)" || rc=$?
+  if [ "$rc" = "$want" ] && { [ -z "$pat" ] || grep -qF -- "$pat" <<<"$out"; }; then
+    echo "ok    $name (rc $rc)"
+  else
+    echo "WRONG $name: want rc $want${pat:+ and \"$pat\"}, got rc $rc:"
+    printf '%s\n' "$out" | sed 's/^/      /'
+    wrong=$((wrong + 1))
+  fi
+}
+
+mk() { printf '%b\n' "$2" >"$TMP/$1.mk"; }
+GOODMK="$TMP/good.mk"
+printf 'all:\n\t@./scripts/%s-%s-retry.sh img:t\n\t@# %s %s in a comment line is not a command\n' "$DK" "$PS" "$DK" "$PS" >"$GOODMK"
+# wf NAME BODY: a workflow dir holding one file with BODY.
+wf() { mkdir -p "$TMP/$1"; printf '%s\n' "$2" >"$TMP/$1/ci.yml"; }
+# Steps (6-space items, 8-space keys) for the fixtures.
+CHECKOUT="      - name: Checkout
+        $NM internal-retry actions/checkout retries git fetch 3x
+        uses: actions/checkout@v7"
+INSTALL="      - name: Install trivy
+        $NM retry-helper
+        run: |
+          scripts/install-tool.sh trivy v0.77.0
+          scripts/retry.sh -- trivy image --download-db-only"
+TRIVY_VULN="      - name: scan
+        $NM none (DB prefetched)
+        env:
+          TRIVY_SKIP_DB_UPDATE: 'true'
+        uses: aquasecurity/trivy-action@abc
+        with:
+          skip-setup-trivy: true
+          scanners: vuln"
+head_() { printf 'name: x\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n'; }
+
+wf good "$(head_)
+$CHECKOUT
+$INSTALL
+$TRIVY_VULN
+      - name: lint
+        $NM none
+        run: make lint"
+expect good 0 'steps marked 4 of 4 in 1 file(s)' --workflows "$TMP/good" --makefile "$GOODMK"
+expect good-counts-trivy 0 'trivy-action steps with skip-setup-trivy + install 1 of 1' --workflows "$TMP/good" --makefile "$GOODMK"
+expect good-counts-helper 0 'retry-helper calls verified 1 of 1' --workflows "$TMP/good" --makefile "$GOODMK"
+expect good-counts-push 0 'via docker-push-retry.sh 1, bare 0' --workflows "$TMP/good" --makefile "$GOODMK"
+
+wf unmarked "$(head_)
+$CHECKOUT
+      - name: lint
+        run: make lint"
+expect unmarked-step 1 "no '# net: <class>' marker" --workflows "$TMP/unmarked" --makefile "$GOODMK"
+
+wf notfirst "$(head_)
+      - name: lint
+        if: always()
+        $NM none
+        run: make lint"
+expect marker-not-first 1 'must be the first line inside the step' --workflows "$TMP/notfirst" --makefile "$GOODMK"
+
+wf twice "$(head_)
+      - name: lint
+        $NM none
+        $NM retry-helper
+        run: scripts/retry.sh -- make lint"
+expect two-markers 1 "has 2 '# net:' markers" --workflows "$TMP/twice" --makefile "$GOODMK"
+
+wf malformed "$(head_)
+      - name: lint
+        $NM maybe
+        run: make lint"
+expect malformed-class 1 'malformed marker' --workflows "$TMP/malformed" --makefile "$GOODMK"
+wf noevidence "$(head_)
+      - name: lint
+        $NM internal-retry
+        run: make lint"
+expect internal-retry-without-evidence 1 'malformed marker' --workflows "$TMP/noevidence" --makefile "$GOODMK"
+wf noreason "$(head_)
+      - name: lint
+        $NM single-shot
+        run: make lint"
+expect single-shot-without-reason 1 'malformed marker' --workflows "$TMP/noreason" --makefile "$GOODMK"
+
+wf helpernone "$(head_)
+      - name: push
+        $NM retry-helper
+        run: $DK $PS img:t"
+expect retry-helper-calls-nothing 1 'marked retry-helper but calls none' --workflows "$TMP/helpernone" --makefile "$GOODMK"
+wf helpercomment "$(head_)
+      - name: push
+        $NM retry-helper
+        run: |
+          # scripts/retry.sh is named only in this comment
+          $DK $PS img:t"
+expect retry-helper-only-in-comment 1 'marked retry-helper but calls none' --workflows "$TMP/helpercomment" --makefile "$GOODMK"
+wf helperprefix "$(head_)
+      - name: push
+        $NM retry-helper
+        run: ./myscripts/retry.sh -- x"
+expect retry-helper-other-path 1 'marked retry-helper but calls none' --workflows "$TMP/helperprefix" --makefile "$GOODMK"
+
+wf noskip "$(head_)
+$INSTALL
+      - name: scan
+        $NM none
+        uses: aquasecurity/trivy-action@abc
+        with:
+          scanners: secret"
+expect trivy-without-skip-setup 1 'trivy-action without skip-setup-trivy: true' --workflows "$TMP/noskip" --makefile "$GOODMK"
+wf noinstall "$(head_)
+$TRIVY_VULN"
+expect trivy-without-install 1 'no earlier scripts/install-tool.sh trivy step in this job' --workflows "$TMP/noinstall" --makefile "$GOODMK"
+wf installafter "$(head_)
+$TRIVY_VULN
+$INSTALL"
+expect trivy-install-after 1 'no earlier scripts/install-tool.sh trivy step in this job' --workflows "$TMP/installafter" --makefile "$GOODMK"
+wf installotherjob "$(head_)
+$INSTALL
+  k:
+    runs-on: ubuntu-latest
+    steps:
+$TRIVY_VULN"
+expect trivy-install-in-other-job 1 'no earlier scripts/install-tool.sh trivy step in this job' --workflows "$TMP/installotherjob" --makefile "$GOODMK"
+wf nodbskip "$(head_)
+$INSTALL
+      - name: scan
+        $NM none
+        uses: aquasecurity/trivy-action@abc
+        with:
+          skip-setup-trivy: true
+          scanners: vuln"
+expect vuln-without-skip-db-update 1 "without TRIVY_SKIP_DB_UPDATE: 'true'" --workflows "$TMP/nodbskip" --makefile "$GOODMK"
+wf noprefetch "$(head_)
+      - name: Install trivy
+        $NM retry-helper
+        run: scripts/install-tool.sh --verify-signature trivy v0.77.0
+$TRIVY_VULN"
+expect vuln-without-db-prefetch 1 'no earlier DB prefetch' --workflows "$TMP/noprefetch" --makefile "$GOODMK"
+# Rule (c): no scanners input = the action's default (vuln,secret) = vuln.
+wf noscanners "$(head_)
+$INSTALL
+      - name: scan
+        $NM none
+        uses: aquasecurity/trivy-action@abc
+        with:
+          skip-setup-trivy: true"
+expect trivy-no-scanners-is-vuln 1 "no scanners: input; the action's default includes vuln" --workflows "$TMP/noscanners" --makefile "$GOODMK"
+wf installother "$(head_)
+      - name: Install cosign
+        $NM retry-helper
+        run: scripts/install-tool.sh cosign v3.1.5
+      - name: scan
+        $NM none
+        uses: aquasecurity/trivy-action@abc
+        with:
+          skip-setup-trivy: true
+          scanners: secret"
+expect trivy-install-of-other-tool 1 'no earlier scripts/install-tool.sh trivy step in this job' --workflows "$TMP/installother" --makefile "$GOODMK"
+
+# Backstop (d): a network command in a run: script, not run by a helper, fails
+# whatever the step's marker says.
+# net1 NAME MARK SCRIPT_LINES: one step, marker MARK, block run: of SCRIPT_LINES.
+net1() {
+  local body
+  body="$(printf '%s\n' "$3" | sed 's/^/          /')"
+  wf "$1" "$(head_)
+      - name: s
+        $NM $2
+        run: |
+$body"
+}
+BS="not run by a helper (backstop list)"
+net1 none-push none "$DK $PS img:t"
+expect backstop-none-step-push 1 "$BS" --workflows "$TMP/none-push" --makefile "$GOODMK"
+net1 beside retry-helper "scripts/retry.sh -- make x
+$DK $PS img:t"
+expect backstop-bare-push-beside-helper 1 "$BS" --workflows "$TMP/beside" --makefile "$GOODMK"
+net1 after-helper retry-helper "scripts/retry.sh -- make x && $DK $PS img:t"
+expect backstop-push-after-helper-command 1 "$BS" --workflows "$TMP/after-helper" --makefile "$GOODMK"
+CS="cos""ign" CR="cra""ne" OR="or""as" SK="sko""peo" HM="he""lm" WG="wg""et" CU="cu""rl"
+i=0
+while IFS='|' read -r label cmd; do
+  i=$((i + 1))
+  net1 "verb$i" none "$cmd"
+  expect "backstop-verb-$label" 1 "$BS" --workflows "$TMP/verb$i" --makefile "$GOODMK"
+done <<VERBS
+push|$DK $PS img:t
+image-push|$DK image $PS img:t
+pull|$DK pull img:t
+login|$DK login ghcr.io -u x --password-stdin
+imagetools|$DK buildx imagetools inspect img:t
+cosign-sign|$CS sign --yes img@sha256:x
+cosign-verify-blob|$CS verify-blob --bundle b f
+crane|$CR digest img:t
+oras|$OR pull img:t
+skopeo|$SK copy a b
+helm-push|$HM push c.tgz oci://x
+helm-pull|$HM pull oci://x/c
+wget|$WG -q https://x/y
+curl-no-retry|$CU -fsSL https://x/y -o y
+VERBS
+# The command-position model: each prefix in front of the tool.
+i=0
+while IFS='|' read -r label cmd; do
+  i=$((i + 1))
+  net1 "pos$i" none "$cmd"
+  expect "position-wf-$label" 1 "$BS" --workflows "$TMP/pos$i" --makefile "$GOODMK"
+  mk "pos$i" "all:\n\t$cmd"
+  expect "position-mk-$label" 1 "'$DK $PS' at a command position" --workflows "$TMP/good" --makefile "$TMP/pos$i.mk"
+done <<PREFIXES
+env-assign|FOO=1 $DK $PS img:t
+sudo|sudo $DK $PS img:t
+if-then|if $DK $PS img:t; then :; fi
+then|if true; then $DK $PS img:t; fi
+bang|! $DK $PS img:t
+timeout|timeout 60 $DK $PS img:t
+command|command $DK $PS img:t
+exec|exec $DK $PS img:t
+env|env A=1 $DK $PS img:t
+xargs|echo img:t | xargs -n1 $DK $PS
+make-var|\$(DOCKER) $PS img:t
+brace-var|\${DOCKER} $PS img:t
+plain-var|\$DOCKER $PS img:t
+quoted-tool|"$DK" $PS img:t
+abs-path|/usr/bin/$DK $PS img:t
+global-opt|$DK --context ci $PS img:t
+subshell|( $DK $PS img:t )
+PREFIXES
+# Allowed: through a helper in the same command, a quoted bash -c under a helper,
+# curl with --retry, a message, a word that only contains the tool name.
+net1 ok-helper retry-helper "scripts/retry.sh -- $DK $PS img:t"
+expect backstop-helper-same-command 0 '0 bare network command(s)' --workflows "$TMP/ok-helper" --makefile "$GOODMK"
+net1 ok-bashc retry-helper "scripts/retry.sh --name x -- bash -c 'echo t | $DK login ghcr.io -u u --password-stdin'"
+expect backstop-helper-bash-c 0 '0 bare network command(s)' --workflows "$TMP/ok-bashc" --makefile "$GOODMK"
+net1 ok-curl none "cu""rl --retry 3 --retry-all-errors -fsSL https://x/y -o y"
+expect backstop-curl-with-retry 0 '0 bare network command(s)' --workflows "$TMP/ok-curl" --makefile "$GOODMK"
+net1 ok-echo none "echo \"run $DK $PS later\"
+printf '%s\\n' \"$DK pull is retried\""
+expect backstop-echo-message 0 '0 bare network command(s)' --workflows "$TMP/ok-echo" --makefile "$GOODMK"
+net1 ok-word none "my$DK $PS img:t
+$DK-compose $PS
+$DK system df"
+expect backstop-not-the-tool 0 '0 bare network command(s)' --workflows "$TMP/ok-word" --makefile "$GOODMK"
+wf ok-inline "$(head_)
+      - name: s
+        $NM retry-helper
+        run: scripts/docker-pull-retry.sh img:t"
+expect backstop-inline-run 0 'backstop: 1 run: scripts, 1 helper command(s), 0 bare' --workflows "$TMP/ok-inline" --makefile "$GOODMK"
+wf bad-inline "$(head_)
+      - name: s
+        $NM none
+        run: $DK pull img:t"
+expect backstop-inline-run-bare 1 "$BS" --workflows "$TMP/bad-inline" --makefile "$GOODMK"
+
+# (f) steps keys the parser does not read fail; so does a job with zero steps.
+GOODJOB="$(head_)
+$CHECKOUT"
+wf quoted "$GOODJOB
+  k:
+    runs-on: ubuntu-latest
+    \"steps\":
+      - run: $DK $PS img:t"
+expect steps-quoted-key 1 "a 'steps' key this gate cannot parse" --workflows "$TMP/quoted" --makefile "$GOODMK"
+wf anchored "$GOODJOB
+  k:
+    runs-on: ubuntu-latest
+    steps: &s
+      - run: $DK $PS img:t"
+expect steps-anchored-key 1 "a 'steps' key this gate cannot parse" --workflows "$TMP/anchored" --makefile "$GOODMK"
+wf flow "$GOODJOB
+  k:
+    runs-on: ubuntu-latest
+    steps: [{run: make lint}]"
+expect steps-flow-style 1 "a 'steps' key this gate cannot parse" --workflows "$TMP/flow" --makefile "$GOODMK"
+mkdir -p "$TMP/zerosteps"
+printf '%s\n' "$GOODJOB" >"$TMP/zerosteps/a.yml"
+printf 'name: y\non: push\njobs:\n  k:\n    runs-on: ubuntu-latest\n    steps:\n  - run: make lint\n' >"$TMP/zerosteps/b.yml"
+expect steps-runs-on-zero-steps 1 'has a runs-on: job but zero parsed steps' --workflows "$TMP/zerosteps" --makefile "$GOODMK"
+
+# Makefile: a push at a command position, in each spelling, fails.
+mk bare "all:\n\t@$DK $PS img:t"
+expect mk-bare-push 1 "'$DK $PS' at a command position" --workflows "$TMP/good" --makefile "$TMP/bare.mk"
+mk abspath "all:\n\t/usr/bin/$DK $PS img:t"
+expect mk-abs-path 1 'at a command position' --workflows "$TMP/good" --makefile "$TMP/abspath.mk"
+mk globalopt "all:\n\t$DK --context ci $PS img:t"
+expect mk-global-option 1 'at a command position' --workflows "$TMP/good" --makefile "$TMP/globalopt.mk"
+mk imagepush "all:\n\t$DK image $PS img:t"
+expect mk-image-push 1 'at a command position' --workflows "$TMP/good" --makefile "$TMP/imagepush.mk"
+mk afterand "all:\n\ttrue && $DK $PS img:t"
+expect mk-after-and 1 'at a command position' --workflows "$TMP/good" --makefile "$TMP/afterand.mk"
+mk continued "all:\n\t@echo start; \\\\\n\t\t$DK $PS img:t"
+expect mk-continuation 1 'at a command position' --workflows "$TMP/good" --makefile "$TMP/continued.mk"
+mk comment "all:\n\t@# $DK $PS img:t\n# $DK $PS img:t\n\t@true"
+expect mk-comment-ok 0 'bare 0' --workflows "$TMP/good" --makefile "$TMP/comment.mk"
+
+# Corpus starvation: empty inputs fail closed, with a reason.
+mkdir -p "$TMP/nowf"
+expect starve-no-workflow-files 1 'no workflow files to check' --workflows "$TMP/nowf" --makefile "$GOODMK"
+mkdir -p "$TMP/emptywf"; : >"$TMP/emptywf/ci.yml"; : >"$TMP/emptywf/other.yaml"
+expect starve-empty-workflows 1 '0 run/uses steps in 2 workflow file(s)' --workflows "$TMP/emptywf" --makefile "$GOODMK"
+: >"$TMP/empty.mk"
+expect starve-empty-makefile 1 '0 recipe lines' --workflows "$TMP/good" --makefile "$TMP/empty.mk"
+expect usage 2 'usage:' --bogus
+
+# The real tree, then copies of it with one protection removed each.
+expect real-tree 0 'check-net-retry: PASS'
+cp -r "$ROOT/.github/workflows" "$TMP/real-wf"
+cp "$ROOT/Makefile" "$TMP/real.mk"
+expect real-copy 0 'PASS' --workflows "$TMP/real-wf" --makefile "$TMP/real.mk"
+sed -i "0,/@\.\/scripts\/$DK-$PS-retry\.sh /s//@$DK $PS /" "$TMP/real.mk"
+expect real-wrapper-removed 1 "'$DK $PS' at a command position" --workflows "$TMP/real-wf" --makefile "$TMP/real.mk"
+cp "$ROOT/Makefile" "$TMP/real.mk"
+cp -r "$ROOT/.github/workflows" "$TMP/wf-noskip"
+sed -i '0,/^          skip-setup-trivy: true$/{/^          skip-setup-trivy: true$/d}' "$TMP/wf-noskip/build-images.yml"
+expect real-skip-setup-removed 1 'trivy-action without skip-setup-trivy: true' --workflows "$TMP/wf-noskip" --makefile "$TMP/real.mk"
+cp -r "$ROOT/.github/workflows" "$TMP/wf-nomark"
+sed -i "0,/^        $NM retry-helper$/{/^        $NM retry-helper$/d}" "$TMP/wf-nomark/build-images.yml"
+expect real-marker-removed 1 "no '# net: <class>' marker" --workflows "$TMP/wf-nomark" --makefile "$TMP/real.mk"
+cp -r "$ROOT/.github/workflows" "$TMP/wf-nohelper"
+# shellcheck disable=SC2016 # a literal $TRIVY_CLI_VERSION in the sed pattern
+sed -i '0,/scripts\/install-tool\.sh trivy "\$TRIVY_CLI_VERSION"$/s//echo no-install/' "$TMP/wf-nohelper/main.yml"
+expect real-helper-call-removed 1 'no earlier scripts/install-tool.sh trivy step' --workflows "$TMP/wf-nohelper" --makefile "$TMP/real.mk"
+cp -r "$ROOT/.github/workflows" "$TMP/wf-bare"
+sed -i "0,/=600 scripts\/publish-image\.sh --reuse-local/s//=600 $DK pull/" "$TMP/wf-bare/build-images.yml"
+expect real-helper-dropped-from-command 1 "'$DK push/pull/login' not run by a helper" --workflows "$TMP/wf-bare" --makefile "$TMP/real.mk"
+# Starve the real corpus in a throwaway copy: every workflow emptied.
+cp -r "$ROOT/.github/workflows" "$TMP/wf-starved"
+for f in "$TMP/wf-starved"/*; do : >"$f"; done
+expect real-starved 1 '0 run/uses steps' --workflows "$TMP/wf-starved" --makefile "$TMP/real.mk"
+
+echo "check-net-retry-test: $n case(s), $wrong wrong"
+[ "$n" -gt 0 ] && [ "$wrong" -eq 0 ]

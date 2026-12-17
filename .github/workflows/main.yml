@@ -25,7 +25,9 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  # Trivy CLI used by every trivy-action step (the action's own default lags).
+  # Trivy CLI used by every trivy-action step (the action's own default lags),
+  # installed by scripts/install-tool.sh (each trivy-action step sets
+  # skip-setup-trivy: true; scripts/check-net-retry.sh enforces both).
   # Held 7 days by renovate.json before a bump opens (supply-chain buffer).
   # renovate: datasource=github-releases depName=aquasecurity/trivy
   TRIVY_CLI_VERSION: v0.77.0
@@ -60,8 +62,10 @@ jobs:
       trivy-version: ${{ env.TRIVY_CLI_VERSION }}
     steps:
       - name: Checkout
+        # net: internal-retry actions/checkout src/git-command-manager.ts runs git fetch through retry-helper.ts (3 attempts, 10-20 s apart)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Filter paths
+        # net: single-shot dorny/paths-filter (GitHub API / git fetch, no retry); it runs before any build or publish and has no side effect, so a re-run is safe and cheap
         id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
@@ -102,10 +106,17 @@ jobs:
             # a glob here). README.md is not listed: no gate reads it.
             docs:
               - 'docs/**'
+            # Every input of config-check's gates: check-net-retry reads the
+            # workflows, the composite actions and the Makefile (its scripts are here
+            # too, so a gate-only change re-runs it; static-check runs it as well,
+            # through make lint, for every `images` path).
             config:
               - 'renovate.json'
               - 'Makefile'
               - '.github/workflows/**'
+              - '.github/actions/**'
+              - 'scripts/check-net-retry.sh'
+              - 'scripts/check-net-retry-test.sh'
 
   static-check:
     needs: changes
@@ -113,22 +124,79 @@ jobs:
       !failure() && !cancelled() &&
       (needs.changes.outputs.images == 'true' || needs.changes.outputs.docs == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Budget = the sum of the step timeouts below, so no step is cut by the job
+    # before it reports its own diagnosis: 5 + 2 + 15 + 15 + 10 = 47 -> 50.
+    timeout-minutes: 50
+    env:
+      # make lint's hadolint pull (scripts/docker-pull-retry.sh): the slowest
+      # lint-image pull measured 12.9 s (renovate, CI job 153991977804); 120 s is
+      # ~9x that. Worst case 3 x (120 + 30 kill grace) + 10 + 30 = 490 s.
+      DOCKER_PULL_ATTEMPT_TIMEOUT: '120'
     steps:
       - name: Checkout
+        # net: internal-retry actions/checkout src/git-command-manager.ts runs git fetch through retry-helper.ts (3 attempts, 10-20 s apart)
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      # Same pinned hadolint image as local `make lint` (HADOLINT_IMAGE in the Makefile, from ghcr.io).
+      # A retried green must be visible: scripts/retry.sh prints a ::warning line on
+      # stderr for every retried attempt. This step makes its first attempt fail on
+      # purpose, under its own annotation title (retry-selftest, never the real
+      # "retry"), captures the helper's stderr, prints it (so the annotation shows in
+      # the run) and FAILS unless the expected warning line is in it: if retries go
+      # invisible, this step goes red.
+      - name: Self-test retry annotations (expect one retry-selftest warning)
+        # net: none (a planned local failure; no network)
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:?}/retry-selftest.log"
+          rc=0
+          # shellcheck disable=SC2016 # RETRY_ATTEMPT expands in the child bash, per attempt
+          RETRY_WAITS=0 scripts/retry.sh --title retry-selftest --name "annotation self-test" -- bash -c \
+            '[ "$RETRY_ATTEMPT" -ge 2 ] || { echo "planned failure of attempt 1 (annotation self-test, not an error)" >&2; exit 1; }' \
+            2>"$log" || rc=$?
+          cat "$log"
+          [ "$rc" -eq 0 ] || { echo "::error::retry self-test: scripts/retry.sh exited $rc, want 0"; exit 1; }
+          if ! grep -qx '::warning title=retry-selftest::annotation self-test attempt 1/3: planned failure of attempt 1 (annotation self-test, not an error)' "$log"; then
+            echo "::error::retry self-test: no '::warning title=retry-selftest::' line for the retried attempt: retries are invisible"
+            exit 1
+          fi
+      # Same pinned hadolint image as local `make lint` (HADOLINT_IMAGE in the
+      # Makefile, from ghcr.io). Budget: pull 490 s (job env above) + the lint
+      # itself (measured locally: see the PR) < 15 min.
       - name: Lint Dockerfiles + script exec bits
+        # net: internal-retry make lint pulls its one network input, the pinned hadolint image, through scripts/docker-pull-retry.sh; every lint runs --network none
+        timeout-minutes: 15
         run: make lint
+      # The pinned Trivy CLI (retried, checksum-verified: trivy-action's own setup
+      # downloads it single-shot) and the vulnerability DB (retried; the scan step
+      # runs with TRIVY_SKIP_DB_UPDATE, so the action downloads nothing). Integrity
+      # only here (sha256 against the release's checksums file, the same trust as
+      # the action's own setup): no cosign in this job; the build job also verifies
+      # the checksums file's signature (scripts/install-tool.sh header).
+      # Budget: 2 downloads x 185 s (scripts/install-tool.sh header) = 370 s
+      # + DB 3 x (120 + 30 kill grace) + 10 + 30 = 490 s -> 860 s < 15 min.
+      - name: Install Trivy CLI + DB (retried)
+        # net: retry-helper
+        if: needs.changes.outputs.images == 'true'
+        timeout-minutes: 15
+        run: |
+          scripts/install-tool.sh trivy "$TRIVY_CLI_VERSION"
+          RETRY_ATTEMPT_TIMEOUT=120 scripts/retry.sh --name "trivy DB download" -- \
+            "${RUNNER_TEMP}/trivy-bin/trivy" image --download-db-only --no-progress --cache-dir "${GITHUB_WORKSPACE}/.cache/trivy"
       # Vulnerability scan of the repo tree. Secret scanning is the separate,
       # unfiltered `secrets` job below, so it is not repeated here.
       # A docs-only run has no lockfiles to scan; skip it there (no DB-download flake).
       - name: Trivy filesystem scan
+        # net: none (CLI and DB from the install step: skip-setup-trivy, TRIVY_SKIP_DB_UPDATE)
         if: needs.changes.outputs.images == 'true'
+        timeout-minutes: 10
+        env:
+          TRIVY_SKIP_DB_UPDATE: 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -145,15 +213,28 @@ jobs:
   # files are scanned too. All severities, fail on any finding.
   secrets:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Budget = the sum of the step timeouts: 5 + 10 + 10 = 25.
+    timeout-minutes: 25
     steps:
       - name: Checkout
+        # net: internal-retry actions/checkout src/git-command-manager.ts runs git fetch through retry-helper.ts (3 attempts, 10-20 s apart)
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # Secret scanning needs no DB, so only the CLI; integrity only (sha256 against
+      # the release's checksums file, as in static-check). Budget: 2 downloads x
+      # 185 s (scripts/install-tool.sh header) = 370 s < 10 min.
+      - name: Install Trivy CLI (retried)
+        # net: retry-helper
+        timeout-minutes: 10
+        run: scripts/install-tool.sh trivy "$TRIVY_CLI_VERSION"
       - name: Trivy secret scan (repo tree, incl. markdown)
+        # net: none (CLI from the install step; a secret scan needs no DB)
+        timeout-minutes: 10
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -168,16 +249,36 @@ jobs:
       !failure() && !cancelled() &&
       needs.changes.outputs.config == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Budget = the sum of the step timeouts: 5 + 10 + 12 + 3 = 30.
+    timeout-minutes: 30
+    env:
+      # Each lint-image pull: 3 x (120 + 30 kill grace) + 10 + 30 = 490 s
+      # (scripts/docker-pull-retry.sh; slowest measured pull 12.9 s).
+      DOCKER_PULL_ATTEMPT_TIMEOUT: '120'
     steps:
       - name: Checkout
+        # net: internal-retry actions/checkout src/git-command-manager.ts runs git fetch through retry-helper.ts (3 attempts, 10-20 s apart)
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # Budget: pull 490 s + actionlint (seconds) < 10 min.
       - name: Lint workflows (actionlint)
+        # net: internal-retry make actionlint pulls the pinned actionlint image through scripts/docker-pull-retry.sh, then runs it --network none
+        timeout-minutes: 10
         run: make actionlint
+      # Budget: pull 490 s + the validator (about a minute) < 12 min.
       - name: Validate renovate.json
+        # net: internal-retry make renovate-validate pulls the pinned renovate image through scripts/docker-pull-retry.sh, then runs it --network none
+        timeout-minutes: 12
         run: make renovate-validate
+      # The network-retry declaration gate and its fixtures, here too: a PR that
+      # touches only cleanup-runs.yml, dotnet-support.yml, a new workflow or
+      # .github/actions/** runs config-check but not static-check.
+      - name: Network-retry declarations (check-net-retry)
+        # net: none (offline: python3 over the workflows and the Makefile, fixtures in a temp dir)
+        timeout-minutes: 3
+        run: make check-net-retry check-net-retry-test
 
   # The image build lives in build-images.yml (reusable), called from two jobs so
   # the token's permissions follow the event: a PR build holds contents: read only
@@ -201,12 +302,22 @@ jobs:
       trivy-version: ${{ needs.changes.outputs.trivy-version }}
       check-dotnet: ${{ needs.changes.outputs.dotnet == 'true' }}
 
+  # One publish at a time, across refs: main and a `v*` tag of the same commit run
+  # in different workflow-level groups (the group above is per ref), and two
+  # publishes racing on sha-<7>, 26.04 and latest could interleave. This job-level
+  # group is fixed, so they queue; cancel-in-progress false never cuts a running
+  # publish. GitHub keeps ONE pending job per group: a third publish replaces the
+  # pending second, which ends `cancelled` (its run's ci-pass is red; the newer
+  # commit publishes anyway). PR runs (build-pr) are not in it.
   build-publish:
     needs: [changes, static-check, secrets]
     if: |
       !failure() && !cancelled() &&
       github.event_name == 'push' &&
       needs.changes.outputs.images == 'true'
+    concurrency:
+      group: publish-ghcr
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -226,6 +337,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Verify required jobs passed
+        # net: none
         env:
           EVENT: ${{ github.event_name }}
           IMAGES: ${{ needs.changes.outputs.images }}

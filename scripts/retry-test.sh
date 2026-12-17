@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2015 # every "A && { count; echo; } || { count; echo; }" here has a B that always succeeds
+# Offline fixture tests for scripts/retry.sh (part of `make lint`).
+# A stub command `flaky` (first on PATH) fails its first FAIL_N calls with exit
+# FAIL_RC and the stderr line FAIL_ERR (default "stub: failure N"), writing
+# OUT_FAIL to stdout on a failing call and OUT_OK on the succeeding one. Stub
+# `sleep` and `timeout` record their arguments; `timeout` returns TIMEOUT_RC for
+# its first TIMEOUT_FAILS calls without running the command, then runs it. Each
+# case asserts the exit code, the calls, the waits, that the helper wrote NOTHING
+# to stdout, and the messages that must (and must not) appear, so a different guard
+# firing is not a pass.
+# Usage: scripts/retry-test.sh [path-to-retry.sh]   (default: the real one)
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+SCRIPT="${1:-scripts/retry.sh}"
+[ -x "$SCRIPT" ] || { echo "HARNESS: $SCRIPT is not executable"; exit 1; }
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir "$TMP/bin"
+cat >"$TMP/bin/flaky" <<'STUB'
+#!/usr/bin/env bash
+printf 'flaky %s\n' "$*" >>"$STUB_LOG"
+n=$(grep -c '^flaky' "$STUB_LOG" || true)
+echo "seen attempt ${RETRY_ATTEMPT:-?}/${RETRY_ATTEMPTS:-?}" >&2
+if [ "$n" -le "${FAIL_N:-0}" ]; then
+  printf '%s' "${OUT_FAIL:-}"
+  echo "${FAIL_ERR:-stub: failure $n}" >&2
+  exit "${FAIL_RC:-1}"
+fi
+printf '%s' "${OUT_OK:-}"
+STUB
+cat >"$TMP/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+printf 'timeout %s\n' "$*" >>"$STUB_LOG"
+n=$(grep -c '^timeout' "$STUB_LOG" || true)
+if [ "$n" -le "${TIMEOUT_FAILS:-0}" ]; then echo "stub: timed out" >&2; exit "${TIMEOUT_RC:-124}"; fi
+shift 2
+exec "$@"
+STUB
+# shellcheck disable=SC2016 # literal stub body
+printf '%s\n' '#!/usr/bin/env bash' 'printf "sleep %s\n" "$*" >>"$STUB_LOG"' >"$TMP/bin/sleep"
+chmod +x "$TMP/bin/flaky" "$TMP/bin/timeout" "$TMP/bin/sleep"
+
+pass=0 failn=0
+# case_ NAME RC CALLS SLEEPS WANT_ERE NOT_ERE [VAR=VALUE ...] -- ARGS...
+#   CALLS: number of flaky calls; SLEEPS: sleep args in order ('' = none);
+#   WANT_ERE must match the helper's stderr; NOT_ERE ('' = none) must not.
+case_() {
+  local name="$1" want_rc="$2" want_calls="$3" want_sleeps="$4" want="$5" not="$6"; shift 6
+  local envs=()
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
+  [ "${1:-}" = "--" ] && shift
+  : >"$TMP/log"
+  local so rc=0 calls sleeps ok=1
+  so="$(env -u RETRY_ATTEMPTS -u RETRY_WAITS -u RETRY_ATTEMPT_TIMEOUT -u RETRY_KILL_GRACE -u GITHUB_ACTIONS \
+        PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" "${envs[@]}" "$SCRIPT" "$@" 2>"$TMP/err")" || rc=$?
+  calls=$(grep -c '^flaky' "$TMP/log" || true)
+  sleeps="$(sed -n 's/^sleep //p' "$TMP/log" | paste -sd' ' -)"
+  [ "$rc" = "$want_rc" ] || ok=0
+  [ "$calls" = "$want_calls" ] || ok=0
+  [ "$sleeps" = "$want_sleeps" ] || ok=0
+  [ -z "$so" ] || ok=0
+  grep -qE -- "$want" "$TMP/err" || ok=0
+  if [ -n "$not" ] && grep -qE -- "$not" "$TMP/err"; then ok=0; fi
+  if [ "$ok" = 1 ]; then
+    pass=$((pass + 1)); printf 'ok   %-30s rc=%s calls=%s sleeps=[%s]\n' "$name" "$rc" "$calls" "$sleeps"
+  else
+    failn=$((failn + 1))
+    printf 'FAIL %-30s rc=%s calls=%s sleeps=[%s] stdout=[%s] (want rc=%s calls=%s sleeps=[%s] /%s/ not /%s/)\n' \
+      "$name" "$rc" "$calls" "$sleeps" "$so" "$want_rc" "$want_calls" "$want_sleeps" "$want" "$not"
+    sed 's/^/     | /' "$TMP/err"
+  fi
+}
+
+C=(-- -- flaky arg)
+case_ first-try              0 1 ''          'succeeded \(attempt 1/3\) attempts=1' 'retrying' "${C[@]}"
+case_ transient-then-ok      0 3 '10 30'     'succeeded \(attempt 3/3\) attempts=3' '::warning' FAIL_N=2 "${C[@]}"
+case_ exhausted              1 3 '10 30'     'failed after 3 attempt\(s\)'          'permanent' FAIL_N=99 "${C[@]}"
+case_ exhausted-lists-each   1 3 '10 30'     '^  attempt 1/3: exit 1: stub: failure 1$' '' FAIL_N=99 "${C[@]}"
+case_ exhausted-last-each    1 3 '10 30'     '^  attempt 3/3: exit 1: stub: failure 3$' '' FAIL_N=99 "${C[@]}"
+case_ attempts-5-last-repeats 1 5 '10 30 30 30' 'attempt 5/5 failed'           '' FAIL_N=99 RETRY_ATTEMPTS=5 "${C[@]}"
+case_ attempts-1             1 1 ''          'failed after 1 attempt\(s\)'          'retrying' FAIL_N=99 RETRY_ATTEMPTS=1 "${C[@]}"
+case_ waits-empty            0 2 '0'         'retrying in 0s'                       '' FAIL_N=1 RETRY_WAITS= "${C[@]}"
+case_ waits-custom           1 3 '7 7'       'retrying in 7s'                       '' FAIL_N=99 RETRY_WAITS=7 "${C[@]}"
+case_ attempt-env-exported   0 2 '10'        '^seen attempt 2/3$'                   '' FAIL_N=1 "${C[@]}"
+# Permanent errors stop at once (exit 3, no wait); matching is on stderr only.
+case_ permanent-stops        3 1 ''          'permanent error \(no retry\), attempt 1/3: denied: requested access' 'retrying' \
+      FAIL_N=99 'FAIL_ERR=denied: requested access to the resource is denied' -- --permanent 'denied|unauthorized' -- flaky
+case_ permanent-case-insens  3 1 ''          'permanent error'                      '' \
+      FAIL_N=99 'FAIL_ERR=Error: UNAUTHORIZED' -- --permanent 'denied|unauthorized' -- flaky
+case_ permanent-not-in-stdout 1 3 '10 30'    'failed after 3 attempt'               'permanent' \
+      FAIL_N=99 'OUT_FAIL=denied in stdout only' -- --permanent 'denied' -- flaky
+case_ transient-not-permanent 0 2 '10'       'attempts=2'                           'permanent' \
+      FAIL_N=1 'FAIL_ERR=Head "https://ghcr.io/v2/x/blobs/sha256:00": EOF' -- --permanent 'denied|unauthorized' -- flaky
+case_ exit-127-permanent     3 1 ''          'exit 127'                             'retrying' FAIL_N=99 FAIL_RC=127 "${C[@]}"
+case_ exit-126-permanent     3 1 ''          'exit 126'                             'retrying' FAIL_N=99 FAIL_RC=126 "${C[@]}"
+# --expect: a failure that is an answer ("not found") stops at once with exit 4 and
+# no error annotation; --permanent wins when both match.
+case_ expect-answer-exit-4   4 1 ''          'answered \(exit 1\): ERROR: x:t: not found \(expected answer, no retry\)' '::error|retrying|permanent' \
+      GITHUB_ACTIONS=true FAIL_N=99 'FAIL_ERR=ERROR: x:t: not found' -- --expect 'not found|manifest unknown' -- flaky
+case_ permanent-beats-expect 3 1 ''          'permanent error'                      'expected answer' \
+      FAIL_N=99 'FAIL_ERR=denied: not found or no access' -- --permanent 'denied' --expect 'not found' -- flaky
+case_ expect-no-match-retries 1 3 '10 30'    'failed after 3 attempt'               'expected answer' \
+      FAIL_N=99 -- --expect 'not found' -- flaky
+case_ bad-expect-ere         2 0 ''          '--expect is not a valid ERE'          '' -- --expect '(' -- flaky
+# --stdout: the file is truncated before every attempt and holds the last one's output.
+case_ stdout-truncated       0 2 '10'        'attempts=2'                           '' \
+      FAIL_N=1 'OUT_FAIL=junk junk junk' 'OUT_OK={}' -- --stdout "$TMP/out.json" -- flaky
+got="$(cat "$TMP/out.json")"
+if [ "$got" = '{}' ]; then pass=$((pass + 1)); echo "ok   stdout-file-is-last-attempt    [$got]"
+else failn=$((failn + 1)); echo "FAIL stdout-file-is-last-attempt    got [$got], want [{}]"; fi
+case_ stdout-to-stderr-without-flag 0 1 ''   '^payload$'                            '' 'OUT_OK=payload
+' "${C[@]}"
+# Per-attempt timeout: timeout(1) wraps every attempt; 124 and 137 are transient.
+case_ timeout-124-retried    0 1 '10'        'attempt 1/3 failed \(exit 124\): attempt timed out after 5s' 'permanent' \
+      RETRY_ATTEMPT_TIMEOUT=5 TIMEOUT_FAILS=1 "${C[@]}"
+grep -qx 'timeout --kill-after=30 5 flaky arg' "$TMP/log" && { pass=$((pass + 1)); echo "ok   timeout-argv                   [--kill-after=30 5]"; } \
+  || { failn=$((failn + 1)); echo "FAIL timeout-argv"; cat "$TMP/log"; }
+case_ timeout-137-retried    0 1 '10'        'failed \(exit 137\): attempt timed out' 'permanent' \
+      RETRY_ATTEMPT_TIMEOUT=5 TIMEOUT_FAILS=1 TIMEOUT_RC=137 "${C[@]}"
+# 0 = no limit, but still under timeout(1) (`timeout 0`): it leads the attempt's
+# process group, which the signal handler kills whole.
+case_ no-timeout-when-0      0 1 ''          'attempts=1'                           '' RETRY_ATTEMPT_TIMEOUT=0 "${C[@]}"
+grep -qx 'timeout --kill-after=30 0 flaky arg' "$TMP/log" && { pass=$((pass + 1)); echo "ok   no-limit-argv                  [--kill-after=30 0]"; } \
+  || { failn=$((failn + 1)); echo "FAIL no-limit-argv"; cat "$TMP/log"; }
+case_ default-timeout-600    0 1 ''          'attempts=1'                           '' "${C[@]}"
+grep -qx 'timeout --kill-after=30 600 flaky arg' "$TMP/log" && { pass=$((pass + 1)); echo "ok   default-timeout-argv           [--kill-after=30 600]"; } \
+  || { failn=$((failn + 1)); echo "FAIL default-timeout-argv"; cat "$TMP/log"; }
+# Visibility: under GitHub Actions every retry is a ::warning, a final failure an ::error.
+case_ gha-warning-per-retry  0 2 '10'        '^::warning title=retry::flaky attempt 1/3: stub: failure 1$' '::error' \
+      GITHUB_ACTIONS=true FAIL_N=1 "${C[@]}"
+case_ gha-error-on-exhaust   1 2 '10'        '^::error title=retry::flaky: failed after 2 attempt' '' \
+      GITHUB_ACTIONS=true FAIL_N=99 RETRY_ATTEMPTS=2 "${C[@]}"
+case_ gha-escapes-percent    0 2 '10'        '::warning title=retry::flaky attempt 1/3: 50%25 done' '' \
+      GITHUB_ACTIONS=true FAIL_N=1 'FAIL_ERR=50% done' "${C[@]}"
+case_ gha-escapes-cr-lf      0 2 '10'        '::warning title=retry::a%0Db%0Ac attempt 1/3' '' \
+      GITHUB_ACTIONS=true FAIL_N=1 -- --name $'a\rb\nc' -- flaky
+case_ no-gha-no-annotation  0 2 '10'        'attempts=2'                           '::warning' FAIL_N=1 "${C[@]}"
+case_ name-label             0 1 ''          '^docker push x: succeeded'            '' -- --name 'docker push x' -- flaky
+# --title replaces the annotation title (the CI self-test's own title), both kinds.
+case_ title-warning          0 2 '10'        '^::warning title=retry-selftest::flaky attempt 1/3' '::warning title=retry::' \
+      GITHUB_ACTIONS=true FAIL_N=1 -- --title retry-selftest -- flaky
+case_ title-error            1 1 ''          '^::error title=retry-selftest::flaky: failed after 1' 'title=retry::' \
+      GITHUB_ACTIONS=true FAIL_N=99 RETRY_ATTEMPTS=1 -- --title retry-selftest -- flaky
+case_ bad-title              2 0 ''          'usage:'                               '' -- --title 'a b' -- flaky
+# stdin reaches the command (a background job would get /dev/null).
+printf 'from-stdin\n' >"$TMP/in"
+case_ stdin-passed           0 0 ''          '^from-stdin$'                         '' -- -- bash -c 'cat >&2' <"$TMP/in"
+# Usage and tunables: exit 2, nothing run.
+case_ bad-attempts-0         2 0 ''          'RETRY_ATTEMPTS must be'               '' RETRY_ATTEMPTS=0 "${C[@]}"
+case_ bad-attempts-1000      2 0 ''          'RETRY_ATTEMPTS must be'               '' RETRY_ATTEMPTS=1000 "${C[@]}"
+case_ bad-waits              2 0 ''          'RETRY_WAITS must be'                  '' RETRY_WAITS='10 x' "${C[@]}"
+case_ bad-timeout            2 0 ''          'RETRY_ATTEMPT_TIMEOUT must be'        '' RETRY_ATTEMPT_TIMEOUT=-1 "${C[@]}"
+case_ bad-kill-grace-0       2 0 ''          'RETRY_KILL_GRACE must be'             '' RETRY_KILL_GRACE=0 "${C[@]}"
+case_ kill-grace-knob        0 1 ''          'attempts=1'                           '' RETRY_KILL_GRACE=5 RETRY_ATTEMPT_TIMEOUT=7 "${C[@]}"
+grep -qx 'timeout --kill-after=5 7 flaky arg' "$TMP/log" && { pass=$((pass + 1)); echo "ok   kill-grace-argv                [--kill-after=5 7]"; } \
+  || { failn=$((failn + 1)); echo "FAIL kill-grace-argv"; cat "$TMP/log"; }
+case_ bad-ere                2 0 ''          'not a valid ERE'                      '' -- --permanent '(' -- flaky
+case_ no-dashdash            2 0 ''          'usage:'                               '' -- flaky
+case_ no-command             2 0 ''          'usage:'                               '' -- --
+case_ unknown-option         2 0 ''          'usage:'                               '' -- --bogus -- flaky
+
+# --- The REAL timeout(1) and real signals (no stubs on PATH) ----------------------
+# Each attempt's command is `bash -c 'sleep 30.<tag> & sleep 20.<tag>'`: a child AND
+# a background grandchild, told apart from every other process by the tag.
+REALPATH="$PATH"
+tag="$$$RANDOM"
+# shellcheck disable=SC2009 # pgrep -f would match the probing shell itself; whole-line ps match
+alive() { ps -eo args= | grep -cE "^(sleep (30|20)\.$1|timeout --kill-after=30 [0-9]+ bash -c sleep 30\.$1.*)\$" || true; }
+# wait_for TAG: up to 5 s for the attempt's grandchild to be running.
+wait_for() { local _k; for _k in $(seq 50); do [ "$(alive "$1")" -ge 2 ] && return 0; /bin/sleep 0.1; done; return 1; }
+real_check() { # real_check NAME CONDITION...
+  local n="$1"; shift
+  if "$@"; then pass=$((pass + 1)); echo "ok   $n"; else failn=$((failn + 1)); echo "FAIL $n"; sed 's/^/     | /' "$TMP/err"; fi
+}
+# 1) RETRY_ATTEMPT_TIMEOUT=1: timeout kills the attempt's whole group (the grandchild
+#    `sleep 30` too, or tee would wait 30 s for its pipe), rc 1 in well under 5 s.
+t0=$(date +%s); rc=0
+env -u GITHUB_ACTIONS PATH="$REALPATH" RETRY_ATTEMPTS=1 RETRY_ATTEMPT_TIMEOUT=1 \
+  "$SCRIPT" -- bash -c "sleep 30.$tag & sleep 20.$tag" 2>"$TMP/err" || rc=$?
+el=$(( $(date +%s) - t0 ))
+real_check "real-timeout-kills-group rc=$rc in ${el}s (want 1, < 5 s)" test "$rc" = 1 -a "$el" -lt 5
+real_check "real-timeout-message" grep -q 'attempt 1/1 failed (exit 124): attempt timed out after 1s' "$TMP/err"
+real_check "real-timeout-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
+# 2) SIGTERM to retry.sh mid-attempt: the attempt's group is stopped, nothing is
+#    orphaned, exit 143 at once (not after the 600 s attempt timeout).
+tag2="${tag}1"
+env -u GITHUB_ACTIONS PATH="$REALPATH" RETRY_ATTEMPT_TIMEOUT=600 \
+  "$SCRIPT" -- bash -c "sleep 30.$tag2 & sleep 20.$tag2" 2>"$TMP/err" &
+rpid=$!
+if wait_for "$tag2"; then
+  t0=$(date +%s); kill -TERM "$rpid"; rc=0; wait "$rpid" || rc=$?; el=$(( $(date +%s) - t0 ))
+  real_check "sigterm-exits-143 rc=$rc in ${el}s (want 143, < 5 s)" test "$rc" = 143 -a "$el" -lt 5
+  real_check "sigterm-message" grep -q 'interrupted by SIGTERM during attempt 1/3' "$TMP/err"
+  /bin/sleep 0.5
+  real_check "sigterm-no-orphan ($(alive "$tag2") left)" test "$(alive "$tag2")" = 0
+else
+  failn=$((failn + 1)); echo "FAIL sigterm: HARNESS: the attempt never started"; kill -TERM "$rpid" 2>/dev/null || true; wait "$rpid" 2>/dev/null || true
+fi
+# 3) Ctrl-C: SIGINT to retry.sh's whole process group (its own session here, with
+#    SIGINT reset to default: a background job of this script starts with it
+#    ignored). The attempt is in timeout's group, so only the handler can stop it.
+tag3="${tag}2"
+env -u GITHUB_ACTIONS PATH="$REALPATH" RETRY_ATTEMPT_TIMEOUT=600 \
+  setsid python3 -I -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+  "$SCRIPT" -- bash -c "sleep 30.$tag3 & sleep 20.$tag3" 2>"$TMP/err" &
+rpid=$!
+if wait_for "$tag3"; then
+  t0=$(date +%s); kill -INT -- "-$rpid"; rc=0; wait "$rpid" || rc=$?; el=$(( $(date +%s) - t0 ))
+  real_check "group-sigint-exits-130 rc=$rc in ${el}s (want 130, < 5 s)" test "$rc" = 130 -a "$el" -lt 5
+  /bin/sleep 0.5
+  real_check "group-sigint-no-orphan ($(alive "$tag3") left)" test "$(alive "$tag3")" = 0
+else
+  failn=$((failn + 1)); echo "FAIL sigint: HARNESS: the attempt never started"; kill -TERM "$rpid" 2>/dev/null || true; wait "$rpid" 2>/dev/null || true
+fi
+
+echo "retry-test: $pass passed, $failn failed"
+[ "$failn" -eq 0 ] && [ "$pass" -gt 0 ]

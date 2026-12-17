@@ -18,6 +18,7 @@ jobs:
       KEEP_MINIMUM: 5
     steps:
       - name: Delete old workflow runs
+        # net: single-shot gh run list/delete; weekly housekeeping with no effect on images, and the next week's run deletes what this one missed
         run: |
           CUTOFF=$(date -u -d "$RETAIN_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)
           gh run list --repo "${{ github.repository }}" \

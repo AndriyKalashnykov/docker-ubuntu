@@ -643,8 +643,8 @@ login: check-env check-registry
 	@[ -n "$${GITHUB_PAT:-}" ] || { echo "ERROR: export GITHUB_PAT (a PAT with write:packages) to log in to "$(call _shq,$(IMAGE_REGISTRY)); exit 1; }
 	@printf '%s' "$$GITHUB_PAT" | docker login $(call _shq,$(IMAGE_REGISTRY)) -u $(call _shq,$(REGISTRY_USER)) --password-stdin
 
-#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (+ its fixture tests) + smoke dr wrapper + pull-retry fixtures + apt-retry loop (+ its fixture tests) (offline)
-lint: check-env lint-scripts-exec check-env-test check-dotnet-support-test check-image-wiring-test check-image-wiring check-smoke-dr docker-pull-retry-test check-apt-retry-test check-apt-retry
+#lint: @ Lint Dockerfiles (hadolint) + script +x check + check-dotnet-support fixtures + image wiring (+ its fixture tests) + smoke dr wrapper + retry helper/pull/push/publish/trivy-install fixtures + network-retry declarations (+ its fixture tests) + apt-retry loop (+ its fixture tests) (offline)
+lint: check-env lint-scripts-exec check-env-test check-dotnet-support-test check-image-wiring-test check-image-wiring check-smoke-dr retry-test docker-pull-retry-test docker-push-retry-test install-tool-test check-net-retry-test check-net-retry check-apt-retry-test check-apt-retry
 	@FILES="$$(git ls-files '*Dockerfile')"; \
 		N=$$(printf '%s\n' "$$FILES" | grep -c . || true); \
 		if [ "$$N" -eq 0 ]; then echo "ERROR: lint found no tracked Dockerfiles"; exit 1; fi; \
@@ -725,6 +725,26 @@ check-smoke-dr:
 docker-pull-retry-test:
 	@./scripts/docker-pull-retry-test.sh
 
+#retry-test: @ Offline fixture tests for scripts/retry.sh (attempts, waits, permanent/expected answers, --stdout, per-attempt timeout, ::warning annotations, knobs; part of lint)
+retry-test:
+	@./scripts/retry-test.sh
+
+#docker-push-retry-test: @ Offline fixture tests for scripts/docker-push-retry.sh and scripts/publish-image.sh (digest line, retries, idempotent publish, base reuse; part of lint)
+docker-push-retry-test:
+	@./scripts/docker-push-retry-test.sh
+
+#install-tool-test: @ Offline fixture tests for scripts/install-tool.sh (trivy + cosign: checksum, version, signature verify, curl retry flags; file:// release; part of lint)
+install-tool-test:
+	@./scripts/install-tool-test.sh
+
+#check-net-retry: @ Fail if a workflow step lacks its first-line net: declaration, a retry-helper step calls no helper, a trivy-action step skips the retried install, or a Makefile recipe runs a bare docker push (part of lint)
+check-net-retry:
+	@./scripts/check-net-retry.sh
+
+#check-net-retry-test: @ Offline fixture tests for check-net-retry (every fail arm, the real tree with one protection removed, corpus starvation; part of lint)
+check-net-retry-test:
+	@./scripts/check-net-retry-test.sh
+
 #check-apt-retry: @ Fail if a Dockerfile RUN runs apt/aptitude/add-apt-repository (sudo, options, abs paths) or get.docker.com outside the base/build/apt-retry.sh loop, or lacks --no-install-recommends / the lists rm / pipefail (part of lint)
 check-apt-retry:
 	@./scripts/check-apt-retry.sh
@@ -764,7 +784,7 @@ smoke-red: check-env
 build-base-inline-cache: check-local-push check-env check-registry login
 	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) --build-arg USER_UID=$(call _shq,$(USER_UID)) --build-arg USER_GID=$(call _shq,$(USER_GID)) --build-arg USER_NAME=$(call _shq,$(USER_NAME)) -t $(call _shq,$(IMAGE_INLINE_CACHE_NAME)) ./base
 	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_INLINE_CACHE_NAME))
-	@docker push $(call _shq,$(IMAGE_INLINE_CACHE_NAME))
+	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_INLINE_CACHE_NAME))
 
 #build-base: @ Build base image
 build-base: check-env check-registry
@@ -777,7 +797,7 @@ run-base: check-env check-registry check-host-paths
 #push-base: @ Push base image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image)
 push-base: check-local-push login build-base
 	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_NAME))
-	@docker push $(call _shq,$(IMAGE_NAME))
+	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_NAME))
 
 #delete-base: @ Delete base image locally
 delete-base: check-env
@@ -789,7 +809,7 @@ delete-base: check-env
 build-java-inline-cache: check-local-push check-env build-base login
 	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE_JAVA) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_JAVA_INLINE_CACHE_NAME)) ./java
 	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_JAVA_INLINE_CACHE_NAME))
-	@docker push $(call _shq,$(IMAGE_JAVA_INLINE_CACHE_NAME))
+	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_JAVA_INLINE_CACHE_NAME))
 
 #build-java: @ Build java dev image
 build-java: check-env build-base
@@ -802,7 +822,7 @@ run-java: check-env check-registry check-host-paths
 #push-java: @ Push java dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image)
 push-java: check-local-push login build-java
 	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_JAVA_NAME))
-	@docker push $(call _shq,$(IMAGE_JAVA_NAME))
+	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_JAVA_NAME))
 
 #delete-java: @ Delete java dev image locally
 delete-java: check-env
@@ -814,7 +834,7 @@ delete-java: check-env
 build-dotnet-inline-cache: check-local-push check-env build-base login
 	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_DOTNET_INLINE_CACHE_NAME)) ./dotnet
 	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_DOTNET_INLINE_CACHE_NAME))
-	@docker push $(call _shq,$(IMAGE_DOTNET_INLINE_CACHE_NAME))
+	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_DOTNET_INLINE_CACHE_NAME))
 
 #build-dotnet: @ Build dotnet dev image (supported .NET SDK lines, default = newest)
 build-dotnet: check-env build-base
@@ -827,7 +847,7 @@ run-dotnet: check-env check-registry check-host-paths
 #push-dotnet: @ Push dotnet dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image)
 push-dotnet: check-local-push login build-dotnet
 	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_DOTNET_NAME))
-	@docker push $(call _shq,$(IMAGE_DOTNET_NAME))
+	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_DOTNET_NAME))
 
 #delete-dotnet: @ Delete dotnet dev image locally
 delete-dotnet: check-env
@@ -846,7 +866,7 @@ run-go: check-env check-registry check-host-paths
 #push-go: @ Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1)
 push-go: check-go-push login build-go
 	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_GO_NAME))
-	@docker push $(call _shq,$(IMAGE_GO_NAME))
+	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_GO_NAME))
 
 #delete-go: @ Delete go dev image locally
 delete-go: check-env
@@ -884,7 +904,7 @@ cleanup: delete-go delete-dotnet delete-java delete-base
 	@ids="$$(docker volume ls -qf dangling=true)"; [ -z "$$ids" ] || docker volume rm $$ids
 	@docker builder prune -af
 
-.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-image-wiring-test check-smoke-dr docker-pull-retry-test check-apt-retry check-apt-retry-test apt-retry-test \
+.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-image-wiring-test check-smoke-dr retry-test docker-pull-retry-test docker-push-retry-test install-tool-test check-net-retry check-net-retry-test check-apt-retry check-apt-retry-test apt-retry-test \
 	build-base-inline-cache build-base run-base push-base delete-base \
 	build-java-inline-cache build-java run-java push-java delete-java \
 	build-go run-go push-go delete-go \

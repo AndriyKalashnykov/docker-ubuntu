@@ -145,7 +145,10 @@ WORKDIR /home/$USER_NAME
 # images (which ADD tools via ~/.config/mise/conf.d/<img>.toml; this config wins on a conflict).
 ENV MISE_DATA_DIR="/home/$USER_NAME/.local/share/mise"
 ENV PATH="/home/$USER_NAME/.local/bin:/home/$USER_NAME/.local/share/mise/shims:$PATH"
-RUN curl -fsSL https://mise.run | MISE_VERSION=$MISE_VERSION sh
+# curl retries the installer download itself (--retry-all-errors: a reset, a 5xx,
+# a timeout; --max-time bounds one hung transfer); the installer's own GitHub
+# download of the pinned mise release is its business (not retried here).
+RUN curl -fsSL --show-error --retry 3 --retry-all-errors --max-time 60 https://mise.run | MISE_VERSION=$MISE_VERSION sh
 COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.config/mise/config.toml
 # downloads-cas holds mise's download archives (~456 MB measured); nothing installed
 # links to them, so they go in this same RUN (a later RUN would not shrink the image).
@@ -171,7 +174,14 @@ COPY --chown=$USER_UID:$USER_GID ./profile/ /home/$USER_NAME/
 # Scanned keys are compared with GitHub's published fingerprints (documented
 # constants, https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints);
 # a mismatch fails the build instead of baking an attacker's key into a published image.
-RUN ssh-keyscan -t ed25519,rsa,ecdsa github.com > /home/$USER_NAME/.ssh/known_hosts 2>/dev/null \
+# The scan is retried (3 attempts, 10 then 20 s apart, -T 10 per attempt) until it
+# returns all three key types; the fingerprint check below still decides.
+RUN for i in 1 2 3; do \
+      if ssh-keyscan -T 10 -t ed25519,rsa,ecdsa github.com > /home/$USER_NAME/.ssh/known_hosts 2>/dev/null \
+         && [ "$(grep -c . /home/$USER_NAME/.ssh/known_hosts)" -ge 3 ]; then break; fi; \
+      if [ "$i" -eq 3 ]; then echo "ssh-keyscan github.com: no complete answer after 3 attempts" >&2; exit 1; fi; \
+      echo "ssh-keyscan github.com: attempt $i/3 incomplete; retrying in $((i * 10))s" >&2; sleep $((i * 10)); \
+    done \
     && test "$(ssh-keygen -lf /home/$USER_NAME/.ssh/known_hosts | awk '{print $2}' | sort | tr '\n' ' ')" \
          = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s " \
     && chmod -R go-w /home/$USER_NAME \

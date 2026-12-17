@@ -66,7 +66,7 @@ INDEX_FILE="$TMP/releases-index.json"
 case "$RELEASES_INDEX" in
   http://*|https://*)
     command -v curl >/dev/null 2>&1 || fail "curl not found (needed to fetch $RELEASES_INDEX)"
-    if ! curl -fsSL --retry "$RELEASES_INDEX_RETRIES" --retry-connrefused --max-time "$RELEASES_INDEX_TIMEOUT" \
+    if ! curl -fsSL --show-error --retry "$RELEASES_INDEX_RETRIES" --retry-connrefused --retry-all-errors --max-time "$RELEASES_INDEX_TIMEOUT" \
         -o "$INDEX_FILE" "$RELEASES_INDEX"; then
       fail "could not fetch $RELEASES_INDEX"
     fi

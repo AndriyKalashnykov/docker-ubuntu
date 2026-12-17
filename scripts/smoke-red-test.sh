@@ -38,8 +38,10 @@ IMG_HOME_RE="${IMG_HOME//./\\.}"   # for the reason EREs
 # (1) java and dotnet are built FROM this base: the base's layers are a prefix of
 # theirs. (2) the files these images COPY from the tree match it: base's scripts/
 # byte for byte, the three manifests but for comment lines. Not checked (residual):
-# profile/ files and base/build/apt-retry.sh (a later RUN may edit a profile file;
-# apt-retry.sh is build-time only), and anything a RUN fetches.
+# the Dockerfiles' own instructions (an ENV, USER or RUN edited in base/, java/ or
+# dotnet/Dockerfile passes both checks), profile/ files and base/build/apt-retry.sh
+# (a later RUN may edit a profile file; apt-retry.sh is build-time only), and
+# anything a RUN fetches.
 layers() { docker image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' "$1"; }
 base_layers="$(layers "$BASE_IMG")"
 [ -n "$base_layers" ] || { echo "ERROR (harness): no layers read from $BASE_IMG" >&2; exit 2; }
@@ -71,7 +73,7 @@ done
 [ -z "$stale" ] || {
   echo "ERROR (harness): the images are older than this tree; these files differ:$stale. Rebuild: make build-base build-java build-dotnet" >&2
   exit 2; }
-echo "smoke-red: images built from this tree (java, dotnet on $BASE_IMG; base scripts byte-equal, 3 manifests equal but for comments)"
+echo "smoke-red: image freshness checked: java, dotnet on $BASE_IMG; base/scripts byte-equal; 3 manifests equal but for comment lines (Dockerfiles, profile/, apt-retry.sh not checked)"
 INSTALLS=$IMG_HOME/.local/share/mise/installs
 JAVA_CONF=$IMG_HOME/.config/mise/conf.d/java.toml
 MISE_BIN=$IMG_HOME/.local/bin/mise

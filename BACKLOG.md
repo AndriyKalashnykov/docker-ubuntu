@@ -63,7 +63,10 @@ a change must follow. Remove an item in the change that completes it.
   Package settings, after which run 50078557391 published `sha-b8027f6`, `26.04`
   and `latest` (Publish 8 s, Sign 6 s, SBOM 3 s, verify + move 18 s) and the
   "Check every published package is public" step passed. That run also verified
-  every image's signature (`cosign verify`) before its tag move.
+  every image's signature (`cosign verify`) before its tag move. The denied
+  bootstrap push left an untagged version (1788914123) in ghcr.io
+  `docker-ubuntu-go`; it remains, and the owner can delete it from the
+  package's version list.
 
 - **apt-retry fallback to snapshot.ubuntu.com** — when the loop exhausts, a
   fallback to `snapshot.ubuntu.com` (a consistent, dated archive) would build

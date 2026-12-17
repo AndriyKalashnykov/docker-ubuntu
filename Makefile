@@ -1,6 +1,21 @@
 .DEFAULT_GOAL := help
 
 SHELL := /bin/bash
+# A command-line value is DATA, byte-exact: every command-line variable (also one
+# passed through MAKEFLAGS) becomes a simple variable holding its raw text, before
+# anything else runs. As make leaves it, it is RECURSIVE and EXPORTED, so make 4.4
+# re-expanded it for every $(shell) below: `make help 'X=$(shell cmd)'` ran cmd ~14
+# times at parse time, and `WORKSPACE="$PWD"` in a directory named `$(shell ...)` ran
+# it (measured). $(value) reads the text unexpanded; `override` is needed to replace a
+# command-line variable, so their $(origin) is `override` from here on: the original
+# list is kept in _CMDLINE_VARS for the checks that need it. The values still reach a
+# sub-make (MAKEFLAGS escapes them) and stay raw there too.
+_CMDLINE_VARS := $(strip $(foreach v,$(.VARIABLES),$(if $(filter command line,$(origin $(v))),$(v))))
+$(foreach v,$(_CMDLINE_VARS),$(eval override $(v) := $$(value $(v))))
+# make exports a command-line variable to recipes (check-local-push reads
+# $ALLOW_LOCAL_PUSH from its environment); the override above drops that, so restore
+# it. Exporting a SIMPLE variable re-expands nothing.
+$(foreach v,$(_CMDLINE_VARS),$(eval export $(v)))
 # The directory of THIS Makefile: .env and scripts/env-load.sh are found here, not in
 # the caller's cwd. Read before anything else (MAKEFILE_LIST grows with every include).
 ROOT := $(dir $(lastword $(MAKEFILE_LIST)))
@@ -9,7 +24,7 @@ ROOT := $(dir $(lastword $(MAKEFILE_LIST)))
 # measured). Their code has already run when this line is parsed, so it can only be
 # refused, not contained (a file that also `undefine`s MAKEFILES is not caught).
 ifneq ($(strip $(MAKEFILES))$(filter override,$(origin MAKEFILES)),)
-$(error MAKEFILES is set ($(MAKEFILES)): refusing to load make code from the environment; unset MAKEFILES)
+$(error MAKEFILES is set ($(MAKEFILES)): refusing to load make code from the environment or command line; unset MAKEFILES)
 endif
 # Shell start-up hooks from the caller's environment must not run inside any
 # $(shell …) or recipe (bash sources BASH_ENV for every non-interactive shell).
@@ -109,7 +124,7 @@ ENV_FILE_VARS := USER_UID:uint USER_GID:uint USER_NAME:user GITHUB_USER:login RE
                  SIGN_COMMITS:one GOPRIVATE:goprivate GIT_USER_NAME:text GIT_USER_EMAIL:text GPG_SIGNING_KEY:text
 SHELL_ONLY_VARS := TRUST_CONTAINER GPG_SECRET_KEY_FILE GPG_OWNERTRUST_FILE \
                    DOCKER_SOCKET DOCKER_SOCKET_PATH DOCKER_NESTED PODMAN_SOCKET PODMAN_SOCKET_PATH PODMAN_NESTED \
-                   DOCKERD_WAIT_SECONDS
+                   DOCKERD_WAIT_SECONDS WORKSPACE
 ENV_SPEC := $(ENV_FILE_VARS) $(addsuffix :shell,$(SHELL_ONLY_VARS) ALLOW_LOCAL_PUSH ALLOW_GO_PUSH) \
             $(addsuffix :cmdline,IMAGE_REGISTRY REGISTRY_OWNER) $(addsuffix :secret,$(SECRET_VARS))
 ENV_FILE_KEYS := $(foreach s,$(ENV_FILE_VARS),$(firstword $(subst :, ,$(s))))
@@ -135,9 +150,62 @@ endif
 _env_recs := $(subst $(_RS), ,$(subst $(space),$(_SP),$(_env_raw)))
 _env_get = $(subst $(_SP),$(space),$(patsubst $(1)$(_US)%,%,$(filter $(1)$(_US)%,$(_env_recs))))
 $(foreach k,$(ENV_FILE_KEYS),$(if $(filter undefined default,$(origin $(k))),$(if $(filter $(k)$(_US)%,$(_env_recs)),$(eval $(k) := $$(call _env_get,$(k))))))
+# WORKSPACE is honoured only when its value came from an assignment on THIS make's
+# own argv: CI tools (Jenkins) export a WORKSPACE of their own, and make also gives
+# `command line` origin to a WORKSPACE set in MAKEFLAGS (the environment's, or a
+# parent make's), in any assignment form (=, :=, ::=, :::=, +=, ?=, !=). So make's
+# own argv is read, NUL-safe, from /proc/<make pid>/cmdline (the $(shell)'s parent):
+# argv[0] and every option argument are skipped (the word after a short option
+# cluster ending in C f I o W E, or after any prefix, ambiguous ones included, of
+# one of the long options listed below, given without `=`; nothing after `--` is an option), the LAST
+# `WORKSPACE=`, `:=`, `::=` or `:::=` word (whole word, by string operations: a bash
+# regex did not match a value holding a newline (measured)) is taken (not +=, ?=, !=: their effective
+# value is not the word's), and it is honoured only when its value, leading blanks
+# stripped as make strips them, is byte-equal to make's effective value. Both sides
+# are compared with `\` doubled and a newline written `\n` (a bijection), because
+# make drops a raw newline from a $(shell) command line. The shell
+# prints only ok / makeflags / unverifiable, never an argument. `$(MAKE) ...
+# WORKSPACE=...` from a parent make counts: it is argv. No /proc (not Linux) means
+# not honoured, with a warning. Read here, before the line below turns an environment
+# value into a `file` one. _WS_ORIGIN: `command line` (honoured), `makeflags` /
+# `unverifiable` (ignored), or make's own origin (ignored when set). Parentheses in
+# the shell are balanced (`(pat)` case arms) because make counts them.
+ifneq ($(filter WORKSPACE,$(_CMDLINE_VARS)),)
+define _WS_NL
+
+
+endef
+_WS_WANT := $(subst ','\'',$(subst $(_WS_NL),\n,$(subst \,\\,$(value WORKSPACE))))
+_WS_ARGV := $(shell f=/proc/$$PPID/cmdline; want='$(_WS_WANT)'; \
+  if [ ! -r "$$f" ]; then echo unverifiable; exit 0; fi; \
+  skip=1; end=0; found=0; last=; \
+  while IFS= read -r -d '' a; do \
+    if [ "$$skip" = 1 ]; then skip=0; continue; fi; \
+    if [ "$$end" = 0 ]; then \
+      case $$a in \
+        (--) end=1; continue;; \
+        (--*=*) continue;; \
+        (--?*) n=$${a#--}; for o in directory file makefile include-dir old-file assume-old what-if new-file assume-new eval jobserver-auth jobserver-fds jobserver-style temp-stdin; do case $$o in ("$$n"*) skip=1;; esac; done; continue;; \
+        (-?*) c=$${a#-}; while [ -n "$$c" ]; do h=$${c%"$${c#?}"}; c=$${c#?}; case $$h in ([CfIoWE]) if [ -z "$$c" ]; then skip=1; fi; break;; ([jlO]) break;; esac; done; continue;; \
+      esac; \
+    fi; \
+    case $$a in (WORKSPACE*=*) ;; (*) continue;; esac; \
+    n=$${a%%=*}; n=$${n#WORKSPACE}; n=$${n%:}; n=$${n%:}; n=$${n%:}; \
+    case $$n in (*[![:space:]]*) continue;; esac; \
+    v=$${a#*=}; last=$${v#"$${v%%[![:space:]]*}"}; found=1; \
+    last=$${last//\\/\\\\}; last=$${last//$$'\n'/\\n}; \
+  done < "$$f"; \
+  if [ "$$found" = 1 ] && [ "$$last" = "$$want" ]; then echo ok; else echo makeflags; fi)
+_WS_ORIGIN := $(if $(filter ok,$(_WS_ARGV)),command line,$(or $(_WS_ARGV),unverifiable))
+else
+_WS_ORIGIN := $(origin WORKSPACE)
+endif
 # An environment value is a RECURSIVE make variable (a `$` in it would be expanded):
 # turn it into a simple one holding the exact bytes.
-$(foreach k,$(RUNTIME_VARS),$(if $(filter environment%,$(origin $(k))),$(eval $(k) := $$(value $(k)))))
+# Also the variables recipes and parse-time checks read that are not in RUNTIME_VARS
+# (IMG is in _NL_VARS, expanded at parse time; SSH_AUTH_SOCK and HOME are expanded
+# at parse time by RUN_CREDS' $(wildcard) under TRUST_CONTAINER=1).
+$(foreach k,$(RUNTIME_VARS) IMG MANIFESTS MODE ALLOW_LOCAL_PUSH ALLOW_GO_PUSH SSH_AUTH_SOCK HOME,$(if $(filter environment%,$(origin $(k))),$(eval $(k) := $$(value $(k)))))
 USER_UID            ?= 1000
 USER_GID            ?= 1000
 USER_NAME           ?= user
@@ -156,6 +224,7 @@ PODMAN_SOCKET       ?=
 PODMAN_SOCKET_PATH  ?=
 PODMAN_NESTED       ?=
 DOCKERD_WAIT_SECONDS ?=
+WORKSPACE           ?=
 SIGN_COMMITS        ?=
 GOPRIVATE           ?= $(if $(GITHUB_USER),github.com/$(GITHUB_USER))
 # Identity reaches `docker run` BY NAME (-e VAR), never pasted into the command line,
@@ -163,8 +232,11 @@ GOPRIVATE           ?= $(if $(GITHUB_USER),github.com/$(GITHUB_USER))
 # each ONCE into a simple variable first: an exported recursive `$(shell …)` variable
 # is re-expanded for every later $(shell) call, which recurses forever.
 RUN_EXPORTS := GIT_USER_NAME GIT_USER_EMAIL GITHUB_USER GPG_SIGNING_KEY GOPRIVATE
-$(foreach v,$(RUN_EXPORTS),$(if $(filter command%,$(origin $(v))),,$(eval $(v) := $$($(v)))))
+$(foreach v,$(RUN_EXPORTS),$(if $(filter command% override,$(origin $(v))),,$(eval $(v) := $$($(v)))))
 export $(RUN_EXPORTS)
+
+# _shq: one value single-quoted for a shell (full comment at its users, below).
+_shq = '$(subst ','\'',$(1))'
 
 # Registry — GitHub Container Registry. Auth uses a GitHub PAT (GITHUB_PAT) with
 # write:packages. `:=` (not `?=`) so an exported value in the shell can't silently
@@ -174,8 +246,11 @@ export $(RUN_EXPORTS)
 # namespace. Lenient here; `check-registry` validates it only for the targets that
 # need it (build/push/login/run), so `make help`/`lint` work in any checkout.
 # The URL is never echoed (it can carry an embedded token).
+# The origin is read from THIS Makefile's checkout (ROOT), never make's cwd: run as
+# `make -C ~/projects/docker-ubuntu` or `make -f .../Makefile` from a project, the
+# cwd is another repo with another owner.
 IMAGE_REGISTRY := ghcr.io
-REGISTRY_OWNER := $(shell git remote get-url origin 2>/dev/null \
+REGISTRY_OWNER := $(shell git -C $(call _shq,$(ROOT)) remote get-url origin 2>/dev/null \
   | sed -nE 's#^(.*@|https?://([^/@]*@)?|ssh://([^/@]*@)?)?github\.com[:/]([^/]+)/[^/]+$$#\4#p' \
   | tr '[:upper:]' '[:lower:]')
 # Login for `make login` (the PAT's account); defaults to GITHUB_USER, then the owner.
@@ -230,10 +305,11 @@ export DOCKER_BUILDKIT=1
 # make itself: $(wildcard) splits a path on whitespace and expands * ? [, so a host
 # path with whitespace or a glob character would be silently skipped or reach docker
 # unexpanded. check-host-paths (a prerequisite of every run-*) refuses those first.
-_shq = '$(subst ','\'',$(1))'
+# (_shq itself is defined above REGISTRY_OWNER, its first parse-time user.)
 # _shq_mk: the same, for a value handed to a sub-make as VAR=value on its command
-# line (that make expands a `$` in it again, so each `$` is doubled first).
-_shq_mk = $(call _shq,$(subst $$,$$$$,$(1)))
+# line. That make keeps a command-line value raw (_CMDLINE_VARS, top of this file),
+# so nothing is doubled.
+_shq_mk = $(call _shq,$(1))
 # Recipe-time image lookups for delete-*/cleanup. Nothing asks docker at PARSE time:
 # a parse-time $(shell docker ...) ran ~22 docker calls on every make invocation
 # (`make help` included) and pasted IMAGE_NAME/REGISTRY_OWNER into a shell unquoted.
@@ -270,11 +346,16 @@ _opt_on = $(if $(call _opt_bad,$(1)),,$(filter 1,$($(1))))
 _OPT_BAD = $(strip $(foreach v,$(OPTIN_VARS),$(if $(call _opt_bad,$(v)),$(v))))
 # The active opt-ins as "VAR=1, VAR=1" (for the "NOT forwarded" notice).
 _OPT_ON_LIST = $(subst $(space),$(comma)$(space),$(strip $(foreach v,$(OPTIN_VARS),$(if $(call _opt_on,$(v)),$(v)=1))))
+# WORKSPACE: the project directory run-* mounts (README "Quick start"). Active only
+# when set on the make command line (an environment value is ignored with a warning).
+_WS = $(if $(filter command line,$(_WS_ORIGIN)),$(WORKSPACE))
 # Every host path that goes through $(wildcard) below (the agent sockets and ~/.ssh
 # only matter with TRUST_CONTAINER=1), plus the socket paths an opt-in pastes into
-# the run-* recipe (only while that opt-in is on): a newline there would split it.
+# the run-* recipe (only while that opt-in is on) and an active WORKSPACE: a newline
+# there would split it.
 _HOST_PATH_VARS := GPG_SECRET_KEY_FILE GPG_OWNERTRUST_FILE $(if $(filter 1,$(TRUST_CONTAINER)),SSH_AUTH_SOCK HOST_GPG_AGENT_SOCK HOME) \
-                   $(if $(call _opt_on,DOCKER_SOCKET),DOCKER_SOCKET_PATH) $(if $(call _opt_on,PODMAN_SOCKET),PODMAN_SOCKET_PATH)
+                   $(if $(call _opt_on,DOCKER_SOCKET),DOCKER_SOCKET_PATH) $(if $(call _opt_on,PODMAN_SOCKET),PODMAN_SOCKET_PATH) \
+                   $(if $(_WS),WORKSPACE)
 _BAD_HOST_PATHS := $(strip $(foreach v,$(_HOST_PATH_VARS),$(if $(call _bad_path,$($(v))),$(v))))
 RUN_CREDS :=
 ifeq ($(TRUST_CONTAINER),1)
@@ -320,7 +401,7 @@ RUN_CREDS += $(if $(GIT_USER_NAME),-e GIT_USER_NAME) \
 # (sha256:<hex> from docker, bare <hex> from podman-docker): a tag re-pointed
 # between the inspect and the run (a concurrent build or pull) cannot hand the
 # container a uid/user read from a different image. $(2) (extra docker args) may use
-# the shell variables rt_user/rt_uid/rt_gid set here (run-go mounts under rt_user).
+# the shell variables rt_user/rt_uid/rt_gid set here.
 # Container opt-ins (OPTIN_VARS; on/off decided at make time, flags collected in o):
 #   DOCKER_SOCKET  the host Docker socket at /var/run/docker.sock: its path from the
 #                  current `docker context` (unix:// only) unless DOCKER_SOCKET_PATH.
@@ -353,6 +434,16 @@ RUN_CREDS += $(if $(GIT_USER_NAME),-e GIT_USER_NAME) \
 # Each active opt-in prints one warning line on stderr saying what it grants, and the
 # "NOT forwarded" notice names every active opt-in, since each can read the host's
 # agents, keys and token without TRUST_CONTAINER.
+# WORKSPACE=/abs/dir (command line only; _WS): the project, bind-mounted at the SAME
+# absolute path (so a host-path bind mount made from inside through DOCKER_SOCKET, e.g.
+# by Testcontainers, resolves on the host) and used as the working directory. Refused
+# before the inspect: a relative path (zsh does not expand ~ after =), `,` or `"`
+# (--mount CSV), a path that does not resolve (realpath -e) to a directory, one not
+# strictly below the host's resolved $HOME, and a hidden first component under it
+# (~/.ssh, ~/.gnupg, ~/.config, ~/.docker: derived, not a list). Refused after it:
+# the image user's home /home/<DEV_USER> (equal, parent or child). Warnings, never
+# refusals: what it grants (code in .git/hooks runs as you on the host), a directory
+# owner other than the image uid, a rootless/userns engine (looks root-owned inside).
 comma := ,
 # Ends every opt-in refusal of run-image: where the fix for each one is written down.
 # Format "; see FILE: HEADING"; check-env-test.sh asserts FILE has that heading.
@@ -378,7 +469,7 @@ define run-image
 		g="$$(stat -Lc %g -- "$$p" 2>/dev/null || true)"; \
 		if ! [[ "$$g" =~ ^[0-9]+$$ ]]; then printf 'ERROR: %s %q: cannot read its group$(OPTIN_SEE)\n' "$$v" "$$p" >&2; return 1; fi; \
 		printf '%s' "$$g"; }; \
-	trust=$(if $(filter 1,$(TRUST_CONTAINER)),1,0); o=(); \
+	trust=$(if $(filter 1,$(TRUST_CONTAINER)),1,0); o=(); secopts=''; \
 	if [ "$$want_ds" = 1 ] || [ "$$want_ps" = 1 ]; then \
 		if ! secopts="$$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" || [ -z "$$secopts" ]; then \
 			echo "ERROR: DOCKER_SOCKET/PODMAN_SOCKET: docker info failed: the Docker daemon is not running, or docker is podman-docker; these opt-ins support a Docker engine only$(OPTIN_SEE)" >&2; exit 1; fi; \
@@ -405,6 +496,21 @@ define run-image
 		fi; \
 		pgid="$$(sock_gid PODMAN_SOCKET_PATH "$$psp" ' (start it: systemctl --user enable --now podman.socket)')"; \
 		o+=(--group-add "$$pgid" -v "$$psp:/run/podman/podman.sock" -e CONTAINER_HOST=unix:///run/podman/podman.sock); \
+	fi; \
+	ws=$(if $(and $(_WS),$(if $(findstring $(_nl),$(_WS)),,1)),$(call _shq,$(_WS)),''); wsr=''; \
+	if [ -n "$$ws" ]; then \
+		if [[ "$$ws" != /* ]]; then echo 'ERROR: WORKSPACE: must be an absolute path: use WORKSPACE="$$PWD" or WORKSPACE=$$HOME/<dir> (zsh does not expand ~ after =)' >&2; exit 1; fi; \
+		if [[ "$$ws" == *[,\"]* ]]; then echo 'ERROR: WORKSPACE: may not contain , or " (docker --mount syntax); rename the directory' >&2; exit 1; fi; \
+		wsr="$$(realpath -e -- "$$ws" 2>/dev/null || true)"; \
+		if [ -z "$$wsr" ] || [ ! -d "$$wsr" ]; then echo 'ERROR: WORKSPACE: not an existing directory' >&2; exit 1; fi; \
+		if [[ "$$wsr" == *[,\"]* || "$$wsr" == *[[:space:]]* || "$$wsr" == *[*?[]* ]]; then echo 'ERROR: WORKSPACE: resolves (through a symlink) to a path with whitespace, a glob character, , or "; rename the directory' >&2; exit 1; fi; \
+		hr="$$(realpath -e -- "$${HOME:-}" 2>/dev/null || true)"; \
+		if [ -z "$$hr" ] || [ "$$hr" = / ]; then echo 'ERROR: WORKSPACE: cannot resolve your HOME directory' >&2; exit 1; fi; \
+		if [ "$$wsr" = "$$hr" ]; then echo 'ERROR: WORKSPACE: is your home directory itself; give a project directory below it' >&2; exit 1; fi; \
+		case "$$hr/" in "$${wsr%/}/"*) echo 'ERROR: WORKSPACE: is a parent of your home directory; give a project directory below your home' >&2; exit 1 ;; esac; \
+		case "$$wsr" in "$$hr"/?*) ;; *) echo 'ERROR: WORKSPACE: is outside your home directory; only projects below your home are supported' >&2; exit 1 ;; esac; \
+		case "$${wsr#"$$hr"/}" in .*) echo 'ERROR: WORKSPACE: is in a hidden directory of your home (~/.ssh, ~/.gnupg, ~/.config, ...); give a project directory' >&2; exit 1 ;; esac; \
+		if [ -z "$$secopts" ]; then secopts="$$(docker info --format '{{.SecurityOptions}}' 2>/dev/null || true)"; fi; \
 	fi; \
 	ref=$(call _shq,$(1)); pulled=0; \
 	fmt='{{println .ID}}{{range .Config.Env}}{{println .}}{{end}}{{range .RepoDigests}}{{printf "@digest %s\n" .}}{{end}}'; \
@@ -446,6 +552,11 @@ define run-image
 		if [ "$$want_dn" != 1 ]; then o+=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined --security-opt systempaths=unconfined --device /dev/net/tun); fi; \
 		o+=(-v "/home/$$rt_user/.local/share/containers"); \
 	fi; \
+	if [ -n "$$wsr" ]; then \
+		case "$$wsr/" in "/home/$$rt_user/"*) wsimg=1 ;; *) case "/home/$$rt_user/" in "$$wsr/"*) wsimg=1 ;; *) wsimg=0 ;; esac ;; esac; \
+		if [ "$$wsimg" = 1 ]; then printf 'ERROR: WORKSPACE: overlaps /home/%s, the home of the image user: the mount would hide or expose its toolchain; build the image for another user name: make build-$(_RUN_IMG) USER_NAME=<name>\n' "$$rt_user" >&2; exit 1; fi; \
+		o+=(--mount "type=bind,src=$$wsr,dst=$$wsr" -w "$$wsr"); \
+	fi; \
 	sec="$$(mktemp -d -p "$${XDG_RUNTIME_DIR:-/dev/shm}" docker-ubuntu.XXXXXX)"; \
 	trap 'rm -rf "$$sec"' EXIT; chmod 700 "$$sec"; m=(); \
 	if [ -n "$${GITHUB_PAT:-}" ]; then printf '%s' "$$GITHUB_PAT" > "$$sec/github_pat"; \
@@ -466,6 +577,17 @@ define run-image
 	$(if $(call _opt_on,PODMAN_NESTED),echo "run: PODMAN_NESTED=1: CAP_SYS_ADMIN with no seccomp$(comma) AppArmor or /proc masking lets sudo write host-global /proc/sys (kernel.core_pattern): any process in this container is root on the host" >&2;) \
 	$(if $(and $(SIGN_COMMITS),$(filter-out 1,$(SIGN_COMMITS))),echo "run: SIGN_COMMITS is set but not 1; ignored (only exactly 1 enables it)" >&2;) \
 	$(if $(and $(DOCKERD_WAIT_SECONDS),$(if $(call _opt_on,DOCKER_NESTED),,1)),echo "run: DOCKERD_WAIT_SECONDS ignored (DOCKER_NESTED is not 1)" >&2;) \
+	$(if $(and $(filter-out command line makeflags unverifiable,$(_WS_ORIGIN)),$(WORKSPACE)),echo "run: WORKSPACE from the environment or a makefile is ignored (CI tools export one); pass it on the make command line" >&2;) \
+	$(if $(filter makeflags,$(_WS_ORIGIN)),echo "run: WORKSPACE is ignored: its value is not an assignment on this make's command line (MAKEFLAGS in the environment, a parent make, or an option argument set it, or it is a := value make expanded); pass it as WORKSPACE=<dir> on the command line" >&2;) \
+	$(if $(filter unverifiable,$(_WS_ORIGIN)),echo "run: WORKSPACE is ignored: cannot read make's command line (/proc, Linux only) to tell it from MAKEFLAGS" >&2;) \
+	if [ -n "$$wsr" ]; then \
+		printf 'run: WORKSPACE: the container can write %s, including .git/hooks and .git/config: code put there runs as you on the host the next time you use git or make in it\n' "$$wsr" >&2; \
+		wsuid="$$(stat -c %u -- "$$wsr" 2>/dev/null || true)"; \
+		if [ "$$wsuid" != "$$rt_uid" ]; then printf 'run: WORKSPACE: owned by uid %s but the image user is uid %s: it may not be able to write there, and what it writes is owned by uid %s on the host; build a matching image: make build-$(_RUN_IMG) USER_UID=$$(id -u) USER_GID=$$(id -g)\n' "$${wsuid:-?}" "$$rt_uid" "$$rt_uid" >&2; fi; \
+		case "$$secopts" in *name=rootless*|*name=userns*) echo "run: WORKSPACE: the Docker engine is rootless or userns-remapped: the project looks root-owned inside the container and the image user may not be able to write it" >&2 ;; esac; \
+	fi; \
+	if [ -n "$$wsr" ] && [ "$$(realpath -e -- "$$ws" 2>/dev/null || true)" != "$$wsr" ]; then \
+		echo 'ERROR: WORKSPACE: now resolves to another directory than the one checked (a symlink changed); run again' >&2; exit 1; fi; \
 	docker run -it --rm --tmpfs "/run/docker-ubuntu:uid=$$rt_uid,gid=$$rt_gid,mode=0700,size=16m" $(RUN_CREDS) "$${m[@]}" "$${o[@]}" $(2) "$$rt_id" bash
 endef
 
@@ -648,7 +770,7 @@ build-base-inline-cache: check-local-push check-env check-registry login
 build-base: check-env check-registry
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) --build-arg USER_UID=$(call _shq,$(USER_UID)) --build-arg USER_GID=$(call _shq,$(USER_GID)) --build-arg USER_NAME=$(call _shq,$(USER_NAME)) -t $(call _shq,$(IMAGE_NAME)) ./base
 
-#run-base: @ Run base image (opt-ins: DOCKER_SOCKET=1 PODMAN_SOCKET=1 DOCKER_NESTED=1 PODMAN_NESTED=1; README "Containers inside a dev container")
+#run-base: @ Run base image (WORKSPACE=/abs/dir opens that project; opt-ins: DOCKER_SOCKET=1 PODMAN_SOCKET=1 DOCKER_NESTED=1 PODMAN_NESTED=1; README "Containers inside a dev container")
 run-base: check-env check-registry check-host-paths
 	$(call run-image,$(IMAGE_NAME))
 
@@ -673,7 +795,7 @@ build-java-inline-cache: check-local-push check-env build-base login
 build-java: check-env build-base
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE_JAVA) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_JAVA_NAME)) ./java
 
-#run-java: @ Run java dev image (container opt-ins as run-base)
+#run-java: @ Run java dev image (WORKSPACE=/abs/dir opens that project; container opt-ins as run-base)
 run-java: check-env check-registry check-host-paths
 	$(call run-image,$(IMAGE_JAVA_NAME))
 
@@ -698,7 +820,7 @@ build-dotnet-inline-cache: check-local-push check-env build-base login
 build-dotnet: check-env build-base
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE_DOTNET) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_DOTNET_NAME)) ./dotnet
 
-#run-dotnet: @ Run dotnet dev image (container opt-ins as run-base)
+#run-dotnet: @ Run dotnet dev image (WORKSPACE=/abs/dir opens that project; container opt-ins as run-base)
 run-dotnet: check-env check-registry check-host-paths
 	$(call run-image,$(IMAGE_DOTNET_NAME))
 
@@ -717,9 +839,9 @@ delete-dotnet: check-env
 build-go: check-env build-base
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE_GO) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_GO_NAME)) ./go
 
-#run-go: @ Run go dev image (+ cwd at ~/host_launchdir; container opt-ins as run-base; no Docker socket unless DOCKER_SOCKET=1)
+#run-go: @ Run go dev image (WORKSPACE=/abs/dir opens that project; container opt-ins as run-base; no Docker socket unless DOCKER_SOCKET=1)
 run-go: check-env check-registry check-host-paths
-	$(call run-image,$(IMAGE_GO_NAME),-v "$$(pwd):/home/$$rt_user/host_launchdir" $(if $(GOPRIVATE),-e GOPRIVATE) --name docker-ubuntu-go)
+	$(call run-image,$(IMAGE_GO_NAME),$(if $(GOPRIVATE),-e GOPRIVATE))
 
 #push-go: @ Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1)
 push-go: check-go-push login build-go

@@ -13,7 +13,7 @@ All workflows go through the Makefile (`make help` lists every target):
 
 ```bash
 make check-env        # Verify docker is installed; .env/.env.example must parse as .env data and set no secret
-make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts
+make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts (WORKSPACE included)
 make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see) + docker-pull-retry-test (stub-docker fixtures of the lint-image pull retry) + check-apt-retry (every apt or get.docker.com RUN runs inside the apt-retry loop; its rules and the forms it cannot see: "apt-retry" under Cross-cutting build mechanics) + check-apt-retry-test (fixture tests incl. the real tree reverted)
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
@@ -28,7 +28,7 @@ make build-java       # Build Java dev image (FROM base)
 make build-go         # Build Go dev image  (FROM base)
 make build-dotnet     # Build .NET dev image (FROM base) — supported SDK lines, default = newest
 make check-dotnet-support [MODE=--pr]  # fail when pinned .NET majors differ from Microsoft's supported set (--pr: new GA line only warns)
-make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token; container opt-ins on every run-*: DOCKER_SOCKET=1 / PODMAN_SOCKET=1 / DOCKER_NESTED=1 / PODMAN_NESTED=1 (see "Containers inside run-*" below); run-go adds this checkout at ~/host_launchdir and NO docker socket unless DOCKER_SOCKET=1; every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image); an image is ABSENT only when `docker image ls -q -- <ref>` exits 0 and prints nothing (a failed ls, e.g. the daemon down, is refused without a pull; an inspect failure is never read as absent: podman-docker fails `{{println .Id}}` with rc 125 on a present image, so the format uses `.ID`); an absent image is pulled once (`docker pull -- <ref>`, docker's output and error on stderr, before the secret dir exists), then inspected once and its RepoDigest printed; a present image is never re-pulled (`docker pull <ref>` updates it), and a present image whose inspect fails or answers a non-id is refused without a pull; a failed pull names `make build-<img>` and is cause-neutral (no "not published" guess); the upstream-namespace hint is offered only for `PUBLISHED_IMAGES` (go is not); every refusal that needs nothing from the image (opt-in values/pairs, DOCKERD_WAIT_SECONDS, sockets/context/docker info/XDG_RUNTIME_DIR) runs before the inspect; smoke-image never pulls (it tests the local build)
+make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token; container opt-ins on every run-*: DOCKER_SOCKET=1 / PODMAN_SOCKET=1 / DOCKER_NESTED=1 / PODMAN_NESTED=1 (see "Containers inside run-*" below); `WORKSPACE=/abs/dir` (command line only) bind-mounts that project at the SAME path with `-w` there (see the "Identity and credentials" table); run-go mounts nothing else, sets no `--name`, and gets NO docker socket unless DOCKER_SOCKET=1; every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image); an image is ABSENT only when `docker image ls -q -- <ref>` exits 0 and prints nothing (a failed ls, e.g. the daemon down, is refused without a pull; an inspect failure is never read as absent: podman-docker fails `{{println .Id}}` with rc 125 on a present image, so the format uses `.ID`); an absent image is pulled once (`docker pull -- <ref>`, docker's output and error on stderr, before the secret dir exists), then inspected once and its RepoDigest printed; a present image is never re-pulled (`docker pull <ref>` updates it), and a present image whose inspect fails or answers a non-id is refused without a pull; a failed pull names `make build-<img>` and is cause-neutral (no "not published" guess); the upstream-namespace hint is offered only for `PUBLISHED_IMAGES` (go is not); every refusal that needs nothing from the image (opt-in values/pairs, DOCKERD_WAIT_SECONDS, sockets/context/docker info/XDG_RUNTIME_DIR) runs before the inspect; smoke-image never pulls (it tests the local build)
 make delete-base|delete-java|delete-go|delete-dotnet
 make build-all        # build-base + build-go + build-java + build-dotnet
 make build-push-all   # Build inline caches + images, push base + java + dotnet (CI publishes; locally needs ALLOW_LOCAL_PUSH=1)
@@ -191,8 +191,9 @@ from inputs `make run-*` provides (one `run-image` define for every image):
 | host ssh-agent | `$SSH_AUTH_SOCK` → `/run/host-ssh-agent.sock` | `TRUST_CONTAINER=1` |
 | `~/.ssh/id_{ed25519,ecdsa,rsa}[.pub]` | ro mounts at `/run/host-ssh/` (`$(wildcard)`-guarded), copied to tmpfs | `TRUST_CONTAINER=1` |
 | host gpg-agent | extra socket → `/run/host-gpg-agent.sock` + exported public key of `GPG_SIGNING_KEY` | `TRUST_CONTAINER=1`; signing on only after a real test signature (`--pinentry-mode error` is refused on the extra socket, so the test may prompt on the host; 60 s timeout) |
-| runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid/user and the image ID from ONE `docker image inspect -f '{{println .ID}}…'`, after a `docker image ls -q` that decides absent/present (and the pull, if absent); the ID is validated (`sha256:<64 hex>`, or bare hex as podman-docker answers `.ID`) and `docker run` starts that ID, so a re-tag in between cannot mismatch them; run-go mounts under that same user) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
+| runtime dir | `--tmpfs /run/docker-ubuntu:uid=<DEV_UID>,gid=<DEV_GID>,mode=0700,size=16m` (uid/gid/user and the image ID from ONE `docker image inspect -f '{{println .ID}}…'`, after a `docker image ls -q` that decides absent/present (and the pull, if absent); the ID is validated (`sha256:<64 hex>`, or bare hex as podman-docker answers `.ID`) and `docker run` starts that ID, so a re-tag in between cannot mismatch them) | always; without it (bare `docker run`, Docker's default 1777 tmpfs, another uid) setup applies the git identity only |
 | `GPG_SECRET_KEY_FILE`/`GPG_OWNERTRUST_FILE` | ro mounts at `/run/host-gpg/`; passphrase preset; test-sign with `--pinentry-mode error` | if set (the setting is the opt-in) |
+| `WORKSPACE` (project) | `--mount type=bind,src=<realpath>,dst=<realpath>` + `-w <realpath>` (same path, so a host-path bind mount made from inside through `DOCKER_SOCKET`, e.g. Testcontainers, resolves on the host); `_shq`-quoted; done once in `run-image` | only when its value came from an assignment on THIS make's own argv (`_WS_ORIGIN`: `$(origin)` `command line` AND, in `/proc/$PPID/cmdline` read NUL-safe in a `$(shell)`, skipping argv[0] and every option argument (the word after a short cluster ending in `C f I o W E`, or after any prefix, ambiguous ones included, of one of the long options listed in the Makefile (`--sync-mutex` is not among them), without `=`; none after `--`), the LAST whole word `WORKSPACE` [blanks] `=`/`:=`/`::=`/`:::=` (never `+=`/`?=`/`!=`) whose value, leading blanks stripped, is byte-equal to make's effective value (both sides compared with `\` doubled and newline as `\n`: make drops a raw newline from a `$(shell)` command); the shell prints only ok/makeflags/unverifiable, never an argument; no `/proc` (not Linux) = ignored with a warning; a value from the environment, e.g. Jenkins', or from MAKEFLAGS (environment or parent make, any assignment form) is ignored with its own warning; a parent make passing `WORKSPACE=…` on the sub-make's argv is honoured); the resolved path is re-checked just before `docker run` and a change is refused: this NARROWS the symlink-swap window, it does not close it (docker mounts the checked `$wsr`, resolved again by the daemon at mount time); refused before the image inspect: not absolute (zsh leaves `~` after `=`), `,` or `"`, not an existing directory after `realpath -e` (or resolving to whitespace/glob/`,`/`"`), equal to the resolved `$HOME`, a parent of it, outside it (owner policy for now), a hidden first component under it (`~/.ssh`, `~/.config`, …: derived); after it: equal to, a parent or a child of `/home/<DEV_USER>` (names `make build-<img> USER_NAME=`); warnings, never refusals: the grant (the container can write `.git/hooks`/`.git/config`: code runs as you on the host), a directory owner other than DEV_UID (names `make build-<img> USER_UID=$(id -u) USER_GID=$(id -g)`), a rootless/userns engine (`docker info` SecurityOptions; looks root-owned inside) |
 | container opt-ins | `DOCKER_SOCKET`/`PODMAN_SOCKET`/`DOCKER_NESTED`/`PODMAN_NESTED` (+ `*_SOCKET_PATH`, `DOCKERD_WAIT_SECONDS`): see "Containers inside run-*" below | each only for exactly `1`; shell/command line only |
 | `SIGN_COMMITS=1` | literal `-e SIGN_COMMITS=1` (only for exactly `1`) | SSH-signs (`gpg.format=ssh`) with the throwaway key and prints its public key; only in the last arm of the signing chain (no forwarded agent, no key file) and only when SSH uses the throwaway key and the identity is real; idea-round chose SSH over a generated GPG key (no agent, no expiry; a GitHub *signing* key grants no repo access) |
 
@@ -283,7 +284,7 @@ setup run (a restart means a new key). Smoke legs: gpg-exec-sign,
 ssh-exec-sign-rerun-restart, bare-identity-only, bare-noinput-silent,
 refuse-tmpfs-foreign-uid/default-1777, refuse-rt-volume, refuse-rt-layer-dir,
 ipc-peers, volumes-from-home, docker-nested, docker-nested-unprivileged,
-docker-nested-nowait, podman-nested. Exception: a runtime password's hash is
+docker-nested-nowait, podman-nested, workspace-same-path. Exception: a runtime password's hash is
 written to `/etc/shadow` in the container layer. `TRUST_CONTAINER`
 is off by default because forwarded agents let ANY container process use the keys
 (measured: ssh-add -D emptied a host agent; the gpg extra socket decrypts).
@@ -296,17 +297,18 @@ included as make code: `scripts/env-load.sh` validates every line against `ENV_S
 `KEY="…"`, `KEY='…'`, blank lines, `#` comments; refused: an `export` prefix, spaces
 around `=`, a duplicate key, control characters, NUL, a BOM. Value classes: `uint`,
 `user`, `login`, `one`, `goprivate`, `text`. Refusal classes: `secret` (`SECRET_VARS`),
-`shell` (`TRUST_CONTAINER`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE`, the six
-container opt-in vars, `ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH`), `cmdline` (`IMAGE_REGISTRY`, `REGISTRY_OWNER`);
+`shell` (`TRUST_CONTAINER`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE`, the seven
+container opt-in vars, `WORKSPACE`, `ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH`), `cmdline` (`IMAGE_REGISTRY`, `REGISTRY_OWNER`);
 any other key is refused. `check-env` runs the loader over `.env.example` and `.env`
 (the repo's own, not the caller's cwd) and greps both for secrets with a pattern
 derived from `SECRET_VARS`. Every `run-*` first runs `check-host-paths`: it refuses a
 space, tab, newline, `*`, `?` or `[` in `GPG_SECRET_KEY_FILE` and
 `GPG_OWNERTRUST_FILE` always, and in `SSH_AUTH_SOCK`, `HOST_GPG_AGENT_SOCK` and
 `HOME` only with `TRUST_CONTAINER=1` (make's `$(wildcard)` would skip the mount or pass
-the pattern unexpanded), and in `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` only while
-that opt-in is on, printing the variable names only. `scripts/check-env-test.sh` (in
-`make lint`, 228 cases) RED-proves the loader, that `OPTIN_SEE` names an existing
+the pattern unexpanded), in `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` only while
+that opt-in is on, and in `WORKSPACE` only while it is active (command line), printing
+the variable names only. `scripts/check-env-test.sh` (in
+`make lint`, 298 cases) RED-proves the loader, that `OPTIN_SEE` names an existing
 heading, make's guards (incl. `MAKEFILES`, `check-host-paths`, the derived grep),
 precedence, `make help` with a `.env` present, `run-*` starting the container by image
 ID (`sha256:` and bare hex), the pull of an absent image (argv, call order `image ls`,
@@ -316,8 +318,12 @@ rejects `.Id`, when ls fails, or before a pre-image refusal), zero docker calls 
 parse time, every container opt-in on every `run-*` (exact flags + warning and what it
 grants, refusals incl. both refused pairs, an image without the nested marker,
 `docker info` failing, `DOCKERD_WAIT_SECONDS`, the "NOT forwarded" notice naming the opt-ins,
-real AF_UNIX socket fixtures), `delete-*` with the image present and absent, hostile
-`REGISTRY_OWNER`, `IMAGE_NAME` and `GITHUB_USER` values staying data (one literal word
+real AF_UNIX socket fixtures), `WORKSPACE` on every `run-*` (the exact `--mount`/`-w`
+pair through a symlink, every refusal with its message, `.env` and environment
+values, the grant/uid/rootless warnings, a hostile directory name as one literal
+argument, a fixture `HOME`), run-go with no mount and no `--name`, `REGISTRY_OWNER`
+under `make -f` from another owner's repo, `delete-*` with the image present and absent, hostile
+`REGISTRY_OWNER`, `IMAGE_NAME` and `GITHUB_USER` values staying data, command-line values staying raw and exported (no parse-time `$(shell)`, a `$` kept), environment values staying raw (`$(shell touch pwned)` runs nowhere): `IMG`/`MANIFESTS`/`MODE`/`ALLOW_*` through `help`, `MANIFESTS` through `make -n smoke-image`, `MODE` through `make -n check-dotnet-support`, `SSH_AUTH_SOCK` and `HOME` through `help` with `TRUST_CONTAINER=1`; `WORKSPACE` in MAKEFLAGS ignored in every assignment form, and also when argv holds a `WORKSPACE=` word that is an option argument (`-I`, `-sI`, `--include`, `-o`, `-W`) or `?=`, or sits after a newline inside another argument; an argv value holding a backslash, `\n` text and a newline still compared equal (and then refused by the path check); argv beating a hostile MAKEFLAGS; the option-argument skip alone (MAKEFLAGS and the `-I` word carrying the same value) and the equality alone (`WORKSPACE=` then `WORKSPACE+=x`) each ignoring it; the last of two words winning; a leading blank in the value stripped, honoured on a sub-make's argv, a symlink swapped during the inspect refused, `MAKEFILES=` on the command line refused, (one literal word
 through smoke-base, smoke-image, build-base, delete and smoke-red too), and the
 newline refusal.
 `make login` needs `GITHUB_PAT` (no gh fallback: that token lacks write:packages and
@@ -325,7 +331,17 @@ would replace a working GHCR credential).
 
 Precedence: command line > shell env (an empty export counts) > `.env` > default. A
 `.env` value is assigned only when the variable's `$(origin)` is undefined or default;
-environment values are made simple variables via `$(value)`, byte-exact. `RUN_EXPORTS`
+environment values are made simple variables via `$(value)`, byte-exact, and so are
+command-line values, first thing in the Makefile (`_CMDLINE_VARS`: `override V :=
+$(value V)`, then re-`export`ed as make does): a recursive exported command-line value
+ran its `$(shell …)` ~14 times at parse time (measured), so `make X='a$b'` now means the
+literal `a$b`, a sub-make included (`_shq_mk` doubles nothing), and their `$(origin)`
+reads `override` (use `_CMDLINE_VARS` to ask "from the command line?"); one
+consequence: `make MAKEFILES=` (empty, on the command line) is now refused like a set
+`MAKEFILES`. ENVIRONMENT values of `RUNTIME_VARS` plus `IMG`, `MANIFESTS`, `MODE`,
+`ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH`, `SSH_AUTH_SOCK` and `HOME` are made simple the
+same way (IMG is expanded at parse time by the newline guard; `SSH_AUTH_SOCK` and
+`HOME` by `RUN_CREDS`' `$(wildcard)` under `TRUST_CONTAINER=1`). `RUN_EXPORTS`
 is resolved into simple variables BEFORE `export`: an exported recursive `$(shell …)`
 variable is re-expanded inside every later `$(shell)` and recursed forever (measured
 hang). `unexport BASH_ENV ENV CDPATH` covers recipes always and `$(shell)` only on
@@ -407,7 +423,10 @@ arbitrary uid still runs the command.
 - **Base-image coupling**: the variant Dockerfiles take `ARG BASE_IMAGE` with NO owner
   default (`FROM ${BASE_IMAGE}:${UBUNTU_VERSION}`); the Makefile and CI pass
   `<registry>/<REGISTRY_OWNER>/docker-ubuntu-base`, REGISTRY_OWNER derived from the
-  `origin` remote (`check-registry` validates it), so a fork builds on its own base.
+  `origin` remote of the Makefile's own checkout (`git -C <ROOT>`: `make -C <checkout>
+  run-*` from a project yields this repo's owner; only REGISTRY_OWNER and run-* are
+  tested from another cwd, lint/build targets still assume the checkout as cwd;
+  `check-registry` validates it), so a fork builds on its own base.
   `build-java`/`build-go`/`build-dotnet` depend on `build-base`. No Dockerfile carries a
   `# syntax=` line: with it, BuildKit resolved a FROM tag that existed both locally and
   remotely from the REGISTRY (measured), building a variant on the published base.

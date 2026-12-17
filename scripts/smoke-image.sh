@@ -420,6 +420,37 @@ n="$(wc -c < "$work/bare-stderr")"
 [ "$n" -eq 0 ] || lf="$lf bare-noinput-stderr:[$n bytes: $(head -c 80 "$work/bare-stderr")]"
 legv bare-noinput-silent "$lf"
 
+# (w) make run-* WORKSPACE=DIR: the project bind-mounted at the SAME absolute path
+# with -w there (the flags run-image adds), through the real entrypoint and the
+# runtime tmpfs, offline. The project's .mise.toml pins a kind version the image
+# lacks. Measured on the base image (mise 2026.12.7): that pin WINS inside the
+# project without `mise trust`, and the kind shim fails "Missing tool version"
+# (offline, MISE_NOT_FOUND_AUTO_INSTALL=false), while a tool the project does not
+# pin (kubectl) still answers from the image. A file the container writes is owned
+# on the host by the IMAGE uid (dev_uid), yours only when the image was built with
+# your USER_UID (run-* warns otherwise); the dir is 0777 so the leg also runs where
+# the host uid is not dev_uid (GitHub runners are uid 1001).
+lf=""
+wsd="$work/wsproj"
+mkdir -p "$wsd" && chmod 0777 "$wsd" && printf '[tools]\nkind = "0.0.1"\n' > "$wsd/.mise.toml"
+o="$(dr --rm -i --network none -e MISE_NOT_FOUND_AUTO_INSTALL=false "${RTMNT[@]}" "${IDENT[@]}" \
+  --mount "type=bind,src=$wsd,dst=$wsd" -w "$wsd" "$img_id" bash -s 2>&1 <<'EOS'
+echo "PWD=$PWD"
+k="$(kind version 2>&1)"; echo "KIND_RC=$?"
+case "$k" in *"Missing tool version"*) echo KIND_MISSING=1 ;; esac
+kubectl version --client >/dev/null 2>&1 && echo KUBECTL=ok
+touch ws-written && echo TOUCH=ok
+EOS
+)" || true
+want "PWD=$wsd" ws-pwd
+want KIND_MISSING=1 ws-project-pin-not-applied
+grep -qx 'KIND_RC=[1-9][0-9]*' <<< "$o" || lf="$lf ws-project-pin-rc:[$(grep -m1 '^KIND_RC=' <<< "$o" || true)]"
+want KUBECTL=ok ws-image-tool
+want TOUCH=ok ws-write
+wo="$(stat -c %u "$wsd/ws-written" 2>/dev/null || true)"
+[ "$wo" = "$dev_uid" ] || lf="$lf ws-owner:[$wo, want $dev_uid]"
+legv workspace-same-path "$lf"
+
 # (d) shared IPC namespace (--ipc=container:, like --ipc=host). Same-uid peer: the
 # configured victim leaves nothing of its own in the shared /dev/shm. Other-uid peer
 # plants /dev/shm/docker-ubuntu/gitconfig (core.fsmonitor runs a command): the

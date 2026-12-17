@@ -318,8 +318,9 @@ args=(check-local-push) not='published by CI'
 case_ allow-local-push         fail "^\.env:1: ALLOW_LOCAL_PUSH $SHO"    <<< 'ALLOW_LOCAL_PUSH=1'
 args=(check-local-push) not='published by CI'
 case_ allow-local-push-export  fail "^\.env:1: 'export' prefix"          <<< 'export ALLOW_LOCAL_PUSH=1'
-args=(check-go-push) not='local-only by project policy'
-case_ allow-go-push            fail "^\.env:1: ALLOW_GO_PUSH $SHO"       <<< 'ALLOW_GO_PUSH=1'
+# ALLOW_GO_PUSH is gone (go publishes like base/java/dotnet): now an unknown key.
+args=(help)
+case_ allow-go-push-gone       fail '^\.env:1: ALLOW_GO_PUSH is not allowed in \.env \(unknown key' <<< 'ALLOW_GO_PUSH=1'
 args=(check-registry)
 case_ registry-override        fail "$L"                                <<< 'override IMAGE_REGISTRY := evil.example'
 args=(check-registry)
@@ -756,15 +757,18 @@ done
 envs=("${WS[@]}") args=(help 'GPG_SECRET_KEY_FILE=/x$(shell touch pwned)') post='[ ! -e "$tmp/pwned" ]'
 case_ cmdline-raw-key-file      pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
 # Made raw, a command-line variable must still be EXPORTED to recipes, as make does:
-# the push guards read ALLOW_LOCAL_PUSH / ALLOW_GO_PUSH from their environment.
+# the push guard reads ALLOW_LOCAL_PUSH from its environment.
 args=(check-local-push ALLOW_LOCAL_PUSH=1) not='ERROR'
 case_ cmdline-exported-local-push pass ''                                 <<< 'USER_UID=1000'
-args=(check-go-push ALLOW_GO_PUSH=1) not='ERROR'
-case_ cmdline-exported-go-push  pass ''                                    <<< 'USER_UID=1000'
+# push-go is guarded like push-base/java/dotnet: without ALLOW_LOCAL_PUSH it stops at
+# check-local-push, before login or any build (no docker call, no GITHUB_PAT read).
+envs=("${STUB[@]}") args=(push-go) not='GITHUB_PAT|docker build|Login'
+post='[ -z "$(verbs)" ]'
+case_ push-go-needs-allow-local fail '^ERROR: base/java/dotnet/go are published by CI' <<< 'USER_UID=1000'
 # ENVIRONMENT values of variables outside RUNTIME_VARS are raw too (IMG is expanded at
 # parse time by the newline guard; MANIFESTS/MODE/ALLOW_* by recipes).
 envs=("${WS[@]}" 'IMG=$(shell touch pwned)' 'MANIFESTS=$(shell touch pwned)' 'MODE=$(shell touch pwned)'
-      'ALLOW_LOCAL_PUSH=$(shell touch pwned)' 'ALLOW_GO_PUSH=$(shell touch pwned)') args=(help)
+      'ALLOW_LOCAL_PUSH=$(shell touch pwned)') args=(help)
 post='[ ! -e "$tmp/pwned" ]'
 case_ env-raw-img-manifests     pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
 # The same for the variables expanded only inside a recipe line make -n prints
@@ -952,9 +956,10 @@ post='[ "$(ncalls pull)" = 1 ]'
 case_ pull-then-non-id          fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
 envs=("${STUB[@]}" STUB_ID=not-an-id) args=(run-base) not='^ARG=run$' post='[ "$(ncalls pull)" = 0 ]'
 case_ present-non-id-no-pull    fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
-# go is not in PUBLISHED_IMAGES: no "use the upstream images" hint for it.
-envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1) args=(run-go) not='REGISTRY_OWNER=|^ARG=run$'
-case_ pull-fails-go-no-upstream fail "^ERROR: docker pull .*docker-ubuntu-go.* failed .*make build-go\$" <<< 'USER_UID=1000'
+# go is in PUBLISHED_IMAGES: a failed pull offers the upstream namespace for it too.
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1) args=(run-go) not='^ARG=run$'
+post='grep -qxF "  hint: or use the upstream images: make run-go REGISTRY_OWNER=andriykalashnykov" <<< "$out"'
+case_ pull-fails-go-upstream    fail "^ERROR: docker pull .*docker-ubuntu-go.* failed .*make build-go\$" <<< 'USER_UID=1000'
 # Every refusal that needs nothing from the image runs before the inspect: no image
 # call, no pull, with the image absent.
 NOIMG='[ "$(ncalls image)" = 0 ] && [ "$(ncalls pull)" = 0 ]'

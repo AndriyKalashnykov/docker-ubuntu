@@ -20,11 +20,12 @@
 # a called workflow), so another repo calling it with publish: true pushes and
 # signs nothing.
 #
-# Build, smoke and scan base + java -> publish them -> dotnet -> go. dotnet and go
-# run after the base/java publish, so a dotnet- or go-only failure turns the run red
-# without blocking that publish. No Docker layer cache on purpose: apt and
-# get.docker.com are unpinned, so a replayed layer would ship stale packages behind
-# a green scan.
+# Build, smoke and scan base + java -> publish them -> dotnet -> go, each of the
+# four published the same way (sha-<7>, cosign signature, SBOM check, signature
+# verified, floating tags). dotnet and go run after the base/java publish, so a
+# dotnet- or go-only failure turns the run red without blocking that publish. No
+# Docker layer cache on purpose: apt and get.docker.com are unpinned, so a
+# replayed layer would ship stale packages behind a green scan.
 
 name: Build images
 
@@ -36,7 +37,7 @@ on:
         type: boolean
         required: true
       sbom:
-        description: Generate the in-image SBOM attestation (`--attest type=sbom`) on base, java and dotnet. Ignored when publish is true (a publish run always generates it); main.yml sets it on a PR only when this file changed.
+        description: Generate the in-image SBOM attestation (`--attest type=sbom`) on base, java, dotnet and go. Ignored when publish is true (a publish run always generates it); main.yml sets it on a PR only when this file changed.
         type: boolean
         required: true
       trivy-version:
@@ -58,17 +59,25 @@ jobs:
     #    + 14 min  4 apt-retry RUNs x 210 s of sleep (30 + 60 + 120)
     #    + 48 min  ONE wrapped step at its full budget: the largest is go's
     #              `mise install` loop (go/Dockerfile: 3 x 930 + 60 = 2850 s); the
-    #              largest publish step (a floating-tag move) is 1730 s (below)
+    #              largest publish step (signature verify + floating-tag move) is
+    #              2040 s (below)
     #    + 31 min  the Trivy install step at its full budget (1825 s, below)
     #    + 11 min  the waits of the other wrapped steps (login, sign, SBOM reads,
     #              cosign install), which take seconds when green
-    #    = 126 -> 130 min. Several steps all exhausting at once is an outage,
+    #    +  6 min  the waits of the steps added with go publishing: go publish
+    #              (push 40 + reads 20), sign 40, SBOM read 40, four cosign
+    #              verifies 4 x 40, the public-package check (curl backoff
+    #              4 x 7 s) = 328 s
+    #    + 10 min  go's SBOM scan, push, sign, verify and tag move when green: NOT
+    #              in the 22 measured minutes (go was never published before) and
+    #              not measured yet; an allowance for an ~8 GB image
+    #    = 142 -> 145 min. Several steps all exhausting at once is an outage,
     #    which this job timeout then ends.
-    timeout-minutes: 130
+    timeout-minutes: 145
     env:
       REGISTRY: ghcr.io
       TRIVY_CLI_VERSION: ${{ inputs.trivy-version }}
-      # SBOM generator for the published images (base, java, dotnet), tag@digest.
+      # SBOM generator for the published images (base, java, dotnet, go), tag@digest.
       # BuildKit runs it at build time (`--attest type=sbom`) and stores the SPDX
       # SBOM as an attestation manifest inside the image index, so it lives as long
       # as the image and the cosign signature of the index digest covers it. Not a
@@ -93,6 +102,16 @@ jobs:
       # (its `cosign-release` default). Held 7 days by renovate.json.
       # renovate: datasource=github-releases depName=sigstore/cosign
       COSIGN_VERSION: v3.1.6
+      # The certificate identity every "Verify the <img> signature, move ..." step
+      # requires (`cosign verify --certificate-identity-regexp`) before it moves a
+      # floating tag: this file, at a ref main.yml publishes from (`on: push`,
+      # branches [main], tags ['v*']). The SAN of a signature made here is
+      # https://github.com/<repo>/.github/workflows/build-images.yml@<ref>
+      # (measured on the published base: @refs/heads/main). Together with
+      # --certificate-github-workflow-repository (the CALLER's repo) and the OIDC
+      # issuer, a signature made by any other repo or workflow does not count.
+      # Keep the ref alternation equal to main.yml's push triggers.
+      SIGNER_IDENTITY_REGEXP: '^https://github\.com/AndriyKalashnykov/docker-ubuntu/\.github/workflows/build-images\.yml@refs/(heads/main|tags/v.+)$'
       # Registry reads in scripts/publish-image.sh (manifest/config reads, tag
       # copies, and the GitHub reads of a floating-tag move: this run's commit, the
       # compare of the tag's commit): a read takes ~1-2 s. One read, every attempt timing
@@ -370,10 +389,11 @@ jobs:
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
 
       # java has no OS-package vuln scan of its own (below): that is sound only while
-      # its dpkg database is base's. Enforce it rather than trust it: the
-      # /var/lib/dpkg/status of the just-built java must hash equal to base's. An
-      # apt-get install, upgrade or purge in java/Dockerfile changes the file and
-      # turns this red (measured locally: installing `sl` on top of java changed it).
+      # its dpkg database is base's (go has the same check, after its build).
+      # Enforce it rather than trust it: the /var/lib/dpkg/status of the just-built
+      # java must hash equal to base's. An apt-get install, upgrade or purge in
+      # java/Dockerfile changes the file and turns this red (measured locally:
+      # installing `sl` on top of java changed it).
       - name: java adds no OS packages (else restore its vuln scan)
         # net: none (--pull never --network none)
         run: |
@@ -403,7 +423,9 @@ jobs:
           make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml java/.mise.toml"
 
       # Vulnerability gate: OS-package CVEs (apt-controlled), CRITICAL/HIGH, fixed
-      # only. Pinned-latest third-party CLI tool binaries carry upstream transitive
+      # only. It covers java and go too: neither adds an OS package, which their
+      # "adds no OS packages" steps enforce (dpkg status equal to base's).
+      # Pinned-latest third-party CLI tool binaries carry upstream transitive
       # Go-dep CVEs that aren't fixable at build time, so it is scoped to `os`.
       # Secrets are the separate step after it, with no severity filter.
       - name: Trivy image scan (base)
@@ -445,11 +467,12 @@ jobs:
           scanners: secret
           exit-code: '1'
 
-      # No OS-package vuln scan for java: java/Dockerfile installs no apt package
-      # (its JDK, Maven and Gradle come from mise), so its dpkg database is base's,
+      # No OS-package vuln scan for java or go: neither Dockerfile installs an apt
+      # package (their toolchains come from mise), so their dpkg database is base's,
       # which the base scan above just checked with the same Trivy DB in this job.
-      # "java adds no OS packages" (after the build) enforces that: it fails when
-      # java's dpkg status differs from base's, and then this scan must come back.
+      # "java adds no OS packages" and "go adds no OS packages" (each right after
+      # its build) enforce that: each fails when that image's dpkg status differs
+      # from base's, and then that image's vuln scan must come back.
       - name: Trivy image secret scan (java)
         # net: none (local image; CLI from the install step; a secret scan needs no DB)
         env:
@@ -487,7 +510,7 @@ jobs:
 
       # scripts/publish-image.sh, per image, in two calls with the signature
       # between them, so IN CI a floating tag never names an unsigned digest (a
-      # local `make push-base|java|dotnet` with ALLOW_LOCAL_PUSH=1 pushes an
+      # local `make push-<img>` with ALLOW_LOCAL_PUSH=1 pushes an
       # unsigned 26.04 directly, outside this workflow):
       # 1. Publish (this step): if sha-<7> (this commit's tag, uploaded once per
       #    commit) is already in GHCR, this is a re-run: nothing is pushed, and that
@@ -498,7 +521,9 @@ jobs:
       #    registry's own answer, never a local inspect; the local image must carry
       #    its OWN revision and title labels). *_DIGEST is what the registry holds.
       # 2. Sign that digest (cosign, below), and check its SBOM.
-      # 3. Move the floating tags (`--tags-only`, after the SBOM check): only on
+      # 3. Verify the signature (cosign verify of <repo>@*_DIGEST against
+      #    SIGNER_IDENTITY_REGEXP, this repo, GitHub's OIDC issuer), then move the
+      #    floating tags (`--tags-only`, after the SBOM check): only on
       #    refs/heads/main, 26.04 and latest are pointed at the sha-<7> digest
       #    registry-side (no upload) and read back, but only FORWARD: when the
       #    commit each one points at now (its revision label) is an ancestor of, or
@@ -509,7 +534,11 @@ jobs:
       #    them. The step hands the signed *_DIGEST to publish-image.sh as
       #    PUBLISH_EXPECT_DIGEST, which exits 1 before writing any tag when sha-<7>
       #    is at another digest, and points the tags at <repo>@*_DIGEST; the step
-      #    still checks the printed digest. A failed sign, SBOM check or move stops
+      #    still checks the printed digest. The verify makes "signed" a checked fact
+      #    in the step that moves the tags, not only an ordering: a sign step that
+      #    was skipped, removed or signed another digest fails the move instead of
+      #    pointing 26.04/latest at an unsigned digest. A failed sign, SBOM check,
+      #    verify or move stops
       #    the job before (or while) the floating tags move: they stay on the
       #    previous signed digest. A failed base move skips every later step
       #    except the `if: always()` cleanups (Disk usage, Log out of GHCR): java's
@@ -592,37 +621,55 @@ jobs:
           done
 
       # Step 3 above: the floating tags, only after the digest is signed and its
-      # SBOM checked. Budget per image (R = 95 s; per floating tag T = R (current)
-      # + R (label) + R (this commit known) + R (compare) + R (create) + 3 R
-      # (read-back) + 2 x 5 = 8 R + 10 = 770 s): R (key) + R (label) + 2 T =
-      # 1730 s < 30 min.
-      - name: Move base 26.04 + latest to the signed digest (forward only)
+      # SBOM checked, and only once `cosign verify` accepts a signature on it.
+      # Budget per image: verify V = 3 x (60 + 30 kill grace) + 10 + 30 = 310 s;
+      # move (R = 95 s; per floating tag T = R (current) + R (label) + R (this
+      # commit known) + R (compare) + R (create) + 3 R (read-back) + 2 x 5 = 8 R +
+      # 10 = 770 s): R (key) + R (label) + 2 T = 1730 s; V + 1730 = 2040 s
+      # < 35 min. "no signatures found" / "no matching signatures|attestations"
+      # are verdicts (measured with cosign v3.1.6: an unsigned image, a wrong
+      # identity), so they stop at once.
+      - name: Verify the base signature, move base 26.04 + latest to the signed digest (forward only)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 30
+        timeout-minutes: 35
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # "no signatures found" is permanent on purpose (fail closed; a rerun of the job recovers a late signature).
+          RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign verify base" \
+            --permanent 'no signatures found|no matching (signatures|attestations)|unauthorized|denied' \
+            -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp "$SIGNER_IDENTITY_REGEXP" \
+              --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+              "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base@${BASE_DIGEST:?}"
           d="$(PUBLISH_EXPECT_DIGEST="${BASE_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
           [ "$d" = "${BASE_DIGEST:?}" ] || { echo "::error::base floating tags went to '${d}', not the signed ${BASE_DIGEST}"; exit 1; }
 
-      - name: Move java 26.04 + latest to the signed digest (forward only)
+      - name: Verify the java signature, move java 26.04 + latest to the signed digest (forward only)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 30
+        timeout-minutes: 35
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # "no signatures found" is permanent on purpose (fail closed; a rerun of the job recovers a late signature).
+          RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign verify java" \
+            --permanent 'no signatures found|no matching (signatures|attestations)|unauthorized|denied' \
+            -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp "$SIGNER_IDENTITY_REGEXP" \
+              --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+              "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java@${JAVA_DIGEST:?}"
           d="$(PUBLISH_EXPECT_DIGEST="${JAVA_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
           [ "$d" = "${JAVA_DIGEST:?}" ] || { echo "::error::java floating tags went to '${d}', not the signed ${JAVA_DIGEST}"; exit 1; }
 
       # dotnet: built, smoke-tested, scanned, pushed, signed and SBOM'd exactly like
       # java, but only after the base/java publish, so a dotnet-only failure turns
-      # the run red without blocking that publish. It runs before go because dotnet
-      # is published and go is not. Same `FROM` resolution as java: the just-built
-      # local base, no registry pull.
+      # the run red without blocking that publish. It runs before go, the largest
+      # image, which needs the disk java and dotnet free. Same `FROM` resolution
+      # as java: the just-built local base, no registry pull.
       # Pinned .NET SDK lines vs the supported channels in Microsoft's
       # releases-index.json, --pr mode: an EOL/preview/duplicate pin, an unknown
       # support-phase or a fetch failure fails; a newly supported line that is not
@@ -692,7 +739,7 @@ jobs:
 
       # Same publish -> sign -> SBOM -> floating tags as base/java (budgets as
       # there: publish 1125 s < 20 min; sign 3 x (60 + 30) + 10 + 30 = 310 s
-      # < 6 min; floating tags 1730 s < 30 min). GHCR login and cosign are already
+      # < 6 min; verify + floating tags 2040 s < 35 min). GHCR login and cosign are already
       # set up by the earlier steps.
       - name: Publish dotnet (sha-<7>)
         # net: retry-helper
@@ -736,20 +783,28 @@ jobs:
           echo "SBOM dotnet: ${ref}, ${n} packages"
           rm -f "$f"
 
-      - name: Move dotnet 26.04 + latest to the signed digest (forward only)
+      - name: Verify the dotnet signature, move dotnet 26.04 + latest to the signed digest (forward only)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 30
+        timeout-minutes: 35
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # "no signatures found" is permanent on purpose (fail closed; a rerun of the job recovers a late signature).
+          RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign verify dotnet" \
+            --permanent 'no signatures found|no matching (signatures|attestations)|unauthorized|denied' \
+            -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp "$SIGNER_IDENTITY_REGEXP" \
+              --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+              "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${DOTNET_DIGEST:?}"
           d="$(PUBLISH_EXPECT_DIGEST="${DOTNET_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
           [ "$d" = "${DOTNET_DIGEST:?}" ] || { echo "::error::dotnet floating tags went to '${d}', not the signed ${DOTNET_DIGEST}"; exit 1; }
 
       # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java
-      # (~5.8 GB) and dotnet (~6.1 GB) are done by now. Removes every java and dotnet
-      # tag (version, latest, sha-*); the base tag stays: go/Dockerfile builds FROM it.
+      # (~5.8 GB) and dotnet (~6.1 GB) are done (and published) by now. Removes
+      # every java and dotnet tag (version, latest, sha-*); the base tag stays:
+      # go/Dockerfile builds FROM it, and "go adds no OS packages" reads it.
       - name: Free disk before go build
         # net: none
         run: |
@@ -760,19 +815,50 @@ jobs:
           docker image prune -f
           echo "after:"; df -h /
 
-      # go: built, smoke-tested and secret-scanned on every run, never pushed
-      # (local-only by policy). It runs after the base/java publish so a go-only
-      # failure still turns the run red without blocking that publish. No `--attest`:
-      # the SBOM would live only in this runner's image store, where nobody reads it.
+      # go: built, checked for OS packages, smoke-tested, secret-scanned, pushed,
+      # signed, SBOM'd and its floating tags moved exactly like dotnet. It runs
+      # last, after the base/java publish, so a go-only failure turns the run red
+      # without blocking that publish (or dotnet's). Same `FROM` resolution as
+      # java: the just-built local base, which "Free disk before go build" keeps.
       - name: Build go image
         # net: internal-retry the RUN downloads retry themselves (apt and get.docker.com in the base/build/apt-retry.sh loop, curl --retry --retry-all-errors --max-time, mise http_retries=3, the go/ mise install loop); BuildKit's own FROM and SBOM-generator pulls: retry not measured (BACKLOG.md)
         run: |
+          ATTEST=()
+          case "${ATTEST_SBOM}" in
+            true) ATTEST=(--attest "type=sbom,generator=mirror.gcr.io/docker/buildkit-syft-scanner:${SBOM_GENERATOR}") ;;
+            false) echo "SBOM attestation skipped (PR without a build-images.yml change)" ;;
+            *) echo "::error::ATTEST_SBOM is '${ATTEST_SBOM}', not true/false"; exit 1 ;;
+          esac
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.title=docker-ubuntu-go" \
+            "${ATTEST[@]}" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" ./go
+
+      # Same check as java's: go has no OS-package vuln scan of its own (the base
+      # scan covers it), which is sound only while its /var/lib/dpkg/status hashes
+      # equal to base's. Base is still in the local store here ("Free disk before
+      # go build" removes only java and dotnet).
+      - name: go adds no OS packages (else restore its vuln scan)
+        # net: none (--pull never --network none)
+        run: |
+          dpkg_sum() {
+            docker run --rm --pull never --network none --entrypoint sh "$1" -c 'sha256sum /var/lib/dpkg/status' | cut -d' ' -f1
+          }
+          base_sum="$(dpkg_sum "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base:${UBUNTU_VERSION}")"
+          go_sum="$(dpkg_sum "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}")"
+          for s in "$base_sum" "$go_sum"; do
+            if ! [[ $s =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::could not read /var/lib/dpkg/status from base or go (got '${s}')"; exit 1
+            fi
+          done
+          if [ "$base_sum" != "$go_sum" ]; then
+            echo "::error::go changes the OS package set (dpkg status ${go_sum} != base ${base_sum}). Add a 'Trivy image scan (go)' vuln step (vuln-type: os, CRITICAL,HIGH, as for base) in build-images.yml, or move the package to base."
+            exit 1
+          fi
+          echo "go dpkg status equals base's (${base_sum})"
 
       - name: Smoke-test tools in go
         # net: none (scripts/smoke-image.sh runs every container --network none, never pulls)
@@ -792,6 +878,113 @@ jobs:
           image-ref: ${{ env.REGISTRY }}/${{ env.OWNER_LC }}/docker-ubuntu-go:${{ env.UBUNTU_VERSION }}
           scanners: secret
           exit-code: '1'
+
+      # Same publish -> sign -> SBOM -> verify + floating tags as dotnet (budgets
+      # as there: publish 1125 s < 20 min; sign 310 s < 6 min; SBOM 310 s
+      # < 6 min; verify + floating tags 2040 s < 35 min). go is the largest image
+      # (~8 GB); its push runs under the same 300 s per-attempt limit as the
+      # others (scripts/docker-push-retry.sh), not yet measured for go.
+      - name: Publish go (sha-<7>)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}")"
+          echo "GO_DIGEST=${d}" >> "$GITHUB_ENV"
+
+      - name: Sign go by digest (keyless)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 6
+        run: |
+          RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign sign go" \
+            --permanent 'unauthorized|denied|id-token|permission' \
+            -- cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go@${GO_DIGEST}"
+
+      # Same check as base/java/dotnet: the SBOM in the signed go index, read by
+      # digest (a failure there needs a new commit, as for the others).
+      # Budget: 3 x (60 + 30) + 10 + 30 = 310 s < 6 min.
+      - name: Check SBOM in the published index (go)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          digest="${GO_DIGEST:-}"
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for go (got '${digest}')"; exit 1; }
+          ref="${REGISTRY}/${OWNER_LC}/docker-ubuntu-go@${digest}"
+          f="${RUNNER_TEMP:?}/sbom-go.spdx.json"
+          RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "SBOM read-back ${ref}" --stdout "$f" \
+            --permanent ': not found$|manifest unknown|unauthorized|denied' \
+            -- docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}'
+          n="$(jq -r 'if type == "object" and (.packages | type) == "array" then (.packages | length) else "none" end' "$f")"
+          case "$n" in
+            ''|*[!0-9]*) echo "::error::no SPDX SBOM in the index of ${ref} (${n})"; exit 1 ;;
+          esac
+          [ "$n" -gt 100 ] || { echo "::error::SBOM of ${ref} lists only ${n} packages (want > 100)"; exit 1; }
+          echo "SBOM go: ${ref}, ${n} packages"
+          rm -f "$f"
+
+      - name: Verify the go signature, move go 26.04 + latest to the signed digest (forward only)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 35
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # "no signatures found" is permanent on purpose (fail closed; a rerun of the job recovers a late signature).
+          RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign verify go" \
+            --permanent 'no signatures found|no matching (signatures|attestations)|unauthorized|denied' \
+            -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp "$SIGNER_IDENTITY_REGEXP" \
+              --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+              "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go@${GO_DIGEST:?}"
+          d="$(PUBLISH_EXPECT_DIGEST="${GO_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          [ "$d" = "${GO_DIGEST:?}" ] || { echo "::error::go floating tags went to '${d}', not the signed ${GO_DIGEST}"; exit 1; }
+
+      # Every published package must be pullable anonymously: a GHCR package a
+      # first push creates can be private. Measured on the anonymous pull-token
+      # request: a missing (never pushed) package answers 403, a private one 401,
+      # a public one 200. It runs after a failed step too (not after a cancel), so
+      # a go-only failure still reports the others; an image this run never pushed
+      # reads as missing. One anonymous token request per image, no credential
+      # sent. The image list is the Makefile's PUBLISHED_IMAGES, read here at run
+      # time (exactly one line, every word [a-z0-9-]+, else the step fails); the
+      # per-image publish steps above are still written by hand (BACKLOG.md).
+      # Each curl retries a transport error or a 408/429/5xx (--retry 3
+      # --retry-all-errors, --retry-max-time 60, --max-time 30 per transfer); a
+      # 401/403 is the verdict, never retried.
+      # Budget: 4 images x (60 s retry window + 30 s --max-time) = 360 s < 8 min.
+      - name: Check every published package is public
+        # net: internal-retry curl --retry 3 --retry-all-errors --retry-max-time 60 --max-time 30 (transport errors and 408/429/5xx only; a 401/403 is the verdict, never retried)
+        if: ${{ !cancelled() && inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          n="$(grep -cE '^PUBLISHED_IMAGES[[:space:]]*:=' Makefile || true)"
+          [ "$n" = 1 ] || { echo "::error::Makefile has ${n} PUBLISHED_IMAGES := lines (want exactly 1)"; exit 1; }
+          imgs="$(awk -F':=' '/^PUBLISHED_IMAGES[[:space:]]*:=/{print $2}' Makefile | xargs)"
+          [ -n "$imgs" ] || { echo "::error::Makefile PUBLISHED_IMAGES is empty"; exit 1; }
+          for img in $imgs; do
+            [[ "$img" =~ ^[a-z0-9-]+$ ]] || { echo "::error::Makefile PUBLISHED_IMAGES word '${img}' is not [a-z0-9-]+"; exit 1; }
+          done
+          echo "PUBLISHED_IMAGES (from the Makefile): ${imgs}"
+          bad=0
+          for img in $imgs; do
+            repo="${OWNER_LC}/docker-ubuntu-${img}"
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --retry 3 --retry-all-errors --retry-max-time 60 \
+              "https://ghcr.io/token?scope=repository:${repo}:pull" || true)"
+            echo "anonymous pull token for ghcr.io/${repo}: HTTP ${code:-none}"
+            case "$code" in
+              200) ;;
+              401) bad=1; echo "::error::ghcr.io/${repo} is private: make it public (the package's page > Package settings > Danger Zone > Change visibility > Public)" ;;
+              403) bad=1; echo "::error::ghcr.io/${repo} was not found on GHCR (not pushed: see the earlier steps of this run)" ;;
+              *) bad=1; echo "::error::ghcr.io/${repo}: anonymous pull-token request answered HTTP ${code:-none} (want 200)" ;;
+            esac
+          done
+          [ "$bad" = 0 ] || exit 1
 
       - name: Disk usage
         # net: none

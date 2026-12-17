@@ -296,31 +296,47 @@ fi
 expect missing-file 2 'cannot read' "$TMP/does-not-exist/Dockerfile"
 
 # The real tree passes; each real protected RUN reverted to the pre-apt-retry form fails.
-expect real-tree 0 'checked 4 apt RUN(s)'
+# 3 = base's two apt/get.docker.com RUNs + dotnet's libicu78 RUN; go adds no OS
+# package (it inherits base's), so it has no apt RUN and no real-go case.
+expect real-tree 0 'checked 3 apt RUN(s)'
 mkdir -p "$TMP/real"
-for d in base go dotnet; do
+for d in base dotnet; do
   mkdir -p "$TMP/real/$d/build"
   cp "$ROOT/$d/Dockerfile" "$TMP/real/$d/Dockerfile"
 done
 cp "$ROOT/base/build/apt-retry.sh" "$TMP/real/base/build/"
-sed -i 's|until { sudo apt-get update|sudo apt-get update; until { sudo apt-get update|' "$TMP/real/go/Dockerfile"
-expect real-go-with-an-unwrapped-update 1 'OUTSIDE the apt-retry loop' "$TMP/real/go/Dockerfile"
+# Every mutation below is checked to have landed, so a real Dockerfile that drifts from
+# the sed pattern fails the harness loudly instead of re-testing the unmutated file.
+landed() {  # landed WHAT FILE yes|no FIXED-STRING: the mutation must have (not) left it
+  if grep -qF -- "$4" "$2"; then [ "$3" = yes ] && return 0; else [ "$3" = no ] && return 0; fi
+  echo "HARNESS: the $1 mutation did not land in $2"; exit 1
+}
+sed -i 's|until { sudo apt-get update|sudo apt-get update; until { sudo apt-get update|' "$TMP/real/dotnet/Dockerfile"
+landed unwrapped-update "$TMP/real/dotnet/Dockerfile" yes 'sudo apt-get update; until { sudo apt-get update'
+expect real-dotnet-with-an-unwrapped-update 1 'OUTSIDE the apt-retry loop' "$TMP/real/dotnet/Dockerfile"
+cp "$ROOT/dotnet/Dockerfile" "$TMP/real/dotnet/Dockerfile"
 sed -i 's|do apt_retry_wait "\$?"; done|do :; done|' "$TMP/real/dotnet/Dockerfile"
+landed loop-without-wait "$TMP/real/dotnet/Dockerfile" no 'do apt_retry_wait'
 expect real-dotnet-loop-without-wait 1 'without exactly one apt-retry loop' "$TMP/real/dotnet/Dockerfile"
+grep -q '^COPY --chmod=0644 build/apt-retry.sh' "$TMP/real/base/Dockerfile" || { echo "HARNESS: base has no COPY of the helper to delete"; exit 1; }
 sed -i '\|^COPY --chmod=0644 build/apt-retry.sh|d' "$TMP/real/base/Dockerfile"
+landed without-copy "$TMP/real/base/Dockerfile" no 'build/apt-retry.sh /usr/local/lib/'
 expect real-base-without-copy 1 'before any COPY of the helper' "$TMP/real/base/Dockerfile"
 cp "$ROOT/base/Dockerfile" "$TMP/real/base/Dockerfile"
 sed -i 's|^SHELL \["/bin/bash", "-o", "pipefail", "-c"\]|SHELL ["/bin/bash", "-c"]|' "$TMP/real/base/Dockerfile"
+landed shell-without-pipefail "$TMP/real/base/Dockerfile" no '"-o", "pipefail"'
 # The real get.docker.com RUN downloads to a file (no pipe), so it needs no
 # pipefail; put the old `curl … | sudo sh` form back to prove the rule still fires.
 sed -i 's@--max-time 120 -o /tmp/get-docker.sh https://get.docker.com/ && sudo sh /tmp/get-docker.sh;@--max-time 120 https://get.docker.com/ | sudo sh;@' "$TMP/real/base/Dockerfile"
-grep -q 'https://get.docker.com/ | sudo sh;' "$TMP/real/base/Dockerfile" || { echo "HARNESS: the piped get.docker.com form did not land"; exit 1; }
+landed piped-get.docker.com "$TMP/real/base/Dockerfile" yes 'https://get.docker.com/ | sudo sh;'
 expect real-base-shell-without-pipefail 1 'RUN with a pipe, but no SHELL' "$TMP/real/base/Dockerfile"
-cp "$ROOT/go/Dockerfile" "$TMP/real/go/Dockerfile"
-sed -i 's|install -y --no-install-recommends postgresql|install -y postgresql|' "$TMP/real/go/Dockerfile"
-expect real-go-without-no-install-recommends 1 'without --no-install-recommends' "$TMP/real/go/Dockerfile"
+cp "$ROOT/dotnet/Dockerfile" "$TMP/real/dotnet/Dockerfile"
+sed -i 's|install -y --no-install-recommends libicu78|install -y libicu78|' "$TMP/real/dotnet/Dockerfile"
+landed without-no-install-recommends "$TMP/real/dotnet/Dockerfile" no 'install -y --no-install-recommends libicu78'
+expect real-dotnet-without-no-install-recommends 1 'without --no-install-recommends' "$TMP/real/dotnet/Dockerfile"
 cp "$ROOT/dotnet/Dockerfile" "$TMP/real/dotnet/Dockerfile"
 sed -i 's|&& sudo rm -rf /var/lib/apt/lists/\*||' "$TMP/real/dotnet/Dockerfile"
+landed without-rm-lists "$TMP/real/dotnet/Dockerfile" no 'sudo rm -rf /var/lib/apt/lists/'
 expect real-dotnet-without-rm-lists 1 'does not rm -rf /var/lib/apt/lists' "$TMP/real/dotnet/Dockerfile"
 
 echo "check-apt-retry-test: $n case(s), $wrong wrong"

@@ -125,7 +125,7 @@ ENV_FILE_VARS := USER_UID:uint USER_GID:uint USER_NAME:user GITHUB_USER:login RE
 SHELL_ONLY_VARS := TRUST_CONTAINER GPG_SECRET_KEY_FILE GPG_OWNERTRUST_FILE \
                    DOCKER_SOCKET DOCKER_SOCKET_PATH DOCKER_NESTED PODMAN_SOCKET PODMAN_SOCKET_PATH PODMAN_NESTED \
                    DOCKERD_WAIT_SECONDS WORKSPACE
-ENV_SPEC := $(ENV_FILE_VARS) $(addsuffix :shell,$(SHELL_ONLY_VARS) ALLOW_LOCAL_PUSH ALLOW_GO_PUSH) \
+ENV_SPEC := $(ENV_FILE_VARS) $(addsuffix :shell,$(SHELL_ONLY_VARS) ALLOW_LOCAL_PUSH) \
             $(addsuffix :cmdline,IMAGE_REGISTRY REGISTRY_OWNER) $(addsuffix :secret,$(SECRET_VARS))
 ENV_FILE_KEYS := $(foreach s,$(ENV_FILE_VARS),$(firstword $(subst :, ,$(s))))
 RUNTIME_VARS := $(ENV_FILE_KEYS) $(SHELL_ONLY_VARS)
@@ -205,7 +205,7 @@ endif
 # Also the variables recipes and parse-time checks read that are not in RUNTIME_VARS
 # (IMG is in _NL_VARS, expanded at parse time; SSH_AUTH_SOCK and HOME are expanded
 # at parse time by RUN_CREDS' $(wildcard) under TRUST_CONTAINER=1).
-$(foreach k,$(RUNTIME_VARS) IMG MANIFESTS MODE ALLOW_LOCAL_PUSH ALLOW_GO_PUSH SSH_AUTH_SOCK HOME,$(if $(filter environment%,$(origin $(k))),$(eval $(k) := $$(value $(k)))))
+$(foreach k,$(RUNTIME_VARS) IMG MANIFESTS MODE ALLOW_LOCAL_PUSH SSH_AUTH_SOCK HOME,$(if $(filter environment%,$(origin $(k))),$(eval $(k) := $$(value $(k)))))
 USER_UID            ?= 1000
 USER_GID            ?= 1000
 USER_NAME           ?= user
@@ -260,11 +260,11 @@ IMAGE      := docker-ubuntu-base
 IMAGE_JAVA := docker-ubuntu-java
 IMAGE_GO   := docker-ubuntu-go
 IMAGE_DOTNET := docker-ubuntu-dotnet
-# The images CI publishes (main.yml/build-images.yml; go is local-only by policy).
+# The images CI publishes (main.yml/build-images.yml).
 # build-push-all is derived from it, and a failed run-* pull offers the upstream
 # namespace only for these. UPSTREAM_OWNER: the namespace this repo publishes to
 # (documented convention, the GitHub owner of AndriyKalashnykov/docker-ubuntu).
-PUBLISHED_IMAGES := base java dotnet
+PUBLISHED_IMAGES := base java dotnet go
 UPSTREAM_OWNER   := andriykalashnykov
 
 IMAGE_NAME                   := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE):$(UBUNTU_VERSION)
@@ -272,6 +272,7 @@ IMAGE_INLINE_CACHE_NAME      := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE)-cac
 IMAGE_JAVA_NAME              := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_JAVA):$(UBUNTU_VERSION)
 IMAGE_JAVA_INLINE_CACHE_NAME := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_JAVA)-cache:$(UBUNTU_VERSION)
 IMAGE_GO_NAME                := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_GO):$(UBUNTU_VERSION)
+IMAGE_GO_INLINE_CACHE_NAME   := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_GO)-cache:$(UBUNTU_VERSION)
 IMAGE_DOTNET_NAME              := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_DOTNET):$(UBUNTU_VERSION)
 IMAGE_DOTNET_INLINE_CACHE_NAME := $(IMAGE_REGISTRY)/$(REGISTRY_OWNER)/$(IMAGE_DOTNET)-cache:$(UBUNTU_VERSION)
 # What the variant Dockerfiles build FROM (they carry no owner default).
@@ -327,8 +328,8 @@ endef
 # A newline in a registry/image selector would split a recipe's shell command (and
 # _shq cannot quote across it): refused at parse time, naming the variable only.
 _NL_VARS := REGISTRY_OWNER IMAGE_REGISTRY UBUNTU_VERSION IMAGE_NAME IMAGE_INLINE_CACHE_NAME \
-            IMAGE_JAVA_NAME IMAGE_JAVA_INLINE_CACHE_NAME IMAGE_GO_NAME IMAGE_DOTNET_NAME \
-            IMAGE_DOTNET_INLINE_CACHE_NAME BASE_IMAGE IMG
+            IMAGE_JAVA_NAME IMAGE_JAVA_INLINE_CACHE_NAME IMAGE_GO_NAME IMAGE_GO_INLINE_CACHE_NAME \
+            IMAGE_DOTNET_NAME IMAGE_DOTNET_INLINE_CACHE_NAME BASE_IMAGE IMG
 _NL_BAD := $(strip $(foreach v,$(_NL_VARS),$(if $(findstring $(_nl),$($(v))),$(v))))
 ifneq ($(_NL_BAD),)
 $(error $(_NL_BAD): contains a newline; a registry or image name must be a single line)
@@ -855,6 +856,12 @@ delete-dotnet: check-env
 	@$(call _rmi_label,$(IMAGE_DOTNET))
 	@$(call _rmi_ref,$(IMAGE_DOTNET_INLINE_CACHE_NAME))
 
+#build-go-inline-cache: @ Build remote cache for the go dev image
+build-go-inline-cache: check-local-push check-env build-base login
+	@docker build --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg IMAGE_LABEL=$(IMAGE_GO) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_GO_INLINE_CACHE_NAME)) ./go
+	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_GO_INLINE_CACHE_NAME))
+	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_GO_INLINE_CACHE_NAME))
+
 #build-go: @ Build go dev image (no secrets — image is credential-free)
 build-go: check-env build-base
 	@docker build --build-arg IMAGE_LABEL=$(IMAGE_GO) --build-arg BASE_IMAGE=$(call _shq,$(BASE_IMAGE)) --build-arg UBUNTU_VERSION=$(call _shq,$(UBUNTU_VERSION)) -t $(call _shq,$(IMAGE_GO_NAME)) ./go
@@ -863,8 +870,8 @@ build-go: check-env build-base
 run-go: check-env check-registry check-host-paths
 	$(call run-image,$(IMAGE_GO_NAME),$(if $(GOPRIVATE),-e GOPRIVATE))
 
-#push-go: @ Push go dev image (BLOCKED by default — local-only by policy; set ALLOW_GO_PUSH=1)
-push-go: check-go-push login build-go
+#push-go: @ Push go dev image (CI publishes; local push needs ALLOW_LOCAL_PUSH=1 and a clean image)
+push-go: check-local-push login build-go
 	@./scripts/check-public-image.sh --secrets $(call _shq,$(IMAGE_GO_NAME))
 	@./scripts/docker-push-retry.sh $(call _shq,$(IMAGE_GO_NAME))
 
@@ -872,26 +879,20 @@ push-go: check-go-push login build-go
 delete-go: check-env
 	@$(call _rmi_ref,$(IMAGE_GO_NAME))
 	@$(call _rmi_label,$(IMAGE_GO))
+	@$(call _rmi_ref,$(IMAGE_GO_INLINE_CACHE_NAME))
 
 #build-all: @ Build base + go + java + dotnet images
 build-all: check-env build-base build-go build-java build-dotnet
 
-#check-go-push: @ Refuse pushing the go image unless ALLOW_GO_PUSH=1 (go is local-only by policy)
-check-go-push:
-	@[ "$${ALLOW_GO_PUSH:-}" = "1" ] || { \
-		echo "ERROR: the go image is local-only by project policy (a personal dev container,"; \
-		echo "       not part of the published set). To override: make push-go ALLOW_GO_PUSH=1"; \
-		exit 1; }
-
 #check-local-push: @ Refuse a local publish unless ALLOW_LOCAL_PUSH=1 (CI is the publishing path)
 check-local-push:
 	@[ "$${ALLOW_LOCAL_PUSH:-}" = "1" ] || { \
-		echo "ERROR: base/java/dotnet are published by CI (main.yml), which builds them with the"; \
+		echo "ERROR: $(subst $(space),/,$(PUBLISHED_IMAGES)) are published by CI (main.yml), which builds them with the"; \
 		echo "       placeholder identity and gates them. A local push is blocked by default;"; \
 		echo "       override with ALLOW_LOCAL_PUSH=1 (the image must still pass check-public-image)."; \
 		exit 1; }
 
-#build-push-all: @ Build and push the publishable images (base + java + dotnet; go is local-only)
+#build-push-all: @ Build and push the publishable images (base + java + dotnet + go)
 build-push-all: check-env $(foreach i,$(PUBLISHED_IMAGES),build-$(i)-inline-cache build-$(i) push-$(i))
 
 #cleanup: @ HOST-WIDE: this repo's images, then every <none> image, exited container, non-default bridge network, dangling volume, then builder prune -af
@@ -904,9 +905,9 @@ cleanup: delete-go delete-dotnet delete-java delete-base
 	@ids="$$(docker volume ls -qf dangling=true)"; [ -z "$$ids" ] || docker volume rm $$ids
 	@docker builder prune -af
 
-.PHONY: help check-env check-registry check-host-paths check-local-push check-go-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-image-wiring-test check-smoke-dr retry-test docker-pull-retry-test docker-push-retry-test install-tool-test check-net-retry check-net-retry-test check-apt-retry check-apt-retry-test apt-retry-test \
+.PHONY: help check-env check-registry check-host-paths check-local-push login lint actionlint lint-scripts-exec check-env-test ci renovate-validate smoke-image smoke-base smoke-java smoke-go smoke-dotnet smoke-red check-dotnet-support check-dotnet-support-test check-image-wiring check-image-wiring-test check-smoke-dr retry-test docker-pull-retry-test docker-push-retry-test install-tool-test check-net-retry check-net-retry-test check-apt-retry check-apt-retry-test apt-retry-test \
 	build-base-inline-cache build-base run-base push-base delete-base \
 	build-java-inline-cache build-java run-java push-java delete-java \
-	build-go run-go push-go delete-go \
+	build-go-inline-cache build-go run-go push-go delete-go \
 	build-dotnet-inline-cache build-dotnet run-dotnet push-dotnet delete-dotnet \
 	build-all build-push-all cleanup

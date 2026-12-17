@@ -299,9 +299,47 @@ mkimg pi-extraheader    "$BASE_IMG" "git config --global http.https://github.com
 # the pre-round-2 check-public-image.sh PASSES this image).
 mkimg pi-includeif      "$BASE_IMG" "sudo mkdir -p /opt/probe-inc && printf '[user]\\n\\temail = someone%sexample.org\\n' @ | sudo tee /opt/probe-inc/gitconfig >/dev/null && printf '[includeIf \"gitdir:~/\"]\\n\\tpath = /opt/probe-inc/gitconfig\\n' >> $IMG_HOME/.gitconfig"
 mkimg pi-containers-auth "$BASE_IMG" "mkdir -p $IMG_HOME/.config/containers && printf '{\"auths\": {}}\\n' > $IMG_HOME/.config/containers/auth.json"
-# The go image's snakeoil allowlist is tied to the ssl-cert package, which base lacks:
-# the same exact path in base must fail.
-mkimg pi-etc-pem        "$BASE_IMG" "! dpkg-query -W ssl-cert >/dev/null 2>&1 && sudo openssl genpkey -algorithm ed25519 -out /etc/ssl/private/ssl-cert-snakeoil.key"
+# A PEM private key under /etc fails at any path: there is no allowlist (the path is
+# the one Ubuntu's ssl-cert package would generate, so an image that pulls it in fails).
+mkimg pi-etc-pem        "$BASE_IMG" "sudo openssl genpkey -algorithm ed25519 -out /etc/ssl/private/ssl-cert-snakeoil.key"
+# The Go caches must hold nothing (the PEM and content scans skip files >= 64k,
+# binaries and deep paths there), so any entry in one fails the Go cache check. Keys
+# are generated now (no header literal in the repo). What the go image ships must
+# pass: an empty ~/go/pkg/mod (a volume mount point) and a go-build dir holding only
+# the README and trim.txt markers `go clean -cache` writes back.
+mkimg pi-gomod-pem      "$BASE_IMG" "d=$IMG_HOME/go/pkg/mod/example.org/probe@v1.0.0/testdata && mkdir -p \$d && openssl genpkey -algorithm ed25519 -out \$d/key.pem && grep -q 'PRIVATE KEY' \$d/key.pem"
+mkimg pi-gobuild-cache  "$BASE_IMG" "mkdir -p $IMG_HOME/.cache/go-build/ab && printf 'x\\n' > $IMG_HOME/.cache/go-build/ab/ab00-d && test -s $IMG_HOME/.cache/go-build/ab/ab00-d"
+mkimg pi-gomod-empty    "$BASE_IMG" "mkdir -p $IMG_HOME/go/pkg/mod $IMG_HOME/go/bin $IMG_HOME/.cache/go-build && printf 'cache\\n' > $IMG_HOME/.cache/go-build/README && printf '1700000000' > $IMG_HOME/.cache/go-build/trim.txt && test -d $IMG_HOME/go/pkg/mod"
+# ~/.cache and ~/go/pkg are not pruned from the PEM scan: a key anywhere under them
+# (outside the two Go cache dirs the Go cache check covers) must fail it.
+mkimg pi-cache-pem      "$BASE_IMG" "mkdir -p $IMG_HOME/.cache/probe $IMG_HOME/go/pkg/sumdb/probe && openssl genpkey -algorithm ed25519 -out $IMG_HOME/.cache/probe/key.pem && cp $IMG_HOME/.cache/probe/key.pem $IMG_HOME/go/pkg/sumdb/probe/key.pem && grep -q 'PRIVATE KEY' $IMG_HOME/go/pkg/sumdb/probe/key.pem"
+# The two go-build markers are allowed only in their measured shape: a README holding
+# a key, or a trim.txt that is not one line of digits, fails the Go cache check.
+mkimg pi-gobuild-marker "$BASE_IMG" "mkdir -p $IMG_HOME/.cache/go-build && openssl genpkey -algorithm ed25519 -out $IMG_HOME/.cache/go-build/README && printf 'abc\\n' > $IMG_HOME/.cache/go-build/trim.txt && grep -q 'PRIVATE KEY' $IMG_HOME/.cache/go-build/README"
+# A cache location the image user's go env names (a fake go here: base has none) is
+# checked like the default ones.
+mkimg pi-goenv-cache    "$BASE_IMG" "printf '#!/bin/sh\\necho /opt/gm\\necho /opt/gc\\n' | sudo tee /usr/local/bin/go >/dev/null && sudo chmod 755 /usr/local/bin/go && sudo mkdir -p /opt/gc/ab && printf 'x\\n' | sudo tee /opt/gc/ab/ab00-d >/dev/null && go env GOMODCACHE GOCACHE | tail -1 | grep -qx /opt/gc"
+# A go whose stderr carries a warning (real go 1.27.5 prints one when /tmp holds a
+# go.mod; the probe runs in /tmp) and whose stdout is the default paths must PASS:
+# stderr is not part of the answer.
+mkimg pi-goenv-stderr   "$BASE_IMG" "printf '#!/bin/sh\\necho go: warning: ignoring go.mod in system temp root /tmp >&2\\necho %s\\necho %s\\n' $IMG_HOME/go/pkg/mod $IMG_HOME/.cache/go-build | sudo tee /usr/local/bin/go >/dev/null && sudo chmod 755 /usr/local/bin/go && go env 2>&1 >/dev/null | grep -q '^go: warning'"
+# A go that never exits must fail the probe within its time limit (the limit runs
+# inside the container) and leave no container behind.
+mkimg pi-goenv-hang     "$BASE_IMG" "printf '#!/bin/sh\\nsleep 3600\\n' | sudo tee /usr/local/bin/go >/dev/null && sudo chmod 755 /usr/local/bin/go && test -x /usr/local/bin/go"
+# A go found only through the entrypoint (in a directory only `mise activate` puts on
+# PATH, not the image ENV's) must fail: both modes have to agree.
+mkimg pi-goenv-oneside  "$BASE_IMG" "d=\$(ls -d $INSTALLS/yq/*/ | head -1) && printf '#!/bin/sh\\necho %s\\necho %s\\n' $IMG_HOME/go/pkg/mod $IMG_HOME/.cache/go-build > \${d}go && chmod 755 \${d}go && ! command -v go"
+goenv_hang() {  # goenv_hang IMAGE: the check with a 3 s go env limit, then a leftover-container count
+  local rc=0 left
+  PUBLIC_IMAGE_GOENV_TIMEOUT=3 "$PUBLIC" "$1" || rc=$?
+  left="$(docker ps -aq --filter "ancestor=$1" || echo docker-ps-failed)"
+  echo "leftover-containers=$(grep -c . <<< "$left" || true)"
+  if [ -n "$left" ]; then xargs -r docker rm -f <<< "$left" >/dev/null 2>&1 || true; fi
+  return "$rc"
+}
+# No /home/* at all (and WORKDIR / so docker does not re-create it): only /root's two
+# Go cache paths are checked, below the floor of 4.
+mkenv pi-no-home        "$BASE_IMG" "RUN sudo rm -rf $IMG_HOME"$'\n'"WORKDIR /"
 mkimg pi-ssh-host-key   "$BASE_IMG" "sudo ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key"
 # Round-3 cases: names the PWD/PASSPHRASE/_PASS rules and SECRET_VARS must catch, a
 # PGP private key (armored, generated now in a throwaway GNUPGHOME, so the header is
@@ -403,6 +441,17 @@ expect pi-extraheader   fail 'git config sets.*http\.https://github\.com/\.extra
 expect pi-includeif     fail 'git config sets.*/opt/probe-inc/gitconfig.user\.email=someone@example\.org' "$PUBLIC" "${tag_prefix}-pi-includeif"
 expect pi-containers-auth fail "credential files baked.*${IMG_HOME_RE}/\.config/containers/auth\.json" "$PUBLIC" "${tag_prefix}-pi-containers-auth"
 expect pi-etc-pem       fail 'PEM private key\(s\) in the image: /etc/ssl/private/ssl-cert-snakeoil\.key' "$PUBLIC" "${tag_prefix}-pi-etc-pem"
+expect pi-gomod-pem     fail "Go module/build cache content in the image .*${IMG_HOME_RE}/go/pkg/mod \\([1-9][0-9]* entries" "$PUBLIC" "${tag_prefix}-pi-gomod-pem"
+expect pi-gobuild-cache fail "Go module/build cache content in the image .*${IMG_HOME_RE}/\\.cache/go-build \\([1-9][0-9]* entries" "$PUBLIC" "${tag_prefix}-pi-gobuild-cache"
+# positive control: an empty ~/go/pkg/mod (as the go image ships it) passes, and is seen
+expect pi-gomod-empty-ok pass 'PUBLIC-IMAGE: PASS &&& go cache check \([^)]*\): [1-9][0-9]* default path\(s\) checked .*, [1-9][0-9]* present' "$PUBLIC" "${tag_prefix}-pi-gomod-empty"
+expect pi-cache-pem     fail "PEM private key\\(s\\) in the image: .*${IMG_HOME_RE}/\\.cache/probe/key\\.pem &&& PEM private key\\(s\\) in the image: .*${IMG_HOME_RE}/go/pkg/sumdb/probe/key\\.pem" "$PUBLIC" "${tag_prefix}-pi-cache-pem"
+expect pi-gobuild-marker fail "${IMG_HOME_RE}/\\.cache/go-build/README \\(a go marker holding a private-key or token header\\) &&& ${IMG_HOME_RE}/\\.cache/go-build/trim\\.txt \\(a go marker that is not one line of digits\\)" "$PUBLIC" "${tag_prefix}-pi-gobuild-marker"
+expect pi-goenv-cache   fail 'go cache check \([^)]*\): [0-9]+ default path\(s\) checked .* \+ 2 from go env &&& Go module/build cache content in the image .*/opt/gc \([1-9][0-9]* entries' "$PUBLIC" "${tag_prefix}-pi-goenv-cache"
+expect pi-goenv-stderr-ok pass "PUBLIC-IMAGE: PASS &&& go env probe \\([^)]*\\): entrypoint:ok,bypass:ok; GOMODCACHE=${IMG_HOME_RE}/go/pkg/mod GOCACHE=${IMG_HOME_RE}/\\.cache/go-build\$ &&& \\+ 0 from go env" "$PUBLIC" "${tag_prefix}-pi-goenv-stderr"
+expect pi-goenv-hang    fail 'the go env probe \(entrypoint\) failed: failed: timed out after 3s \(rc=124\) &&& the go env probe \(bypass\) failed: failed: timed out after 3s \(rc=124\) &&& ^leftover-containers=0$' goenv_hang "${tag_prefix}-pi-goenv-hang"
+expect pi-goenv-oneside fail 'go is found through the entrypoint or without it, not both \(entrypoint:ok,bypass:absent\)' "$PUBLIC" "${tag_prefix}-pi-goenv-oneside"
+expect pi-no-home       fail 'the Go cache check examined too few paths \(2 < 4' "$PUBLIC" "${tag_prefix}-pi-no-home"
 expect pi-ssh-host-key  fail 'credential files baked.*/etc/ssh/ssh_host_ed25519_key' "$PUBLIC" "${tag_prefix}-pi-ssh-host-key"
 expect pi-env-root-pwd   fail 'variable has a value in image history/env/labels: .*ROOT_PWD' "$PUBLIC" "${tag_prefix}-pi-env-root-pwd"
 expect pi-env-gpg-pass   fail 'variable has a value in image history/env/labels: .*GPG_PASSPHRASE' "$PUBLIC" "${tag_prefix}-pi-env-gpg-pass"

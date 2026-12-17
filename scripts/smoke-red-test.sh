@@ -28,6 +28,52 @@ for i in "$JAVA_IMG" "$DOTNET_IMG"; do
 done
 IMG_HOME="/home/$IMG_USER"
 IMG_HOME_RE="${IMG_HOME//./\\.}"   # for the reason EREs
+
+# The images must be built from THIS tree, or a case goes WRONG for the image's age,
+# not for its defect: a java built on an older base (before start-dockerd.sh had its
+# DOCKERD_WAIT_SECONDS=0 branch) added a docker-nested-nowait failure to every java
+# case, and g-java-local-cfg, whose reason is anchored at the end of the line so that
+# no other failure may ride along, read WRONG (measured 2026-12-17: local java built
+# 12:47, #357 merged 13:29). Two checks, both a harness error (exit 2) naming the fix:
+# (1) java and dotnet are built FROM this base: the base's layers are a prefix of
+# theirs. (2) the files these images COPY from the tree match it: base's scripts/
+# byte for byte, the three manifests but for comment lines. Not checked (residual):
+# the Dockerfiles' own instructions (an ENV, USER or RUN edited in base/, java/ or
+# dotnet/Dockerfile passes both checks), profile/ files and base/build/apt-retry.sh
+# (a later RUN may edit a profile file; apt-retry.sh is build-time only), and
+# anything a RUN fetches.
+layers() { docker image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' "$1"; }
+base_layers="$(layers "$BASE_IMG")"
+[ -n "$base_layers" ] || { echo "ERROR (harness): no layers read from $BASE_IMG" >&2; exit 2; }
+for i in "$JAVA_IMG" "$DOTNET_IMG"; do
+  v="$(layers "$i")"
+  [ "$(head -n "$(wc -l <<< "$base_layers")" <<< "$v")" = "$base_layers" ] || {
+    echo "ERROR (harness): $i is not built on $BASE_IMG (its layers do not start with the base's): rebuild it, e.g. make build-java build-dotnet" >&2
+    exit 2; }
+done
+# img_sum IMAGE PATH [FILTER]: sha256 of a file inside the image (read without the
+# entrypoint), after FILTER (default cat). tree_sum PATH [FILTER]: the same for the tree.
+img_sum() { docker run --rm --network none --entrypoint cat "$1" "$2" | "${3:-cat}" | sha256sum | cut -d' ' -f1 || true; }
+tree_sum() { "${2:-cat}" < "$1" | sha256sum | cut -d' ' -f1; }
+# A manifest is compared without its full-line comments and blank lines: a comment-only
+# edit (#363 reworded dotnet's) changes no tool and needs no rebuild. Scripts are run,
+# so they are compared byte for byte.
+code_only() { grep -v '^[[:space:]]*\(#\|$\)' || true; }
+stale=""
+for f in "$repo"/base/scripts/*; do
+  [ "$(img_sum "$BASE_IMG" "$IMG_HOME/scripts/${f##*/}")" = "$(tree_sum "$f")" ] \
+    || stale="$stale base/scripts/${f##*/}"
+done
+for m in "$BASE_IMG|config.toml|$BASE_TOML|base" "$JAVA_IMG|conf.d/java.toml|$JAVA_TOML|java" \
+         "$DOTNET_IMG|conf.d/dotnet.toml|$DOTNET_TOML|dotnet"; do
+  IFS='|' read -r mi mp mt mn <<< "$m"
+  [ "$(img_sum "$mi" "$IMG_HOME/.config/mise/$mp" code_only)" = "$(tree_sum "$mt" code_only)" ] \
+    || stale="$stale $mn/.mise.toml"
+done
+[ -z "$stale" ] || {
+  echo "ERROR (harness): the images are older than this tree; these files differ:$stale. Rebuild: make build-base build-java build-dotnet" >&2
+  exit 2; }
+echo "smoke-red: image freshness checked: java, dotnet on $BASE_IMG; base/scripts byte-equal; 3 manifests equal but for comment lines (Dockerfiles, profile/, apt-retry.sh not checked)"
 INSTALLS=$IMG_HOME/.local/share/mise/installs
 JAVA_CONF=$IMG_HOME/.config/mise/conf.d/java.toml
 MISE_BIN=$IMG_HOME/.local/bin/mise

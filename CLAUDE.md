@@ -493,7 +493,7 @@ arbitrary uid still runs the command.
   2026-12-16, PR #367: 16 lookups gave 9 distinct first addresses on the host,
   91.189.91.83 first in 3; 9 distinct and 0 in a container), so a per-retry
   backend pin is not needed. Worst case 4 RUNs ×
-  210 s = 14 min of sleep; the build job's `timeout-minutes: 145` covers it (longest
+  210 s = 14 min of sleep; the build job's `timeout-minutes: 140` covers it (longest
   measured green job 21m48s). The get.docker.com download also has curl's own
   `--retry 3 --retry-all-errors` (a curl error has no mirror pattern, so the loop
   would not retry it). A retry re-runs the whole get.docker.com script; it warns
@@ -725,7 +725,7 @@ GitHub keeps one pending job per group, so a third queued publish replaces the
 second, which ends `cancelled`. A final `if: always()` step runs `docker logout
 ghcr.io`. Every wrapped step's comment carries its budget arithmetic (< its
 `timeout-minutes`; job timeouts are the sum of their steps': static-check 52,
-secrets 30, config-check 30; build job 145, its arithmetic in build-images.yml).
+secrets 30, config-check 30; build job 140, its arithmetic in build-images.yml).
 `scripts/check-net-retry.sh` (in lint AND in config-check, whose `config` filter
 holds the workflows, `.github/actions/**`, the Makefile and the gate's own scripts;
 fixtures `check-net-retry-test`) requires a `# net: none|retry-helper|internal-retry

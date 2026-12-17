@@ -637,6 +637,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # "no signatures found" is permanent on purpose (fail closed; a rerun of the job recovers a late signature).
           RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign verify base" \
             --permanent 'no signatures found|no matching (signatures|attestations)|unauthorized|denied' \
             -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -654,6 +655,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # "no signatures found" is permanent on purpose (fail closed; a rerun of the job recovers a late signature).
           RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign verify java" \
             --permanent 'no signatures found|no matching (signatures|attestations)|unauthorized|denied' \
             -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -789,6 +791,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # "no signatures found" is permanent on purpose (fail closed; a rerun of the job recovers a late signature).
           RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign verify dotnet" \
             --permanent 'no signatures found|no matching (signatures|attestations)|unauthorized|denied' \
             -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -931,6 +934,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # "no signatures found" is permanent on purpose (fail closed; a rerun of the job recovers a late signature).
           RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign verify go" \
             --permanent 'no signatures found|no matching (signatures|attestations)|unauthorized|denied' \
             -- cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -941,36 +945,46 @@ jobs:
           [ "$d" = "${GO_DIGEST:?}" ] || { echo "::error::go floating tags went to '${d}', not the signed ${GO_DIGEST}"; exit 1; }
 
       # Every published package must be pullable anonymously: a GHCR package a
-      # first push creates can be private (measured: a package that is missing or
-      # private answers the anonymous pull-token request with 403; the public
-      # base answers 200). It runs after a failed step too (not after a cancel), so
+      # first push creates can be private. Measured on the anonymous pull-token
+      # request: a missing (never pushed) package answers 403, a private one 401,
+      # a public one 200. It runs after a failed step too (not after a cancel), so
       # a go-only failure still reports the others; an image this run never pushed
       # reads as missing. One anonymous token request per image, no credential
-      # sent. PUBLISHED_IMAGES mirrors the Makefile's PUBLISHED_IMAGES (no
-      # alignment gate yet: BACKLOG.md). Each curl retries a transport error or a
-      # 408/429/5xx (--retry 3 --retry-all-errors, --retry-max-time 60,
-      # --max-time 30 per transfer); a 403 is the verdict, never retried.
+      # sent. The image list is the Makefile's PUBLISHED_IMAGES, read here at run
+      # time (exactly one line, every word [a-z0-9-]+, else the step fails); the
+      # per-image publish steps above are still written by hand (BACKLOG.md).
+      # Each curl retries a transport error or a 408/429/5xx (--retry 3
+      # --retry-all-errors, --retry-max-time 60, --max-time 30 per transfer); a
+      # 401/403 is the verdict, never retried.
       # Budget: 4 images x (60 s retry window + 30 s --max-time) = 360 s < 8 min.
       - name: Check every published package is public
         # net: internal-retry curl --retry 3 --retry-all-errors --retry-max-time 60 --max-time 30 (transport errors and 408/429/5xx only; a 401/403 is the verdict, never retried)
         if: ${{ !cancelled() && inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
         timeout-minutes: 8
-        env:
-          PUBLISHED_IMAGES: base java dotnet go
         run: |
           set -euo pipefail
-          bad=""
-          for img in $PUBLISHED_IMAGES; do
+          n="$(grep -cE '^PUBLISHED_IMAGES[[:space:]]*:=' Makefile || true)"
+          [ "$n" = 1 ] || { echo "::error::Makefile has ${n} PUBLISHED_IMAGES := lines (want exactly 1)"; exit 1; }
+          imgs="$(awk -F':=' '/^PUBLISHED_IMAGES[[:space:]]*:=/{print $2}' Makefile | xargs)"
+          [ -n "$imgs" ] || { echo "::error::Makefile PUBLISHED_IMAGES is empty"; exit 1; }
+          for img in $imgs; do
+            [[ "$img" =~ ^[a-z0-9-]+$ ]] || { echo "::error::Makefile PUBLISHED_IMAGES word '${img}' is not [a-z0-9-]+"; exit 1; }
+          done
+          echo "PUBLISHED_IMAGES (from the Makefile): ${imgs}"
+          bad=0
+          for img in $imgs; do
             repo="${OWNER_LC}/docker-ubuntu-${img}"
             code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --retry 3 --retry-all-errors --retry-max-time 60 \
               "https://ghcr.io/token?scope=repository:${repo}:pull" || true)"
             echo "anonymous pull token for ghcr.io/${repo}: HTTP ${code:-none}"
-            if [ "$code" != 200 ]; then bad="${bad} ${repo}"; fi
+            case "$code" in
+              200) ;;
+              401) bad=1; echo "::error::ghcr.io/${repo} is private: make it public (the package's page > Package settings > Danger Zone > Change visibility > Public)" ;;
+              403) bad=1; echo "::error::ghcr.io/${repo} was not found on GHCR (not pushed: see the earlier steps of this run)" ;;
+              *) bad=1; echo "::error::ghcr.io/${repo}: anonymous pull-token request answered HTTP ${code:-none} (want 200)" ;;
+            esac
           done
-          if [ -n "$bad" ]; then
-            echo "::error::not pullable anonymously (missing or private):${bad}. If the image was pushed, make each package public: GitHub > the package's page > Package settings > Danger Zone > Change visibility > Public."
-            exit 1
-          fi
+          [ "$bad" = 0 ] || exit 1
 
       - name: Disk usage
         # net: none

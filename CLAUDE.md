@@ -562,9 +562,10 @@ check dotnet → verify + move dotnet → free disk (`df -h /` before and after)
 go (SBOM attestation when `ATTEST_SBOM`) → `go adds no OS packages` (same check as
 java's) → smoke go → Trivy secret scan of go → push go → cosign-sign go → SBOM check
 go → verify + move go → "Check every published package is public" (`!cancelled()`:
-one anonymous GHCR pull-token request per image in its `PUBLISHED_IMAGES` env, which
-mirrors the Makefile's; each must answer HTTP 200, else `::error::` tells the owner
-to make the package public) → disk usage. Login, push, sign, SBOM check, verify,
+one anonymous GHCR pull-token request per image of the Makefile's `PUBLISHED_IMAGES`,
+read at run time (exactly one line, `[a-z0-9-]+` words, else it fails); each must
+answer HTTP 200; measured: 401 = private (`::error::` says to change visibility),
+403 = not found (never pushed), any other code fails with that code) → disk usage. Login, push, sign, SBOM check, verify,
 move and public-check steps run only when `inputs.publish` AND
 `github.repository == 'AndriyKalashnykov/docker-ubuntu'`: the workflow is public and
 callable from any repo. SBOMs: BuildKit writes an SPDX SBOM into each published image

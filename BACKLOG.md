@@ -57,13 +57,29 @@ a change must follow. Remove an item in the change that completes it.
   shown that the job token may create `docker-ubuntu-go`. Verify: the first main
   publish run after go was added. Done when "Publish go (sha-<7>)" pushed. If
   `publish-image.sh` reads `denied`/`unauthorized` for the absent package and
-  stops, the owner creates the package once (`make push-go ALLOW_LOCAL_PUSH=1`),
-  gives this repository write access under the package's "Manage Actions access",
-  and reruns the job.
+  stops, the owner creates the package with a throwaway NON-floating tag (not
+  `make push-go`: it pushes an unsigned, CI-unlabelled `26.04`):
+  `make build-go && make login && ./scripts/check-public-image.sh --secrets
+  ghcr.io/andriykalashnykov/docker-ubuntu-go:26.04 && docker tag
+  ghcr.io/andriykalashnykov/docker-ubuntu-go:26.04
+  ghcr.io/andriykalashnykov/docker-ubuntu-go:bootstrap && docker push
+  ghcr.io/andriykalashnykov/docker-ubuntu-go:bootstrap`. Then, on the package's
+  page > Package settings: under "Manage Actions access", "Add repository" this
+  repository with the role "Write"; under "Danger Zone", "Change visibility" to
+  Public (irreversible; done before the rerun so the public check passes); rerun
+  the failed publish job (it pushes `sha-<7>`, signs it, and moves `26.04` and
+  `latest` to the signed digest); then delete the package version tagged
+  `bootstrap` (the package's versions list, or the REST call
+  `DELETE /user/packages/container/docker-ubuntu-go/versions/<id>` with a token
+  that has `delete:packages`). UI names from docs.github.com "Configuring a
+  package's access control and visibility", read 2026-12-17.
   (e) The visibility of a package the job token created: the "Check every
   published package is public" step turns main red while `docker-ubuntu-go` is
-  private, until the owner makes it public (its `::error::` says where). Done
-  when that step is green on a main run with go published.
+  private, until the owner makes it public. Its anonymous pull-token request
+  answers 403 for a missing (never pushed) package, 401 for a private one and
+  200 for a public one (measured against GHCR), and its `::error::` names the
+  case (401: private, change visibility; 403: not found, read the earlier
+  steps). Done when that step is green on a main run with go published.
   (f) go's push time at about 8 GB: each push attempt has 300 s
   (`scripts/docker-push-retry.sh`), and the build job's 145 min includes an
   unmeasured 10 min allowance for go's push, sign, verify and tag move. Done when
@@ -97,16 +113,18 @@ a change must follow. Remove an item in the change that completes it.
   `NET=pasta` (it already runs a container, so a broken network fails it).
 
 - **`PUBLISHED_IMAGES` is mirrored in CI with no alignment gate** — the set of
-  published images (base, java, dotnet, go) lives in three homes: the Makefile's
-  `PUBLISHED_IMAGES` (drives `build-push-all`, the `check-local-push` message and
-  the run-* failed-pull "use the upstream images" hint), the per-image
-  "Publish <img> (sha-<7>)" steps of `.github/workflows/build-images.yml`, and the
-  `PUBLISHED_IMAGES` env of its "Check every published package is public" step.
-  Publishing a fifth image in CI without editing the other two leaves the hint,
-  `build-push-all` or the public check wrong, silently. Fix: a check (e.g. in
-  `check-image-wiring`) that the images the publish steps push, the public check's
-  list and the Makefile's `PUBLISHED_IMAGES` are equal, RED-proven by a fixture
-  that drops one.
+  published images (base, java, dotnet, go) lives in two homes: the Makefile's
+  `PUBLISHED_IMAGES` (drives `build-push-all`, the `check-local-push` message,
+  the run-* failed-pull "use the upstream images" hint, and the image list of
+  build-images.yml's "Check every published package is public" step, which reads
+  it from the Makefile at run time and fails unless it finds exactly one such
+  line of `[a-z0-9-]+` words) and the hand-written per-image "Publish <img>
+  (sha-<7>)" steps of `.github/workflows/build-images.yml`. Publishing a fifth
+  image in CI without adding it to the Makefile leaves the hint, `build-push-all`
+  and the public check without it, silently (the reverse, a Makefile name with
+  no publish step, turns the public check red with "not found"). Fix: a check
+  (e.g. in `check-image-wiring`) that the images the publish steps push equal the
+  Makefile's `PUBLISHED_IMAGES`, RED-proven by a fixture that drops one.
 
 - **`run-*` with a remote Docker daemon mounts the wrong host's paths** — every
   `-v` source `run-*` passes (the `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` sockets,

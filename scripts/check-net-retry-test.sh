@@ -501,6 +501,94 @@ sq-tool|'$DK' $PS y
 backslash-tool|\\$DK $PS y
 STRICT
 
+# --- round 5 Q1: a helper inside $( ), backticks or ( ) runs only what is inside -
+net1 q1-subst-assign none "TOKEN=\"\$(scripts/retry.sh -- gh auth token)\" $DK login ghcr.io"
+expect wf-helper-in-subst-does-not-cover-after 1 "$BS" --workflows "$TMP/q1-subst-assign" --makefile "$GOODMK"
+net1 q1-subst-first none "\$(scripts/retry.sh true) $DK $PS img:t"
+expect wf-helper-subst-then-push 1 "$BS" --workflows "$TMP/q1-subst-first" --makefile "$GOODMK"
+net1 q1-bt-first none "\`scripts/retry.sh true\` $DK $PS img:t"
+expect wf-helper-backtick-then-push 1 "$BS" --workflows "$TMP/q1-bt-first" --makefile "$GOODMK"
+net1 q1-inside none "d=\"\$(scripts/retry.sh -- $DK $PS img:t)\" && echo \"\$d\""
+expect wf-helper-subst-covers-inside 0 '0 bare network command(s)' --workflows "$TMP/q1-inside" --makefile "$GOODMK"
+sc q1a a.sh "TOKEN=\"\$(scripts/retry.sh -- gh auth token)\" $DK login ghcr.io"
+expect sc-helper-in-subst-does-not-cover-after 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q1a"
+sc q1b a.sh "\$(scripts/retry.sh true) $DK $PS img:t"
+expect sc-helper-subst-then-push 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q1b"
+
+# --- round 5 Q2/Q6: one-line quoted run: scalars ----------------------------------
+# A literal backslash-t, which YAML decodes into a TAB.
+wf q2-dq-esc "$(head_)
+      - name: s
+        $NM none
+        run: \"echo hi;\\t$DK $PS img:t\""
+expect run-dq-backslash-refused 1 'a double-quoted run: scalar with a backslash escape' --workflows "$TMP/q2-dq-esc" --makefile "$GOODMK"
+wf q6-dq-comment "$(head_)
+      - name: s
+        $NM none
+        run: \"echo hi\" # a comment"
+expect run-dq-trailing-comment-ok 0 'PASS' --workflows "$TMP/q6-dq-comment" --makefile "$GOODMK"
+wf q6-dq-junk "$(head_)
+      - name: s
+        $NM none
+        run: \"echo hi\" junk"
+expect run-dq-trailing-text-refused 1 "text after a quoted run: scalar's closing quote" --workflows "$TMP/q6-dq-junk" --makefile "$GOODMK"
+wf q2-sq-decoded "$(head_)
+      - name: s
+        $NM none
+        run: 'echo ''a'' ; $DK $PS img:t' # c"
+expect run-sq-decoded-scanned 1 "$BS" --workflows "$TMP/q2-sq-decoded" --makefile "$GOODMK"
+net1 q6-brace retry-helper "{ scripts/retry.sh $DK $PS img:t; }"
+expect wf-helper-after-brace 0 '0 bare network command(s)' --workflows "$TMP/q6-brace" --makefile "$GOODMK"
+
+# --- round 5 Q4: $'...' (ANSI-C quoting: a backslash escapes the next character) -
+net1 q4-ansi none ": \$'\\' (scripts/retry.sh' ; $DK $PS img:t"
+expect wf-ansi-c-quote-modelled 1 "$BS" --workflows "$TMP/q4-ansi" --makefile "$GOODMK"
+sc q4 a.sh ": \$'\\' (scripts/retry.sh' ; $DK $PS img:t"
+expect sc-ansi-c-quote-modelled 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q4"
+
+# --- round 5 Q5: a heredoc body is data (its quotes do not desync the scan) -------
+# The workflow scan flags a tool word anywhere, so the desync shows on the pipe
+# check: with the body's apostrophe opening a quote, the pipe into the helper
+# below was inside "a string".
+net1 q5-heredoc none "cat <<EOF
+it's data
+EOF
+printf x | scripts/retry.sh -- cat"
+expect wf-heredoc-apostrophe-then-pipe 1 'a pipe feeds a helper' --workflows "$TMP/q5-heredoc" --makefile "$GOODMK"
+sc q5 a.sh "cat <<-EOF >f
+	it's data
+	EOF
+$DK $PS img:t"
+expect sc-heredoc-apostrophe-then-push 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q5"
+sc q5data a.sh "cat <<'EOF'
+$DK $PS img:t
+EOF"
+expect sc-heredoc-data-body-not-scanned 0 'bare 0' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q5data"
+sc q5shell a.sh "bash -s <<'EOS'
+$DK $PS img:t
+EOS"
+expect sc-heredoc-fed-to-shell-scanned 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q5shell"
+sc q5noterm a.sh "cat <<EOF
+$DK $PS img:t"
+expect sc-heredoc-unterminated-scanned 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q5noterm"
+# The gate's own Python heredoc: a pull after it is still seen.
+mkdir -p "$TMP/sc-self"; cp "$ROOT/scripts/check-net-retry.sh" "$TMP/sc-self/"
+printf '%s\n' "$DK pull x" >>"$TMP/sc-self/check-net-retry.sh"
+expect sc-after-own-heredoc-scanned 1 "check-net-retry.sh: '$DK push/pull/login' at a command position" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-self"
+
+# --- round 5 Q7: nohup and stdbuf are command prefixes in the strict model --------
+i=0
+while IFS='|' read -r label cmd; do
+  i=$((i + 1))
+  sc "q7-$i" a.sh "$cmd"
+  expect "sc-prefix-$label" 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q7-$i"
+done <<PREFIX
+nohup|nohup $DK $PS y
+stdbuf-attached|stdbuf -oL $DK $PS y
+stdbuf-separate|stdbuf -o L -e 0 $DK $PS y
+stdbuf-long|stdbuf --output=L $DK $PS y
+PREFIX
+
 # --- S9: relative arguments are the CALLER's paths ---------------------------------
 mkdir -p "$TMP/rel/wf"; cp "$TMP/good/ci.yml" "$TMP/rel/wf/ci.yml"; cp "$GOODMK" "$TMP/rel/g.mk"; cp -r "$TMP/sc-helper" "$TMP/rel/sc"
 n=$((n + 1)); rc=0; out="$(cd "$TMP/rel" && "$CHECK" --workflows wf --makefile g.mk --scripts sc 2>&1)" || rc=$?

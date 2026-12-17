@@ -5,11 +5,14 @@
 # then, AFTER the digest it printed is signed, the floating tags:
 #   scripts/publish-image.sh --tags-only <repo> <key-tag> <tag>...
 #   e.g. scripts/publish-image.sh --tags-only ghcr.io/o/docker-ubuntu-base sha-3788273 26.04 latest
-#   <key-tag> must already be published (else exit 1, nothing tagged) and carry
-#   this commit's revision label; the floating tags then move to its digest
-#   (below) and that digest is printed. build-images.yml pushes, signs, and only
-#   then runs this, and checks the printed digest is the one it signed: a
-#   floating tag never names an unsigned digest, even when a later step fails.
+#   <key-tag> must already be published (else exit 1, nothing tagged), sit at
+#   PUBLISH_EXPECT_DIGEST (the digest the caller signed; else exit 1 BEFORE any
+#   tag is written) and carry this commit's revision label; the floating tags
+#   then move to <repo>@PUBLISH_EXPECT_DIGEST (below) and that digest is printed.
+#   build-images.yml pushes, signs, and only then runs this with the signed
+#   digest, so IN CI a floating tag never names an unsigned digest, even when a
+#   later step fails. Outside CI it can: a local `make push-base|java|dotnet`
+#   (ALLOW_LOCAL_PUSH=1) pushes an unsigned `26.04` directly, without this script.
 #   (One script, two calls, rather than signing inside this script: cosign stays
 #   in its own retried workflow step, and a failed sign stops the job before any
 #   floating tag moves.)
@@ -27,6 +30,11 @@
 #   PUBLISH_REF       the ref this run publishes for (default $GITHUB_REF, e.g.
 #                     refs/heads/main, refs/tags/v1.2.3). Required when <tag>s
 #                     beyond <key-tag> are given (the floating tags, below).
+#   PUBLISH_EXPECT_DIGEST  --tags-only only, and required there (exit 2 when
+#                     unset or not sha256:<64 hex>): the digest the caller signed.
+#                     An environment input like the others, not an argument: the
+#                     floating tags are a variadic tail, and a required input
+#                     cannot be forgotten by a caller that already sets PUBLISH_*.
 #   PUBLISH_REPO      owner/name of the GitHub repository (default
 #                     $GITHUB_REPOSITORY), for the ancestry question below.
 #                     Required when floating tags may move. `gh` reads its token
@@ -126,8 +134,8 @@
 # Exit: 0 published (or already published; --reuse-local: reused or nothing to
 # reuse); 1 failure (any registry answer other than "not found", retries exhausted,
 # a timeout: never read as "absent"; a revision label mismatch; an image config
-# with no config object; --tags-only with the key tag absent); 2 usage or a bad
-# tunable.
+# with no config object; --tags-only with the key tag absent or at a digest other
+# than PUBLISH_EXPECT_DIGEST); 2 usage or a bad tunable.
 set -euo pipefail
 
 me="publish-image"
@@ -140,6 +148,8 @@ elif [ "${1:-}" = --tags-only ]; then
   [ "$#" -ge 3 ] || { echo "usage: $0 --tags-only <repo> <key-tag> <tag>..." >&2; exit 2; }
   # no local image is read in this mode: the key tag stands in for <local-tag>
   set -- "$1" "$2" "$2" "${@:3}"
+  expect="${PUBLISH_EXPECT_DIGEST:-}"
+  [[ $expect =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "$me: --tags-only needs PUBLISH_EXPECT_DIGEST=sha256:<64 hex> (the digest the caller signed), got '$expect'" >&2; exit 2; }
 fi
 [ "$#" -ge 3 ] || { echo "usage: $0 [--reuse-local] <repo> <local-tag> <key-tag> [<tag>...] | --tags-only <repo> <key-tag> <tag>..." >&2; exit 2; }
 repo="$1" src_tag="$2" key="$3"
@@ -325,8 +335,15 @@ if [ "$mode" = tags ]; then
     echo "ERROR: $me: $repo:$key is not in the registry: --tags-only moves floating tags to a pushed (and signed) $key only; nothing tagged" >&2
     exit 1
   fi
+  # Checked BEFORE any tag is written: the digest the caller signed, not merely
+  # whatever $key names now.
+  if [ "$digest" != "$expect" ]; then
+    echo "ERROR: $me: $repo:$key is at $digest, not the signed PUBLISH_EXPECT_DIGEST $expect: nothing tagged" >&2
+    exit 1
+  fi
   check_reuse "$digest"
-  echo "$me: $repo:$key is at $digest: moving ${*:-<no floating tags>} to it" >&2
+  digest="$expect"
+  echo "$me: $repo:$key is at $digest: moving ${*:-<no floating tags>} to $repo@$digest" >&2
 elif [ -n "$digest" ]; then
   check_reuse "$digest"
   echo "$me: $repo:$key is already published at $digest (a re-run of this commit): NOT pushing this run's build; reusing that digest" >&2

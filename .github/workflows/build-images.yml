@@ -486,7 +486,9 @@ jobs:
             -- bash -c 'printf "%s" "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin'
 
       # scripts/publish-image.sh, per image, in two calls with the signature
-      # between them, so a floating tag never names an unsigned digest:
+      # between them, so IN CI a floating tag never names an unsigned digest (a
+      # local `make push-base|java|dotnet` with ALLOW_LOCAL_PUSH=1 pushes an
+      # unsigned 26.04 directly, outside this workflow):
       # 1. Publish (this step): if sha-<7> (this commit's tag, uploaded once per
       #    commit) is already in GHCR, this is a re-run: nothing is pushed, and that
       #    published digest is reused, but only if its
@@ -504,9 +506,13 @@ jobs:
       #    GH_TOKEN, asked only after GitHub has confirmed this run's own commit). A
       #    re-run of an older commit, a diverged history or an unknown commit keeps
       #    them and warns; a commit that a docs-only push overtook still moves
-      #    them. The step requires the digest it moved them to to equal the signed
-      #    *_DIGEST. A failed sign, SBOM check or move stops the job before (or
-      #    while) the floating tags move: they stay on the previous signed digest.
+      #    them. The step hands the signed *_DIGEST to publish-image.sh as
+      #    PUBLISH_EXPECT_DIGEST, which exits 1 before writing any tag when sha-<7>
+      #    is at another digest, and points the tags at <repo>@*_DIGEST; the step
+      #    still checks the printed digest. A failed sign, SBOM check or move stops
+      #    the job before (or while) the floating tags move: they stay on the
+      #    previous signed digest. A failed base move skips every later step but
+      #    the `if: always()` ones (java's move, dotnet, go); a rerun completes them.
       #    Why a separate call and not cosign inside publish-image.sh: signing stays
       #    one retried step of its own, and step order alone guarantees the order.
       # Budget of this step (read R = 95 s with the job env above; push P = 3 x
@@ -595,7 +601,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          d="$(scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          d="$(PUBLISH_EXPECT_DIGEST="${BASE_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
           [ "$d" = "${BASE_DIGEST:?}" ] || { echo "::error::base floating tags went to '${d}', not the signed ${BASE_DIGEST}"; exit 1; }
 
       - name: Move java 26.04 + latest to the signed digest (forward only)
@@ -606,7 +612,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          d="$(scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          d="$(PUBLISH_EXPECT_DIGEST="${JAVA_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
           [ "$d" = "${JAVA_DIGEST:?}" ] || { echo "::error::java floating tags went to '${d}', not the signed ${JAVA_DIGEST}"; exit 1; }
 
       # dotnet: built, smoke-tested, scanned, pushed, signed and SBOM'd exactly like
@@ -735,7 +741,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          d="$(scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          d="$(PUBLISH_EXPECT_DIGEST="${DOTNET_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
           [ "$d" = "${DOTNET_DIGEST:?}" ] || { echo "::error::dotnet floating tags went to '${d}', not the signed ${DOTNET_DIGEST}"; exit 1; }
 
       # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java

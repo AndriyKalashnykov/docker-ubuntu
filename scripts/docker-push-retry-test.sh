@@ -160,7 +160,7 @@ run_case() {
   so="$(env -u DOCKER_PUSH_ATTEMPTS -u DOCKER_PUSH_WAITS -u DOCKER_PUSH_ATTEMPT_TIMEOUT -u RETRY_ATTEMPTS \
         -u RETRY_WAITS -u RETRY_ATTEMPT_TIMEOUT -u RETRY_KILL_GRACE -u GITHUB_ACTIONS -u GITHUB_SHA -u GITHUB_REF -u GITHUB_REPOSITORY \
         -u REGISTRY_READ_ATTEMPTS -u REGISTRY_READ_WAITS -u REGISTRY_READ_ATTEMPT_TIMEOUT -u REGISTRY_READ_KILL_GRACE \
-        -u REGISTRY_READBACK_ATTEMPTS -u REGISTRY_READBACK_WAIT \
+        -u REGISTRY_READBACK_ATTEMPTS -u REGISTRY_READBACK_WAIT -u PUBLISH_EXPECT_DIGEST \
         PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" REMOTE="$TMP/remote" DIG_A="$DIG_A" REV="$REV" \
         PUBLISH_REVISION="$REV" PUBLISH_REF=refs/heads/main PUBLISH_REPO=o/r "${envs[@]}" "$@" 2>"$TMP/err")" || rc=$?
   calls=$(grep -cE -- "$cre" "$TMP/log" || true)
@@ -329,17 +329,25 @@ remote_is latest "$DIG_B"
 run_case pub-reuse-config-garbled-fails 1 ''    'has no config object' '^docker (push|buildx imagetools create)' 0 \
   "sha-1234567=$DIG_B" REMOTE_CONFIG=garbled -- "$PUB" "$R" 26.04 sha-1234567
 # --- round 4 D3: --tags-only moves floating tags to the published (signed) key only
-run_case tags-only-moves             0 "$DIG_B" 'moving 26.04 latest to it' '^docker (push|tag)' 0 \
-  "sha-1234567=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+run_case tags-only-moves             0 "$DIG_B" 'moving 26.04 latest to ' '^docker (push|tag)' 0 \
+  "sha-1234567=$DIG_B" "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is 26.04 "$DIG_B"; remote_is latest "$DIG_B"
 run_case tags-only-key-absent-fails  1 ''       'is not in the registry: --tags-only moves floating tags' '^docker (push|tag|buildx imagetools create)' 0 - \
-  -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+  "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is latest '<absent>'
 run_case tags-only-revision-mismatch 1 ''       'refusing to reuse' '^docker buildx imagetools create' 0 \
-  "sha-1234567=$DIG_B" "REMOTE_REVISION=$OTHER" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+  "sha-1234567=$DIG_B" "REMOTE_REVISION=$OTHER" "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case tags-only-keeps-backwards   0 "$DIG_B" 'NOT moving latest' '^docker buildx imagetools create' 0 \
   "sha-1234567=$DIG_B,26.04=$DIG_A,latest=$DIG_A" "REMOTE_REVISIONS=$DIG_A=$OTHER,$DIG_B=$REV" GH_STATUS=behind \
-  -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+  "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+# round 5 P1: the key must sit at the digest the caller signed, checked before any create
+run_case tags-only-key-not-signed-fails 1 ''    'is at sha256:b+, not the signed PUBLISH_EXPECT_DIGEST' '^docker buildx imagetools create' 0 \
+  "sha-1234567=$DIG_B" "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+remote_is 26.04 '<absent>'; remote_is latest '<absent>'
+run_case tags-only-expect-unset      2 ''       'needs PUBLISH_EXPECT_DIGEST' '^(docker|gh)' 0 \
+  "sha-1234567=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+run_case tags-only-expect-malformed  2 ''       'needs PUBLISH_EXPECT_DIGEST' '^(docker|gh)' 0 \
+  "sha-1234567=$DIG_B" PUBLISH_EXPECT_DIGEST=sha256:abc -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case tags-only-usage             2 ''       'usage: .*--tags-only'   '^docker' 0 - -- "$PUB" --tags-only "$R" sha-1234567
 run_case push-call-moves-no-tag      0 "$DIG_A" 'pushing it' '^(docker buildx imagetools create|gh )' 0 - -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-compare-transient       0 "$DIG_A" 'gh api compare .*attempts=2' '^docker buildx imagetools create' 2 \

@@ -27,7 +27,12 @@
 #       plain or quoted scalar, or a plain scalar continued on deeper-indented
 #       lines (folded with spaces, as YAML does); `run :` (a space before the colon)
 #       is the same key. A QUOTED scalar continued over several lines is refused:
-#       its escapes and folding are not modelled, so it could hide a command.
+#       its escapes and folding are not modelled, so it could hide a command; so
+#       is a one-line double-quoted scalar holding a backslash (YAML decodes \t to
+#       a TAB), and text after a closing quote other than ` # comment`. A
+#       single-quoted one is decoded ('' is a quote). A block scalar is
+#       de-indented as YAML does; a folded one (run: >) is scanned line by line,
+#       not folded into one line, which errs toward flagging.
 #   (b) a `retry-helper` step must call one of HELPERS (scripts/retry.sh,
 #       docker-push-retry.sh, docker-pull-retry.sh, install-tool.sh,
 #       publish-image.sh) at a command position of its run: script (HELPER
@@ -48,7 +53,9 @@
 #       command (split at
 #       unquoted ; & | and newlines, not at parens; a quoted `bash -c '...'` stays one command,
 #       so `scripts/retry.sh -- bash -c '... | docker login ...'` is through the
-#       helper, and so is anything else inside that quoted string). The list:
+#       helper, and so is anything else inside that quoted string; a helper
+#       started inside $( ), backticks or ( ) runs only what is inside them, so
+#       `T="$(scripts/retry.sh -- x)" docker login` is bare). The list:
 #       docker [image] push|pull|login, docker buildx imagetools, cosign sign*|
 #       verify*, crane, oras, skopeo, helm push|pull, wget, and curl without
 #       `--retry N` (N >= 1; a non-literal value such as "$VAR" is accepted, it
@@ -70,7 +77,8 @@
 #   only real network call in one, apt-retry-test.sh's image pull, goes through
 #   scripts/docker-pull-retry.sh and is local-only): the backstop list at a STRICT
 #   command position (segment start after assignments, if/then/!/sudo/command/
-#   exec/env/timeout/xargs/nice/time, or right after `$(`, a backtick, `(`, `{`, or
+#   exec/env/timeout/xargs/nice/nohup/stdbuf [-i|-o|-e MODE]/time, or right after
+#   `$(`, a backtick, `(`, `{`, or
 #   a case arm's `) `; never inside a quoted string, except a `$(...)` or backtick
 #   within double quotes),
 #   not merely after a non-word character, since scripts quote the tool words in
@@ -81,10 +89,16 @@
 #   xargs docker, /usr/bin/docker, "docker", 'docker', \docker, and a variable named after the tool
 #   ($DOCKER, ${DOCKER}, $(DOCKER), any case) are all seen; global options with or
 #   without a value may sit between the tool and its verb (docker --context x push).
+# QUOTING (every scan): '...', "...", $'...' (a backslash escapes the next
+#   character) and heredoc bodies: a body (<<WORD, <<-WORD) is data, dropped up to
+#   its terminator line, unless a shell word (sh, bash, ...) is in its command or
+#   the rest of its line (`bash -s <<EOF`, `cat <<EOF | sh`: scanned as code) or
+#   no line terminates it (scanned as code).
 # HELPER POSITION (b, d, e, g): a helper counts only at a command position: the
 #   start of its command (after assignments and the prefixes above) or right after
-#   `$(`, a backtick or `(`, and only where that is shell code: unquoted, or
-#   inside a `$(...)`/backtick within double quotes (code_mask). So
+#   `$(`, a backtick, `(` or `{ `, and only where that is shell code: unquoted, or
+#   inside a `$(...)`/backtick within double quotes (code_mask). Started after
+#   `$(`, a backtick or `(`, it covers only what is inside them. So
 #   `H=scripts/retry.sh docker push x` (an assignment), `docker push x
 #   scripts/retry.sh` (an argument) and `echo "failed (scripts/retry.sh exit $?)"`
 #   (a string) are bare.
@@ -96,7 +110,9 @@
 # function, `eval`, or a word split by quotes (do'ck'er); one that a helper call
 # earlier in the same quoted `bash -c` string "covers"; network calls inside an
 # action's own code; in scripts, a tool inside a quoted `bash -c '...'` string, a
-# heredoc fed to a shell, or a tool not on the backstop list (git, gh, ...); the
+# heredoc body fed to a program that runs it as code without a shell word in
+# sight (`python3 - <<EOF` holding os.system, `docker run IMG <<EOF`), or a tool
+# not on the backstop list (git, gh, ...); the
 # *-test.sh harnesses (g); scripts outside scripts/ (base/scripts runs in the
 # image, not in CI); the make targets a step runs beyond the Makefile scan (e)
 # (the step's marker carries that claim, e.g. the lint steps' `internal-retry`); Dockerfiles
@@ -155,10 +171,14 @@ SCRIPT_EXEMPT = {"retry", "docker-push-retry", "docker-pull-retry"}
 HELPER_PATH = r"(?P<hp>(?:\./)?scripts/(?:" + "|".join(map(re.escape, HELPERS)) + r")\.sh(?![A-Za-z0-9_.-]))"
 # Words that may precede a command word: assignments, keywords, wrappers.
 WRAP = (r"\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s\"';&|]*)|!|if|then|else|elif|do|while|until"
-        r"|sudo(?:\s+-\S+)*|exec|nice|time|command(?!\s+-[vV])|env(?:\s+-\S+)*|timeout(?:\s+-\S+)*\s+\S+|xargs(?:\s+-\S+)*)\s+)*")
+        r"|sudo(?:\s+-\S+)*|exec|nice|nohup|time|command(?!\s+-[vV])|env(?:\s+-\S+)*|timeout(?:\s+-\S+)*\s+\S+|xargs(?:\s+-\S+)*"
+        r"|stdbuf(?:\s+(?:-[ioe]\s*[^\s;&|]+|--(?:input|output|error)=[^\s;&|]+))*)\s+)*")
 # A helper at a command position: the start of its command, or right after $( ` (
-# -- and only where that is shell code (helper_at): never inside a quoted string.
-HELPER_POS = re.compile(r"(?:^|\$\(|`|\()" + WRAP + HELPER_PATH)
+# or `{ ` -- and only where that is shell code (helper_at): never inside a quoted
+# string. The anchor (group a) decides what the helper runs (helpers_at): from `$(`,
+# a backtick or `(`, only what sits inside that substitution or subshell; from the
+# start of the command or `{ `, the rest of the command.
+HELPER_POS = re.compile(r"(?P<a>^|\$\(|`|\(|\{\s)" + WRAP + HELPER_PATH)
 # A command position inside a segment, for the STRICT script model (g): after $(
 # ` ( {, or a case arm's `) ` -- again only where that is shell code.
 CMD_START = re.compile(r"\$\(|`|(?<![$\w])\(|\{\s|\)\s")
@@ -198,15 +218,44 @@ def curl_retries(seg):
     return not v.isdigit() or int(v) >= 1
 LEAD = re.compile(r"^\s*(?:(?:!|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)|if|then|else|elif|do|while|until|time|[@+-])\s+)*")
 
+HEREDOC_OP = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
+SHELL_WORD = re.compile(r"(?<![A-Za-z0-9_.-])(?:[^\s;&|()'\"]*/)?(?:ba|z|da|k)?sh(?![A-Za-z0-9_.-])")
+
+def heredoc_body_end(text, start, word, dash):
+    """Index just past the terminator line of a heredoc body starting at START, or
+    None when no line is the terminator (then the body is NOT stripped)."""
+    pos = start
+    while pos <= len(text):
+        nl = text.find("\n", pos)
+        line = text[pos:] if nl < 0 else text[pos:nl]
+        if (line.lstrip("\t") if dash else line) == word:
+            return len(text) if nl < 0 else nl
+        if nl < 0:
+            return None
+        pos = nl + 1
+    return None
+
 def segments(text, seps=False):
     """Shell commands of TEXT: split at unquoted ; & | and newlines, unquoted
-    comments dropped; quoted text stays inside its command. With seps, a list of
-    (separator before it, command): '|' and '|&' mark a pipe INTO the command."""
-    out, cur, q, i, sep, sepl = [], [], None, 0, "", []
+    comments dropped; quoted text ('...', "...", $'...' with its backslash
+    escapes) stays inside its command. A heredoc body (<<WORD, <<-WORD, quoted
+    or not) is dropped up to its terminator line (`WORD`, or tab-indented WORD
+    for <<-): it is data, and its quotes must not desync the scan. Not dropped
+    (scanned as code) when a shell word (sh, bash, ...) appears in its command or
+    in the rest of its line (`bash -s <<EOF`, `cat <<EOF | sh`), or when no line
+    terminates it. With seps, a list of (separator before it, command): '|' and
+    '|&' mark a pipe INTO the command."""
+    out, cur, q, i, sep, sepl, pend = [], [], None, 0, "", [], []
     while i < len(text):
         c = text[i]
         if q == "'":
             cur.append(c); q = None if c == "'" else q
+        elif q == "$'":
+            cur.append(c)
+            if c == "\\" and i + 1 < len(text):
+                cur.append(text[i + 1]); i += 1
+            elif c == "'":
+                q = None
         elif q == '"':
             cur.append(c)
             if c == "\\" and i + 1 < len(text):
@@ -215,13 +264,40 @@ def segments(text, seps=False):
                 q = None
         elif c == "\\" and i + 1 < len(text):
             cur.append(c); cur.append(text[i + 1]); i += 1
+        elif c == "$" and text.startswith("$'", i):
+            cur.append("$'"); q = "$'"; i += 2
+            continue
         elif c in "'\"":
             cur.append(c); q = c
         elif c == "#" and (not cur or cur[-1].isspace()):
             while i < len(text) and text[i] != "\n":
                 i += 1
             continue
+        elif c == "<" and text.startswith("<<", i) and not text.startswith("<<<", i) and not (cur and cur[-1] == "<"):
+            m = HEREDOC_OP.match(text, i)
+            if m:
+                nl = text.find("\n", m.end())
+                rest = text[m.end():] if nl < 0 else text[m.end():nl]
+                shell_fed = SHELL_WORD.search("".join(cur)) or SHELL_WORD.search(rest)
+                pend.append((m.group(2) or m.group(3) or m.group(4), m.group(1) == "-", bool(shell_fed)))
+                cur.append(m.group(0)); i = m.end()
+                continue
+            cur.append(c)
         elif c in ";&|\n":
+            skip_to = None
+            if c == "\n" and pend:
+                # Drop the pending heredoc bodies when every one is data and has a
+                # terminator; otherwise drop none (they are scanned as code).
+                j, ok = i + 1, True
+                for word, dash, shell_fed in pend:
+                    e = heredoc_body_end(text, j, word, dash)
+                    if e is None or shell_fed:
+                        ok = False
+                        break
+                    j = e + 1
+                if ok:
+                    skip_to = j - 1
+                pend = []
             out.append("".join(cur)); sepl.append(sep); cur = []
             nxt = text[i + 1] if i + 1 < len(text) else ""
             if c == "|" and nxt in "|&":
@@ -230,6 +306,9 @@ def segments(text, seps=False):
                 sep = "&&"; i += 1
             else:
                 sep = c
+            if skip_to is not None:
+                i = skip_to  # the terminator line's newline (or the end): a separator
+                continue
         else:
             cur.append(c)
         i += 1
@@ -240,11 +319,20 @@ def segments(text, seps=False):
 def code_mask(seg):
     """[bool] per character of SEG: True where it is shell code, i.e. unquoted, or
     inside a $(...) or `...` (also one nested in double quotes); False inside
-    single quotes and in the literal part of double quotes. The same quote states
-    as segments(), plus the command substitutions a double-quoted string can hold."""
+    single quotes, $'...' (ANSI-C: a backslash escapes the next character) and in
+    the literal part of double quotes. The same quote states as segments(), plus
+    the command substitutions a double-quoted string can hold."""
     st, mask, i = [["top", 0]], [], 0
     while i < len(seg):
         k, c = st[-1][0], seg[i]
+        if k == "aq":
+            if c == "\\" and i + 1 < len(seg):
+                mask += [False, False]; i += 2; continue
+            mask.append(False)
+            if c == "'":
+                st.pop()
+            i += 1
+            continue
         if k == "sq":
             mask.append(False)
             if c == "'":
@@ -267,6 +355,8 @@ def code_mask(seg):
         # code: top level, $(...) or `...`
         if c == "\\" and i + 1 < len(seg):
             mask += [True, True]; i += 2; continue
+        if seg.startswith("$'", i):
+            st.append(["aq", 0]); mask += [False, False]; i += 2; continue
         if c == "'":
             st.append(["sq", 0]); mask.append(False)
         elif c == '"':
@@ -295,11 +385,35 @@ def helper_at(seg):
     """The first helper at a command position of SEG that is shell code, or None:
     `echo "... (scripts/retry.sh exit $?)"` names a helper inside a string, which
     runs nothing."""
+    hs = helpers_at(seg)
+    return hs[0][0] if hs else None
+
+def group_close(seg, mask, a, at):
+    """The index of the character that closes the $( ` or ( opened at AT (anchor
+    A of HELPER_POS), or len(SEG): the end of what a helper started there runs.
+    Parentheses are counted only where they are shell code (MASK)."""
+    if a == "`":
+        return next((j for j in range(at + 1, len(seg)) if seg[j] == "`" and mask[j]), len(seg))
+    if a not in ("$(", "("):
+        return len(seg)  # the start of the command, or `{ `: the rest of it
+    depth = 0
+    for j in range(at + len(a) - 1, len(seg)):
+        if not mask[j] or (j > 0 and seg[j - 1] == "\\"):
+            continue
+        if seg[j] == "(":
+            depth += 1
+        elif seg[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(seg)
+
+def helpers_at(seg):
+    """[(match, close)] per helper at a command position of SEG that is shell code;
+    the helper runs what lies between its match and CLOSE (group_close)."""
     mask = code_mask(seg)
-    for m in HELPER_POS.finditer(seg):
-        if mask[m.start("hp")]:
-            return m
-    return None
+    return [(m, group_close(seg, mask, m.group("a"), m.start("a")))
+            for m in HELPER_POS.finditer(seg) if mask[m.start("hp")]]
 
 def cmd_starts(seg):
     """Command positions of SEG for the STRICT model (g): its start, and each
@@ -327,7 +441,7 @@ def bare_net(text, pats, strict=False):
         rest = seg[LEAD.match(seg).end():]
         if is_message(rest):
             continue
-        h = helper_at(seg)
+        hs = helpers_at(seg)
         if strict:
             starts = cmd_starts(seg)
             hits = []
@@ -342,7 +456,9 @@ def bare_net(text, pats, strict=False):
         for label, m in hits:
             if label == "curl" and curl_retries(seg):
                 continue
-            if h and h.start() < m.start():
+            # Run by a helper only inside what that helper runs: after it, and before
+            # the end of its own $( ), backtick or ( ) when it was started there.
+            if any(hm.start() < m.start() < hc for hm, hc in hs):
                 continue
             found.append((label, seg.strip()))
     return found
@@ -419,12 +535,38 @@ def step_keys(body):
             keys.append((m.group(2), bool(m.group(1) or m.group(3))))
     return keys
 
+def quoted_scalar(v):
+    """(value, rest, problem) of the one-line YAML quoted scalar opening V. A
+    single-quoted one is decoded ('' is a quote). A double-quoted one holding a
+    backslash is refused: YAML decodes its escapes (\\t is a TAB, \\n a newline),
+    which this gate does not model, so it could hide a command. rest is the text
+    after the closing quote; None for the value when it does not close here."""
+    q, j, out = v[0], 1, []
+    while j < len(v):
+        c = v[j]
+        if q == "'" and c == "'":
+            if v[j + 1:j + 2] == "'":
+                out.append("'"); j += 2; continue
+            return "".join(out), v[j + 1:], None
+        if q == '"' and c == "\\":
+            return None, "", "a double-quoted run: scalar with a backslash escape, which this gate does not decode: use a block scalar (run: |)"
+        if q == '"' and c == '"':
+            return "".join(out), v[j + 1:], None
+        out.append(c); j += 1
+    return None, "", None
+
 def run_script(body):
     """(script, problem) of a step body's `run:` key (block, plain or quoted
-    scalar; `run :` too): script None when there is no run: key. A plain scalar
-    continued on deeper-indented lines is folded as YAML does (lines joined by a
-    space); a QUOTED scalar continued over several lines is refused (problem set):
-    its escapes and folding are not modelled here, so it could hide a command."""
+    scalar; `run :` too): script None when there is no run: key. A block scalar
+    is de-indented by its first line's indent, as YAML does; a folded one (`>`) is
+    still scanned line by line, not folded into one line: that errs toward
+    flagging (each line is its own command, so a helper on one line covers
+    nothing on the next). A plain scalar continued on deeper-indented lines is
+    folded as YAML does (lines joined by a space); a QUOTED scalar continued over
+    several lines is refused (problem set): its escapes and folding are not
+    modelled here, so it could hide a command; so is a one-line double-quoted
+    scalar holding a backslash (quoted_scalar). A ` # comment` after the closing
+    quote is dropped; any other text after it is refused."""
     key_ind = key_indent(body[0])
     for k, l in enumerate(body):
         m = re.match(r"^(\s*)(-\s+)?run\s*:(?:\s+(.*))?$", l)
@@ -440,13 +582,23 @@ def run_script(body):
                 break
             more.append(l2)
         if re.match(r"^[|>][-+0-9]*\s*(#.*)?$", val):
-            return "\n".join(more), None
+            first = next((x for x in more if x.strip()), "")
+            cut = indent(first)
+            return "\n".join(x[min(cut, indent(x)):] for x in more), None
         v = val.strip()
         cont = [x.strip() for x in more if x.strip()]
         if v[:1] in ("'", '"'):
-            if cont or len(v) < 2 or v[-1] != v[0]:
-                return v, "a quoted run: scalar continued over several lines, which this gate does not read: use a block scalar (run: |)"
-            return v[1:-1], None
+            multi = "a quoted run: scalar continued over several lines, which this gate does not read: use a block scalar (run: |)"
+            if cont:
+                return v, multi
+            sv, rest, prob = quoted_scalar(v)
+            if prob:
+                return v, prob
+            if sv is None:
+                return v, multi
+            if rest.strip() and not re.match(r"^\s+#", rest):
+                return v, "text after a quoted run: scalar's closing quote, which this gate does not read: use a block scalar (run: |)"
+            return sv, None
         if re.match(r"^#", v):
             v = ""
         return " ".join([v] + cont).strip(), None

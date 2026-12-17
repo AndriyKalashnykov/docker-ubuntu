@@ -27,6 +27,7 @@ n=$(grep -c '^flaky' "$STUB_LOG" || true)
 echo "seen attempt ${RETRY_ATTEMPT:-?}/${RETRY_ATTEMPTS:-?}" >&2
 if [ "$n" -le "${FAIL_N:-0}" ]; then
   printf '%s' "${OUT_FAIL:-}"
+  if [ -n "${FAIL_SLEEP:-}" ]; then command -p sleep "$FAIL_SLEEP"; fi
   echo "${FAIL_ERR:-stub: failure $n}" >&2
   exit "${FAIL_RC:-1}"
 fi
@@ -129,6 +130,13 @@ case_ timeout-137-retried    0 1 '10'        'failed \(exit 137\): attempt timed
 # an early KILL (stub timeout answering at once), keep their own last line.
 case_ own-124-not-a-timeout  0 2 '10'        'attempt 1/3 failed \(exit 124\): stub: failure 1$' 'timed out' \
       RETRY_ATTEMPT_TIMEOUT=60 FAIL_N=1 FAIL_RC=124 "${C[@]}"
+# Round 5 Q3: an own 124 half a second before the limit. A whole-second clock
+# (SECONDS) calls it "timed out" whenever a second boundary falls inside the
+# attempt (about half the runs); the millisecond clock never does. Run 6 times.
+for r in 1 2 3 4 5 6; do
+  case_ "own-124-near-limit-$r" 0 2 '10'   'attempt 1/3 failed \(exit 124\): stub: failure 1$' 'timed out' \
+        RETRY_ATTEMPT_TIMEOUT=1 FAIL_N=1 FAIL_RC=124 FAIL_SLEEP=0.5 "${C[@]}"
+done
 case_ early-137-not-a-timeout 0 1 '10'       'attempt 1/3 failed \(exit 137\): stub: timed out$' 'attempt timed out' \
       RETRY_ATTEMPT_TIMEOUT=60 TIMEOUT_FAILS=1 TIMEOUT_RC=137 TIMEOUT_SLEEP=0 "${C[@]}"
 # 0 = no limit, but still under timeout(1) (`timeout 0`): it leads the attempt's

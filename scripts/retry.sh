@@ -88,9 +88,11 @@
 # has recorded its pid, is remembered and forwarded right after the fork.
 #
 # A failed attempt is reported as "attempt timed out after Ns" only when it exited
-# 124 or 137 AND ran for at least RETRY_ATTEMPT_TIMEOUT seconds (bash SECONDS); a
-# command that exits 124 itself, or is KILLed early, is reported with its own exit
-# status and last line.
+# 124 or 137 AND ran for at least RETRY_ATTEMPT_TIMEOUT seconds, measured in
+# milliseconds from bash's EPOCHREALTIME (bash >= 5.0); a command that exits 124
+# itself, or is KILLed early, is reported with its own exit status and last line.
+# Without EPOCHREALTIME (bash 4) it falls back to SECONDS, which counts whole-second
+# ticks: an own 124 less than a second before the limit can then read as a timeout.
 #
 # STDIN. The command reads this script's stdin (a background job would otherwise get
 # /dev/null), and attempt 1 consumes it: a retried attempt reads EOF. A command
@@ -158,6 +160,16 @@ trap 'rm -f "$log" "$pidf"' EXIT
 exec 4<&0
 
 gha() { [ "${GITHUB_ACTIONS:-}" = true ]; }
+# now_ms: set NOW_MS to the wall clock in milliseconds (EPOCHREALTIME, bash >= 5.0;
+# its separator follows the locale, `.` or `,`), else SECONDS x 1000. No subshell.
+now_ms() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    local t="${EPOCHREALTIME//[.,]/}"
+    NOW_MS=$((10#$t / 1000))
+  else
+    NOW_MS=$((SECONDS * 1000))
+  fi
+}
 # A workflow-command message must not carry a raw %, CR or LF.
 esc() { local s="${1//%/%25}"; s="${s//$'\r'/%0D}"; printf '%s' "${s//$'\n'/%0A}"; }
 
@@ -227,7 +239,7 @@ while :; do
   i=$((i + 1))
   echo "$name: attempt $i/$attempts" >&2
   export RETRY_ATTEMPT="$i"
-  t_start=$SECONDS
+  now_ms; t_start=$NOW_MS
   : >"$pidf"
   # Never `3>/dev/stderr`: when stderr is a file, that reopens it truncated.
   if [ -n "$out_file" ]; then attempt "$@" 3>"$out_file" <&4 &
@@ -243,7 +255,8 @@ while :; do
   fi
   last="$(awk 'NF { l = $0 } END { print l }' "$log")"
   # 124/137 is a timeout only when the attempt really ran its full limit.
-  if [ "$tmo" -gt 0 ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ $((SECONDS - t_start)) -ge "$tmo" ]; then
+  now_ms
+  if [ "$tmo" -gt 0 ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ $((NOW_MS - t_start)) -ge $((tmo * 1000)) ]; then
     last="attempt timed out after ${tmo}s${last:+ (last output: $last)}"
   fi
   if [ -n "$expect" ] && ! { [ -n "$permanent" ] && grep -qiE -- "$permanent" "$log"; } \

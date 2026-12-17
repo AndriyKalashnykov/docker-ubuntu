@@ -656,8 +656,12 @@ config with no config object fails instead of reading as "no label". Then it
 is pointed at the digest registry-side with `imagetools create` and read back
 (`REGISTRY_READBACK_ATTEMPTS` 3, `REGISTRY_READBACK_WAIT` 5 s). build-images.yml
 pushes `sha-<7>`, cosign-signs that digest, and only then runs `--tags-only`
-(which refuses an absent `sha-<7>`) and checks it printed the signed digest, so
-`26.04`/`latest` never name an unsigned digest. The old rule ("only
+with the signed digest as `PUBLISH_EXPECT_DIGEST` (required there; it refuses an
+absent `sha-<7>`, and exits 1 before writing any tag when `sha-<7>` is at another
+digest), then checks it printed the signed digest, so in CI `26.04`/`latest` never
+name an unsigned digest. A local `make push-*` with `ALLOW_LOCAL_PUSH=1` writes an
+unsigned `26.04` directly. A failed base move skips the later steps; a rerun
+completes them. The old rule ("only
 while this commit is the remote head of the ref") moved tags backwards for an older
 commit's re-run and left `latest` stale when a docs-only commit landed mid-publish. Only a registry answer ending in `: not found` or
 holding `manifest unknown` is "absent"; any other failure stops. Registry reads use
@@ -685,7 +689,10 @@ fails), a helper call at a command position of every `retry-helper` step's run:
 script (not in an assignment, not as an argument, not inside a quoted string
 unless in a `$(…)` within double quotes; the run: script read from a block, a
 plain scalar folded over its continuation lines, or `run :`; a multi-line quoted
-scalar is refused), no pipe into a helper, the Trivy install (`install-tool.sh … trivy`) before every
+scalar, a one-line double-quoted one holding a backslash, and text after a closing
+quote other than ` # comment` are refused; a helper inside `$(…)`, backticks or
+`( )` covers only what is inside them; `$'…'` and data heredoc bodies are modelled
+as quoting), no pipe into a helper, the Trivy install (`install-tool.sh … trivy`) before every
 trivy-action (a trivy-action with no `scanners:` counts as a vuln scan), and refuses
 a `steps` key it cannot parse (quoted, anchored, flow) or a `runs-on:` file with zero
 parsed steps. Its BACKSTOP (the marker is the control): over every `run:` script and
@@ -699,7 +706,7 @@ scanned; in the Makefile `docker push|pull` (the `define run-image` pull of an
 absent image is exempt by name: interactive, local-only); in every `scripts/*.sh`
 except `retry.sh`, `docker-push-retry.sh`, `docker-pull-retry.sh` (they run the
 tool themselves) and the `*-test.sh` harnesses, the same list at a strict command
-position (also a case arm's `) `, `"docker"`, `'docker'`, `\docker`; never inside a
+position (also a case arm's `) `, `nohup`/`stdbuf`, `"docker"`, `'docker'`, `\docker`; never inside a
 quoted string) (it prints scripts scanned N of M). Relative `--workflows`/`--makefile`/
 `--scripts` are the caller's paths. Its header lists what it cannot see (whether a
 declaration is true, a tool not on the list, `run: make X` beyond the Makefile

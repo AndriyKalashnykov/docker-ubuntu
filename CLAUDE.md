@@ -28,10 +28,10 @@ make build-java       # Build Java dev image (FROM base)
 make build-go         # Build Go dev image  (FROM base)
 make build-dotnet     # Build .NET dev image (FROM base) — supported SDK lines, default = newest
 make check-dotnet-support [MODE=--pr]  # fail when pinned .NET majors differ from Microsoft's supported set (--pr: new GA line only warns)
-make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token; container opt-ins on every run-*: DOCKER_SOCKET=1 / PODMAN_SOCKET=1 / DOCKER_NESTED=1 / PODMAN_NESTED=1 (see "Containers inside run-*" below); `WORKSPACE=/abs/dir` (command line only) bind-mounts that project at the SAME path with `-w` there (see the "Identity and credentials" table); run-go mounts nothing else, sets no `--name`, and gets NO docker socket unless DOCKER_SOCKET=1; every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image); an image is ABSENT only when `docker image ls -q -- <ref>` exits 0 and prints nothing (a failed ls, e.g. the daemon down, is refused without a pull; an inspect failure is never read as absent: podman-docker fails `{{println .Id}}` with rc 125 on a present image, so the format uses `.ID`); an absent image is pulled once (`docker pull -- <ref>`, docker's output and error on stderr, before the secret dir exists), then inspected once and its RepoDigest printed; a present image is never re-pulled (`docker pull <ref>` updates it), and a present image whose inspect fails or answers a non-id is refused without a pull; a failed pull names `make build-<img>` and is cause-neutral (no "not published" guess); the upstream-namespace hint is offered only for `PUBLISHED_IMAGES` (go is not); every refusal that needs nothing from the image (opt-in values/pairs, DOCKERD_WAIT_SECONDS, sockets/context/docker info/XDG_RUNTIME_DIR) runs before the inspect; smoke-image never pulls (it tests the local build)
+make run-base|run-java|run-go|run-dotnet   # docker run -it --rm <img> bash with your identity applied; TRUST_CONTAINER=1 also forwards host agents/keys/gh token; container opt-ins on every run-*: DOCKER_SOCKET=1 / PODMAN_SOCKET=1 / DOCKER_NESTED=1 / PODMAN_NESTED=1 (see "Containers inside run-*" below); `WORKSPACE=/abs/dir` (command line only) bind-mounts that project at the SAME path with `-w` there (see the "Identity and credentials" table); run-go mounts nothing else, sets no `--name`, and gets NO docker socket unless DOCKER_SOCKET=1; every run-* mounts the private --tmpfs /run/docker-ubuntu (uid/gid from the image); an image is ABSENT only when `docker image ls -q -- <ref>` exits 0 and prints nothing (a failed ls, e.g. the daemon down, is refused without a pull; an inspect failure is never read as absent: podman-docker fails `{{println .Id}}` with rc 125 on a present image, so the format uses `.ID`); an absent image is pulled once (`docker pull -- <ref>`, docker's output and error on stderr, before the secret dir exists), then inspected once and its RepoDigest printed; a present image is never re-pulled (`docker pull <ref>` updates it), and a present image whose inspect fails or answers a non-id is refused without a pull; a failed pull names `make build-<img>` and is cause-neutral (no "not published" guess); the upstream-namespace hint is offered only for `PUBLISHED_IMAGES` (all four); every refusal that needs nothing from the image (opt-in values/pairs, DOCKERD_WAIT_SECONDS, sockets/context/docker info/XDG_RUNTIME_DIR) runs before the inspect; smoke-image never pulls (it tests the local build)
 make delete-base|delete-java|delete-go|delete-dotnet
 make build-all        # build-base + build-go + build-java + build-dotnet
-make build-push-all   # Build inline caches + images, push base + java + dotnet (CI publishes; locally needs ALLOW_LOCAL_PUSH=1)
+make build-push-all   # Build inline caches + images, push base + java + dotnet + go (CI publishes; locally needs ALLOW_LOCAL_PUSH=1)
 make cleanup          # HOST-WIDE: this repo's images, then EVERY <none> image, exited container, non-default bridge network and dangling volume on the host + builder prune -af
 ```
 
@@ -170,14 +170,19 @@ most three levels below a home, e.g. `~/.config/go/env` — minus toolchain/cach
 and the shipped `scripts/`; plus `/etc/environment`, `/etc/gitconfig`; it prints how
 many files it scanned in all, in `/root` + `/home` and in `/etc`, and fails when the
 homes contribute fewer than `CONTENT_HOME_MIN=8`); a PEM or PGP private key in a
-small text file under `/etc`, `/root` or `/home` (the ssl-cert snakeoil key is
-allowed only at its exact path while `ssl-cert` is installed); an unlocked
+small text file under `/etc`, `/root` or `/home` (no exceptions, so an image that
+pulls in `ssl-cert` fails on its snakeoil key); content in a Go cache those scans
+prune (`go/pkg/mod` and `.cache/go-build` in `/root` and every `/home/*` must be
+absent or empty real directories; go-build may keep only the README and trim.txt
+that `go clean -cache` writes back, as regular files ≤ 4096 B; fails when fewer
+than 4 such paths were checked); an unlocked
 `/etc/shadow` account; or a bare run whose commit is not unsigned-placeholder.
-`make smoke-red` has a failing `pi-*` case (37, plus the `pi-healthy` and
-`pi-env-pwd-ok` pass controls) for 11 of check-public-image.sh's 23 `bad` sites —
-every content check; the real Trivy `--secrets` case runs only with the CI-pinned
-trivy on PATH (else it is a SKIP); the probe-did-not-run guards (including the
-homes floor), the bare-run commit checks (COMMIT/IDENT/GPGSIGN), the
+`make smoke-red` has a failing `pi-*` case (39, plus the `pi-healthy`,
+`pi-env-pwd-ok` and `pi-gomod-empty-ok` pass controls) for 12 of
+check-public-image.sh's 25 `bad` sites — every content check (the Go cache one by
+`pi-gomod-pem` and `pi-gobuild-cache`); the real Trivy `--secrets` case runs only
+with the CI-pinned trivy on PATH (else it is a SKIP); the probe-did-not-run guards
+(including the homes floor and the Go cache path floor), the bare-run commit checks (COMMIT/IDENT/GPGSIGN), the
 trivy-missing/unreadable-pin preconditions and the `SECRET_VARS` parse (exit 2) have
 no case.
 
@@ -301,7 +306,7 @@ included as make code: `scripts/env-load.sh` validates every line against `ENV_S
 around `=`, a duplicate key, control characters, NUL, a BOM. Value classes: `uint`,
 `user`, `login`, `one`, `goprivate`, `text`. Refusal classes: `secret` (`SECRET_VARS`),
 `shell` (`TRUST_CONTAINER`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE`, the seven
-container opt-in vars, `WORKSPACE`, `ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH`), `cmdline` (`IMAGE_REGISTRY`, `REGISTRY_OWNER`);
+container opt-in vars, `WORKSPACE`, `ALLOW_LOCAL_PUSH`), `cmdline` (`IMAGE_REGISTRY`, `REGISTRY_OWNER`);
 any other key is refused. `check-env` runs the loader over `.env.example` and `.env`
 (the repo's own, not the caller's cwd) and greps both for secrets with a pattern
 derived from `SECRET_VARS`. Every `run-*` first runs `check-host-paths`: it refuses a
@@ -342,7 +347,7 @@ literal `a$b`, a sub-make included (`_shq_mk` doubles nothing), and their `$(ori
 reads `override` (use `_CMDLINE_VARS` to ask "from the command line?"); one
 consequence: `make MAKEFILES=` (empty, on the command line) is now refused like a set
 `MAKEFILES`. ENVIRONMENT values of `RUNTIME_VARS` plus `IMG`, `MANIFESTS`, `MODE`,
-`ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH`, `SSH_AUTH_SOCK` and `HOME` are made simple the
+`ALLOW_LOCAL_PUSH`, `SSH_AUTH_SOCK` and `HOME` are made simple the
 same way (IMG is expanded at parse time by the newline guard; `SSH_AUTH_SOCK` and
 `HOME` by `RUN_CREDS`' `$(wildcard)` under `TRUST_CONTAINER=1`). `RUN_EXPORTS`
 is resolved into simple variables BEFORE `export`: an exported recursive `$(shell …)`
@@ -350,12 +355,12 @@ variable is re-expanded inside every later `$(shell)` and recursed forever (meas
 hang). `unexport BASH_ENV ENV CDPATH` covers recipes always and `$(shell)` only on
 GNU make ≥ 4.4.
 
-**Publishing is CI-only.** `push-base|java|dotnet` and every `*-inline-cache` target
+**Publishing is CI-only.** `push-base|java|dotnet|go` and every `*-inline-cache` target
 start with `check-local-push` (needs `ALLOW_LOCAL_PUSH=1` from the command line or
 shell; a `.env` value is refused, as are `IMAGE_REGISTRY`/`REGISTRY_OWNER` there,
 refused by the .env loader at parse time), log in, and run `check-public-image.sh --secrets`
-before `docker push`. go is local-only: `push-go` starts with `check-go-push`
-(`ALLOW_GO_PUSH=1`) before it logs in.
+before `docker push`. `ALLOW_GO_PUSH` and `check-go-push` are gone: an
+`ALLOW_GO_PUSH` line in `.env` is now an unknown key, refused.
 Image, registry and build values reach recipes only `_shq`-quoted, so a backtick or
 `$(…)` in them is data: `check-registry` validates a quoted copy of `REGISTRY_OWNER`
 (command line or a crafted `origin` URL) and prints it with `%q`; `login` quotes
@@ -403,7 +408,7 @@ Four independent build contexts, one per image, layered by `FROM`:
 ubuntu:26.04 (UBUNTU_VERSION; pulled as mirror.gcr.io/library/ubuntu@UBUNTU_DIGEST)
   └─ base/   → docker-ubuntu-base   (apt dev tools, docker + podman (run-* opt-ins), mise + base toolchain)
        ├─ java/ → docker-ubuntu-java (Java 25 LTS / Maven / Gradle via mise)
-       ├─ go/   → docker-ubuntu-go   (Go toolchain & CLIs via mise, pinned in go/.mise.toml, kubebuilder, goreleaser, PostgreSQL)
+       ├─ go/   → docker-ubuntu-go   (Go toolchain & CLIs via mise, pinned in go/.mise.toml, kubebuilder, goreleaser; no apt package)
        └─ dotnet/ → docker-ubuntu-dotnet (supported .NET SDK lines via mise, pinned in dotnet/.mise.toml, libicu78)
 ```
 
@@ -477,7 +482,7 @@ arbitrary uid still runs the command.
   2026-12-16, PR #367: 16 lookups gave 9 distinct first addresses on the host,
   91.189.91.83 first in 3; 9 distinct and 0 in a container), so a per-retry
   backend pin is not needed. Worst case 4 RUNs ×
-  210 s = 14 min of sleep; the build job's `timeout-minutes: 120` covers it (longest
+  210 s = 14 min of sleep; the build job's `timeout-minutes: 145` covers it (longest
   measured green job 21m48s). The get.docker.com download also has curl's own
   `--retry 3 --retry-all-errors` (a curl error has no mirror pattern, so the loop
   would not retry it). A retry re-runs the whole get.docker.com script; it warns
@@ -509,13 +514,13 @@ arbitrary uid still runs the command.
   download archives; nothing installed links to them, and `mise cache clear` would
   also drop version lists and task caches), and go's also runs
   `go clean -cache -modcache` (the module + build caches the `go:` tools leave)
-  before it re-creates `~/go/pkg/mod`. A cleanup in a later RUN would not shrink the image.
+  before it re-creates `~/go/pkg/mod` (empty; `check-public-image.sh` fails an image
+  whose Go caches hold anything). A cleanup in a later RUN would not shrink the image.
 
 ### CI
 
 `.github/workflows/main.yml` (`name: CI`) builds, smoke-tests, scans, signs and
-**publishes base + java + dotnet to GHCR**; go is built, smoke-tested and secret-scanned but never
-pushed. Jobs: `changes` (dorny/paths-filter: `images` =
+**publishes base + java + dotnet + go to GHCR**. Jobs: `changes` (dorny/paths-filter: `images` =
 base/java/go/dotnet/scripts/Makefile/.env.example/.gitignore/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml/build-images.yml and `*/.mise.toml`, `*/Dockerfile` (a new image dir),
 `dotnet` = dotnet/**, scripts/check-dotnet-support.sh, Makefile, main.yml, build-images.yml;
 `sbom` = build-images.yml (PR SBOM attestation, below);
@@ -541,17 +546,26 @@ found by RuleID `jwt-token`/`slack-web-hook`, so a severity filter on those step
 it red) → build base+java (with the SBOM attestation when `ATTEST_SBOM`, below) →
 `java adds no OS packages` (java's `/var/lib/dpkg/status` sha256 must equal base's,
 read with `docker run --pull never --network none`; red names the fix) → smoke → a vuln scan
-(`vuln-type: os`, CRITICAL,HIGH) of base only (java installs no apt package, so its
-dpkg database is base's, which that step enforces; a java apt package must bring
-the java scan back) and per image a separate secret scan (all severities, layers + image
+(`vuln-type: os`, CRITICAL,HIGH) of base only (java and go install no apt package, so
+their dpkg database is base's, which their "adds no OS packages" steps enforce; an
+apt package in either must bring its vuln scan back) and per image a separate secret scan (all severities, layers + image
 config) → GHCR login → push → cosign keyless signing by digest → SBOM
-check (base, java) → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live
+check (base, java) → per image `cosign verify` of the signed digest
+(`--certificate-identity-regexp "$SIGNER_IDENTITY_REGEXP"`, a job env equal to
+build-images.yml at `refs/heads/main` or `refs/tags/v…`, kept equal to main.yml's
+push triggers; `--certificate-github-workflow-repository` the caller's repo; issuer
+`token.actions.githubusercontent.com`), then the floating-tag move, in one step → `make check-dotnet-support MODE=--pr` when `dotnet` changed (live
 index; a new GA line only warns; placed here so an index outage stops only dotnet/go,
 never the base/java publish) → build dotnet (SBOM attestation when `ATTEST_SBOM`) → smoke
 dotnet → Trivy vuln + secret scans dotnet → push dotnet → cosign-sign dotnet → SBOM
-check dotnet → free disk (`df -h /` before and after) → build go (no SBOM: never
-pushed) → smoke go → Trivy secret scan of go → disk usage. Login, push, sign and SBOM
-check steps run only when `inputs.publish` AND
+check dotnet → verify + move dotnet → free disk (`df -h /` before and after) → build
+go (SBOM attestation when `ATTEST_SBOM`) → `go adds no OS packages` (same check as
+java's) → smoke go → Trivy secret scan of go → push go → cosign-sign go → SBOM check
+go → verify + move go → "Check every published package is public" (`!cancelled()`:
+one anonymous GHCR pull-token request per image in its `PUBLISHED_IMAGES` env, which
+mirrors the Makefile's; each must answer HTTP 200, else `::error::` tells the owner
+to make the package public) → disk usage. Login, push, sign, SBOM check, verify,
+move and public-check steps run only when `inputs.publish` AND
 `github.repository == 'AndriyKalashnykov/docker-ubuntu'`: the workflow is public and
 callable from any repo. SBOMs: BuildKit writes an SPDX SBOM into each published image
 index (`docker build --attest type=sbom,generator=…`, generator
@@ -699,7 +713,7 @@ GitHub keeps one pending job per group, so a third queued publish replaces the
 second, which ends `cancelled`. A final `if: always()` step runs `docker logout
 ghcr.io`. Every wrapped step's comment carries its budget arithmetic (< its
 `timeout-minutes`; job timeouts are the sum of their steps': static-check 52,
-secrets 30, config-check 30; build job 130, its arithmetic in build-images.yml).
+secrets 30, config-check 30; build job 145, its arithmetic in build-images.yml).
 `scripts/check-net-retry.sh` (in lint AND in config-check, whose `config` filter
 holds the workflows, `.github/actions/**`, the Makefile and the gate's own scripts;
 fixtures `check-net-retry-test`) requires a `# net: none|retry-helper|internal-retry
@@ -761,8 +775,7 @@ base/java scans so those scanners never run with registry credentials on disk; t
 dotnet and go scans run after it. On a publish run the token (packages: write,
 id-token: write) is in-process for the whole job (see BACKLOG.md); PR runs never hold
 it. `trivy-secret.yaml` also holds the image-only false-positive allows (Maven's
-stock settings.xml, Go stdlib test keys, the ssl-cert snakeoil
-key). Trivy's CLI is pinned by `TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker
+stock settings.xml, Go stdlib test keys). Trivy's CLI is pinned by `TRIVY_CLI_VERSION` (Renovate, 7-day hold). No Docker
 layer cache on purpose: apt and get.docker.com are unpinned, so a replayed layer would
 ship stale packages behind a green scan. Push happens on every `push` event (main and `v*`
 tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. `ubuntu-latest` is Ubuntu 26.04 (run 49894251570, 2026-12-16). Renovate

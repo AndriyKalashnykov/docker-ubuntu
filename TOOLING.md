@@ -22,7 +22,7 @@ reproducible and dependency bumps are automated. There is one rule:
 | Base OS image | Docker `FROM` + `ARG UBUNTU_VERSION`/`ARG UBUNTU_DIGEST`, pulled from `mirror.gcr.io/library/ubuntu` (same digest; Docker Hub refused anonymous runner pulls on 2026-12-16) | `Makefile` (`UBUNTU_VERSION`) + Dockerfile `ARG` | Renovate (`# renovate:` custom manager on the ARG lines, not the FROM) |
 | mise itself | `mise.run` installer script (fetched at build time, unpinned) installs the pinned `MISE_VERSION` | `base/Dockerfile` (`ARG MISE_VERSION`) | Renovate (`# renovate:`) |
 | GitHub SSH host keys | `ssh-keyscan github.com` at build time, checked against three pinned SHA256 fingerprints; a mismatch fails the build | `base/Dockerfile` | — (manual, when GitHub rotates its keys) |
-| OS packages (git, gnupg, postgresql…) | `apt-get` | the Dockerfiles | — (tracks the Ubuntu release) |
+| OS packages (git, gnupg, postgresql-client…) | `apt-get` | the Dockerfiles | — (tracks the Ubuntu release) |
 | Docker engine (docker-ce, containerd, plugins) | `get.docker.com` script, UNPINNED | `base/Dockerfile` | — (latest from download.docker.com at build time) |
 | .NET SDK installer | mise's core dotnet backend fetches the current `dotnet-install` script from dot.net at build time; the SDK VERSIONS are pinned, but the script is not, and the SDK tarball is checked by TLS only (no checksum) | `dotnet/.mise.toml` (versions) | versions: Renovate; script: — |
 | Lint tools (hadolint, actionlint, renovate validator) | pinned container images (tag@digest, run with `--network none` and `--pull never`), pulled from `ghcr.io` (hadolint, renovate) and `mirror.gcr.io` (actionlint), not Docker Hub, by `scripts/docker-pull-retry.sh`; not mise, because the `.mise.toml` files are image manifests installed INTO the images | `Makefile` (`*_VERSION`; the pulled ref is `*_IMAGE`) | Renovate (`# renovate:`, tag + digest; depName stays the Docker Hub name, the only registry Renovate reads release timestamps from) |
@@ -44,14 +44,15 @@ revive, swag and goose moved from `go:` (compiled from module source whose hashe
 `go` checks against sum.golang.org) to `aqua:` prebuilt release binaries, which mise
 verifies against the sha256 digest GitHub's release API reports for the asset
 (`MISE_DEBUG=1 mise install` prints "using GitHub API digest for checksum
-verification", measured on mise 2026.12.7); the weaker provenance is accepted
-because the go image is never pushed.
+verification", measured on mise 2026.12.7). That is weaker provenance than a
+compile, accepted for every published image: the published base already ships
+prebuilt release binaries (`aqua:` vivid, `github:` s2i), as go does for goreleaser.
 
 ## What is NOT under mise (and why)
 
 | Tool | Why it stays off mise | How it's still pinned |
 |------|-----------------------|-----------------------|
-| `git`, `gnupg`, `postgresql`, `podman`/`buildah`/`skopeo`, build tools | OS packages — belong to apt, not a version manager | Tracks the pinned Ubuntu release |
+| `git`, `gnupg`, `postgresql-client`, `podman`/`buildah`/`skopeo`, build tools | OS packages — belong to apt, not a version manager | Tracks the pinned Ubuntu release |
 | Docker engine (CLI + `dockerd`; usable in `run-*` only with `DOCKER_SOCKET=1` or `DOCKER_NESTED=1`, see README "Containers inside a dev container (Docker and podman)") | Installed via the official `get.docker.com` convenience script in the base image | **Not pinned.** Each build takes the newest docker-ce from download.docker.com. The script's `VERSION` pin covers only docker-ce/cli/rootless-extras (containerd and the plugins still float) and matches by an unanchored grep, so a pin would be partial and could silently downgrade; CI builds without a layer cache, so every CI build gets current Docker |
 
 ## The image layering & mise config merge

@@ -52,6 +52,25 @@ a change must follow. Remove an item in the change that completes it.
   another way. Done when attempt 2 runs after the timeout; if it does not, the
   `if:` must key on something a timed-out attempt 1 leaves behind (e.g. its
   empty `images` output), proven by the same branch run.
+  (d) go's first publish, the first CI push of a GHCR package that does not exist
+  yet. The GHCR write probe asks only about `docker-ubuntu-base`, so nothing has
+  shown that the job token may create `docker-ubuntu-go`. Verify: the first main
+  publish run after go was added. Done when "Publish go (sha-<7>)" pushed. If
+  `publish-image.sh` reads `denied`/`unauthorized` for the absent package and
+  stops, the owner creates the package once (`make push-go ALLOW_LOCAL_PUSH=1`),
+  gives this repository write access under the package's "Manage Actions access",
+  and reruns the job.
+  (e) The visibility of a package the job token created: the "Check every
+  published package is public" step turns main red while `docker-ubuntu-go` is
+  private, until the owner makes it public (its `::error::` says where). Done
+  when that step is green on a main run with go published.
+  (f) go's push time at about 8 GB: each push attempt has 300 s
+  (`scripts/docker-push-retry.sh`), and the build job's 145 min includes an
+  unmeasured 10 min allowance for go's push, sign, verify and tag move. Done when
+  the first go publish's step times are read and the allowance replaced by them.
+  (g) The `cosign verify` before every floating-tag move (`SIGNER_IDENTITY_REGEXP`
+  in build-images.yml) has never run in CI. Done when the first main publish run
+  after it verified all four images and moved their tags.
 
 - **apt-retry fallback to snapshot.ubuntu.com** — when the loop exhausts, a
   fallback to `snapshot.ubuntu.com` (a consistent, dated archive) would build
@@ -78,14 +97,16 @@ a change must follow. Remove an item in the change that completes it.
   `NET=pasta` (it already runs a container, so a broken network fails it).
 
 - **`PUBLISHED_IMAGES` is mirrored in CI with no alignment gate** — the set of
-  published images (base, java, dotnet; go is local-only) lives in three homes: the
-  Makefile's `PUBLISHED_IMAGES` (drives `build-push-all` and the run-* failed-pull
-  "use the upstream images" hint), and `.github/workflows/build-images.yml`'s
-  "Push images (tag + latest + sha)" step (`for img in "$BASE" "$JAVA"`) and
-  "Push dotnet image (tag + latest + sha)" step. Publishing a fourth image (or go)
-  in CI without editing the Makefile leaves the hint and `build-push-all` wrong,
-  silently. Fix: a check (e.g. in `check-image-wiring`) that the images the push
-  steps push equal `PUBLISHED_IMAGES`, RED-proven by a fixture that drops one.
+  published images (base, java, dotnet, go) lives in three homes: the Makefile's
+  `PUBLISHED_IMAGES` (drives `build-push-all`, the `check-local-push` message and
+  the run-* failed-pull "use the upstream images" hint), the per-image
+  "Publish <img> (sha-<7>)" steps of `.github/workflows/build-images.yml`, and the
+  `PUBLISHED_IMAGES` env of its "Check every published package is public" step.
+  Publishing a fifth image in CI without editing the other two leaves the hint,
+  `build-push-all` or the public check wrong, silently. Fix: a check (e.g. in
+  `check-image-wiring`) that the images the publish steps push, the public check's
+  list and the Makefile's `PUBLISHED_IMAGES` are equal, RED-proven by a fixture
+  that drops one.
 
 - **`run-*` with a remote Docker daemon mounts the wrong host's paths** — every
   `-v` source `run-*` passes (the `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` sockets,
@@ -120,27 +141,19 @@ a change must follow. Remove an item in the change that completes it.
   linux/amd64,linux/arm64 --push` (Makefile + CI) with multi-arch cosign/SBOM and a
   QEMU/native-arm-runner choice. The CI SBOM check's `{{ json .SBOM.SPDX }}`
   template was measured on a single-platform index only; re-measure it per platform.
-- **Publish go from CI** — the go image carries no identity or credential of the
-  owner (see "Identity and credentials" in CLAUDE.md), but a secret-surface decision
-  remains: PostgreSQL pulls in `ssl-cert`, so the go image ships
-  `/etc/ssl/private/ssl-cert-snakeoil.key`, and publishing go would publish one
-  private TLS key shared by everyone who pulls the image (`check-public-image.sh`
-  allows it only at that exact path while `ssl-cert` is installed, and its stated
-  reason is that go is never published). Decide first: remove the key (and prove PostgreSQL still
-  starts) or accept and document it; only then add go to the push/sign steps. Still
-  local-only by policy; CI already builds, smoke-tests and secret-scans go.
 - **Publish runs still hold write rights for the whole job** — PR runs now build with a
   `contents: read` token (`build-pr` in `main.yml`), but on a push the single `build`
   job of `build-images.yml` (called by `build-publish`) holds `packages: write` plus
   `id-token: write` for every step, including the Trivy scans and the dotnet/go builds.
   The remaining fix is a separate publish job that alone gets those permissions, with
   the images handed over from a `contents: read` build job. Deferred: handing over by
-  artifact means `docker save` of the three published images (about 2.25 GB), a
+  artifact means `docker save` of the four published images (base, java and
+  dotnet were about 2.25 GB; go, the largest, is not measured), a
   publish job after the whole build breaks the rule that a dotnet- or go-only failure
   never blocks the base/java publish, and the decisive path (push + sign from the
   handed-over images) cannot run before merge.
 - **The in-image SBOM is checked only after it is pushed and signed** — build-images.yml
-  builds base/java/dotnet with `--attest type=sbom` and reads the SBOM back from GHCR
+  builds base/java/dotnet/go with `--attest type=sbom` and reads the SBOM back from GHCR
   by the signed index digest, so a generator that yields an empty or missing SBOM is
   caught only after the image is published, and PR runs never check its content.
   `docker image inspect` and the Engine API show only that the index has an
@@ -197,11 +210,7 @@ a change must follow. Remove an item in the change that completes it.
   - git include targets: enumerate every `include`/`includeIf` path and scan it,
     since the probe only sees conditions it happens to satisfy;
   - URL userinfo (`https://user:secret@host`) in `http.proxy` and in file contents
-    matches neither the git probe nor the name/token rules;
-  - the snakeoil key is allowed by path while `ssl-cert` is installed: match its
-    public key against the one `ssl-cert` generated, so another key planted at that
-    path fails;
-  - the Trivy `ssl-cert-snakeoil` allow rule in `trivy-secret.yaml` is path-only too.
+    matches neither the git probe nor the name/token rules.
 - **`--volumes-from` a `run-*` container carries `/run/secrets/*`** (pre-existing) —
   any container started with it reads the PAT and passwords. Needs docker access
   (root on the host), so document it (no `run-*` sets a fixed `--name` any more).

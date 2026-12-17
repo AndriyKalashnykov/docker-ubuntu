@@ -17,9 +17,14 @@ What is pinned where: [TOOLING.md](./TOOLING.md).
 | `docker-ubuntu-base` | kubectl, helm, kustomize, k9s, kind, flux and more; git, gpg; Docker and podman (off until [opted in](#containers-inside-a-dev-container-docker-and-podman)) | published |
 | `docker-ubuntu-java` | Java 25 LTS (Temurin), Maven, Gradle | published |
 | `docker-ubuntu-dotnet` | every Microsoft-supported .NET SDK line; the newest is the default | published |
-| `docker-ubuntu-go` | Go, dlv, goreleaser, kubebuilder, goose, swag, PostgreSQL | **not published**: `make build-go` |
+| `docker-ubuntu-go` | Go, dlv, goreleaser, kubebuilder, goose, swag | published |
 
 Published images: `ghcr.io/andriykalashnykov/docker-ubuntu-<image>:26.04`, linux/amd64 only.
+
+No image runs a PostgreSQL server. `psql` and `pg_dump` are in every image (base's
+`postgresql-client`). Run the server as its own container: Testcontainers, or
+`docker run postgres` inside `make run-go DOCKER_SOCKET=1`
+([root on your host](#containers-inside-a-dev-container-docker-and-podman)).
 
 ## Prerequisites
 
@@ -61,7 +66,6 @@ dev() { make -C "$HOME/projects/docker-ubuntu" "run-${1:-java}" TRUST_CONTAINER=
 
 ```bash
 make run-java                     # no project, no forwarded keys: your git identity only
-make build-go                     # go is not published: build it before run-go
 ```
 
 `run-*` opens `bash` in a `--rm` container: files outside `WORKSPACE` are deleted on
@@ -69,6 +73,14 @@ exit (what you do through `DOCKER_SOCKET=1` or `PODMAN_SOCKET=1` happens on the 
 and stays). Without `WORKSPACE` it mounts no project files. A local image is never re-pulled;
 update it with `docker pull ghcr.io/<owner>/docker-ubuntu-java:26.04` (`<owner>`: your
 `origin` owner, lowercased).
+
+A go image you built before go was published still has the PostgreSQL server. Replace
+it with the published one:
+
+```bash
+make delete-go                    # remove the local go image
+make run-go                       # pulls the published image (once CI has published go)
+```
 
 ## Use it on a project
 
@@ -98,10 +110,9 @@ Without credentials (CI, macOS), plain `docker run`:
 docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
   ghcr.io/andriykalashnykov/docker-ubuntu-java:26.04 mvn -B package
 
-# Go (run `make build-go` first)
-OWNER=andriykalashnykov   # your origin owner, lowercased
+# Go
 docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
-  "ghcr.io/$OWNER/docker-ubuntu-go:26.04" go build ./...
+  ghcr.io/andriykalashnykov/docker-ubuntu-go:26.04 go build ./...
 
 # .NET
 docker run --rm -v "$PWD":/home/user/app -w /home/user/app \
@@ -214,7 +225,7 @@ values marked `.env`; make refuses the whole file on any bad line.
 | `TRUST_CONTAINER` | off | shell, command line |
 | `DOCKER_SOCKET`, `PODMAN_SOCKET`, `DOCKER_NESTED`, `PODMAN_NESTED` | off | shell, command line |
 | `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE` | none | shell, command line |
-| `ALLOW_LOCAL_PUSH`, `ALLOW_GO_PUSH` | off | shell, command line |
+| `ALLOW_LOCAL_PUSH` | off | shell, command line |
 | `GITHUB_PAT`, `GPG_PASSPHRASE`, `USER_PWD`, `ROOT_PWD` | none | shell only |
 | `REGISTRY_OWNER` | the `origin` owner | command line only |
 | `IMAGE_REGISTRY` | `ghcr.io` | command line only |
@@ -247,20 +258,22 @@ make delete-java                   # remove only this repo's java image
   `README.md` alone runs only the secret scan.
 - When image inputs change (always on a tag): all four images are built, smoke-tested
   offline (every pinned tool at its version) and secret-scanned. base and dotnet also
-  fail on a fixable CRITICAL/HIGH CVE in OS packages (java adds none to base's, so the
-  base scan covers it); language packages inside the images (Maven, Go modules, NuGet)
+  fail on a fixable CRITICAL/HIGH CVE in OS packages (java and go add none to base's,
+  which CI checks, so the base scan covers them); language packages inside the images (Maven, Go modules, NuGet)
   are not CVE-gated.
 - Push to `main` that changes image inputs, or any `v*` tag (this repository only):
-  base, java and dotnet are pushed as `:sha-<7>` (and, from `main` only, pointed
-  to by `:26.04` and `:latest`), cosign keyless-signed by digest, with an SPDX SBOM
-  in the image index.
-  Pull requests never push or sign. go is never pushed.
+  all four are pushed as `:sha-<7>` (and, from `main` only, pointed to by `:26.04`
+  and `:latest`, after `cosign verify` accepts the signature), cosign keyless-signed
+  by digest, with an SPDX SBOM in the image index. The run then fails if any of the
+  four packages cannot be pulled anonymously (make it public in its GitHub package
+  settings).
+  Pull requests never push or sign.
   `:sha-<7>` is uploaded once per commit; a re-run never re-uploads it, and
   `:26.04`/`:latest` are pointed at its digest. A re-run of the same commit (a
   retried job, or the `v*` tag of a commit `main` already published) does not push
   again: it reuses the digest `:sha-<7>` already has (only when that image's
   `org.opencontainers.image.revision` label is this commit) and builds java and
-  dotnet on that published base. `:26.04`/`:latest` move only forward in `main`'s
+  dotnet and go on that published base. `:26.04`/`:latest` move only forward in `main`'s
   history, and only after `:sha-<7>` is signed: only when the commit they point at
   now (their image's revision label) is an ancestor of this run's commit, asked of
   GitHub's compare API (a tag that does not exist yet, or whose image predates the

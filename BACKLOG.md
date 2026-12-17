@@ -52,41 +52,18 @@ a change must follow. Remove an item in the change that completes it.
   another way. Done when attempt 2 runs after the timeout; if it does not, the
   `if:` must key on something a timed-out attempt 1 leaves behind (e.g. its
   empty `images` output), proven by the same branch run.
-  (d) go's first publish, the first CI push of a GHCR package that does not exist
-  yet. The GHCR write probe asks only about `docker-ubuntu-base`, so nothing has
-  shown that the job token may create `docker-ubuntu-go`. Verify: the first main
-  publish run after go was added. Done when "Publish go (sha-<7>)" pushed. If
-  `publish-image.sh` reads `denied`/`unauthorized` for the absent package and
-  stops, the owner creates the package with a throwaway NON-floating tag (not
-  `make push-go`: it pushes an unsigned, CI-unlabelled `26.04`):
-  `make build-go && make login && ./scripts/check-public-image.sh --secrets
-  ghcr.io/andriykalashnykov/docker-ubuntu-go:26.04 && docker tag
-  ghcr.io/andriykalashnykov/docker-ubuntu-go:26.04
-  ghcr.io/andriykalashnykov/docker-ubuntu-go:bootstrap && docker push
-  ghcr.io/andriykalashnykov/docker-ubuntu-go:bootstrap`. Then, on the package's
-  page > Package settings: under "Manage Actions access", "Add repository" this
-  repository with the role "Write"; under "Danger Zone", "Change visibility" to
-  Public (irreversible; done before the rerun so the public check passes); rerun
-  the failed publish job (it pushes `sha-<7>`, signs it, and moves `26.04` and
-  `latest` to the signed digest); then delete the package version tagged
-  `bootstrap` (the package's versions list, or the REST call
-  `DELETE /user/packages/container/docker-ubuntu-go/versions/<id>` with a token
-  that has `delete:packages`). UI names from docs.github.com "Configuring a
-  package's access control and visibility", read 2026-12-17.
-  (e) The visibility of a package the job token created: the "Check every
-  published package is public" step turns main red while `docker-ubuntu-go` is
-  private, until the owner makes it public. Its anonymous pull-token request
-  answers 403 for a missing (never pushed) package, 401 for a private one and
-  200 for a public one (measured against GHCR), and its `::error::` names the
-  case (401: private, change visibility; 403: not found, read the earlier
-  steps). Done when that step is green on a main run with go published.
-  (f) go's push time at about 8 GB: each push attempt has 300 s
-  (`scripts/docker-push-retry.sh`), and the build job's 145 min includes an
-  unmeasured 10 min allowance for go's push, sign, verify and tag move. Done when
-  the first go publish's step times are read and the allowance replaced by them.
-  (g) The `cosign verify` before every floating-tag move (`SIGNER_IDENTITY_REGEXP`
-  in build-images.yml) has never run in CI. Done when the first main publish run
-  after it verified all four images and moved their tags.
+  (d) Whether the job token can CREATE a GHCR package that does not exist yet.
+  Still unproven: `docker-ubuntu-go` already existed when main's publish run
+  50078557391 (b8027f6, 2026-12-17) pushed it, created beforehand by a failed
+  local push whose manifest PUT GHCR answered `denied` although the token had
+  `write:packages` and `repo` (cause unknown). The next new image is the test:
+  done when its first main publish pushes `sha-<7>` into an absent package. The
+  recovery that worked for go: the package was created private; the owner made it
+  Public by hand and ticked "Inherit access from source repository" in its
+  Package settings, after which run 50078557391 published `sha-b8027f6`, `26.04`
+  and `latest` (Publish 8 s, Sign 6 s, SBOM 3 s, verify + move 18 s) and the
+  "Check every published package is public" step passed. That run also verified
+  every image's signature (`cosign verify`) before its tag move.
 
 - **apt-retry fallback to snapshot.ubuntu.com** — when the loop exhausts, a
   fallback to `snapshot.ubuntu.com` (a consistent, dated archive) would build

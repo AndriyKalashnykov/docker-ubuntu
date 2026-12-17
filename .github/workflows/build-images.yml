@@ -68,12 +68,16 @@ jobs:
     #              (push 40 + reads 20), sign 40, SBOM read 40, four cosign
     #              verifies 4 x 40, the public-package check (curl backoff
     #              4 x 7 s) = 328 s
-    #    + 10 min  go's SBOM scan, push, sign, verify and tag move when green: NOT
-    #              in the 22 measured minutes (go was never published before) and
-    #              not measured yet; an allowance for an ~8 GB image
-    #    = 142 -> 145 min. Several steps all exhausting at once is an outage,
+    #    +  1 min  go's publish steps when green, NOT in the 22 measured minutes
+    #              (go was never published before): measured in main's publish
+    #              run 50078557391 (b8027f6, job 154394716457, 2026-12-17):
+    #              Publish go 8 s, Sign go 6 s, SBOM check go 3 s, verify + move
+    #              go 18 s, the public-package check 1 s = 36 s. go's SBOM scan
+    #              runs inside "Build go image" (89 s there). That whole job, go
+    #              published, took 15m58s, below the 22-minute line
+    #    = 133 -> 135 min. Several steps all exhausting at once is an outage,
     #    which this job timeout then ends.
-    timeout-minutes: 145
+    timeout-minutes: 135
     env:
       REGISTRY: ghcr.io
       TRIVY_CLI_VERSION: ${{ inputs.trivy-version }}

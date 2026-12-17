@@ -299,9 +299,17 @@ mkimg pi-extraheader    "$BASE_IMG" "git config --global http.https://github.com
 # the pre-round-2 check-public-image.sh PASSES this image).
 mkimg pi-includeif      "$BASE_IMG" "sudo mkdir -p /opt/probe-inc && printf '[user]\\n\\temail = someone%sexample.org\\n' @ | sudo tee /opt/probe-inc/gitconfig >/dev/null && printf '[includeIf \"gitdir:~/\"]\\n\\tpath = /opt/probe-inc/gitconfig\\n' >> $IMG_HOME/.gitconfig"
 mkimg pi-containers-auth "$BASE_IMG" "mkdir -p $IMG_HOME/.config/containers && printf '{\"auths\": {}}\\n' > $IMG_HOME/.config/containers/auth.json"
-# The go image's snakeoil allowlist is tied to the ssl-cert package, which base lacks:
-# the same exact path in base must fail.
-mkimg pi-etc-pem        "$BASE_IMG" "! dpkg-query -W ssl-cert >/dev/null 2>&1 && sudo openssl genpkey -algorithm ed25519 -out /etc/ssl/private/ssl-cert-snakeoil.key"
+# A PEM private key under /etc fails at any path: there is no allowlist (the path is
+# the one Ubuntu's ssl-cert package would generate, so an image that pulls it in fails).
+mkimg pi-etc-pem        "$BASE_IMG" "sudo openssl genpkey -algorithm ed25519 -out /etc/ssl/private/ssl-cert-snakeoil.key"
+# The PEM and content scans prune the Go caches (*/go/pkg, */.cache), so a key in a
+# module cache is invisible to them; the Go cache check must fail instead. The key is
+# generated now (no header literal in the repo). What the go image ships must pass:
+# an empty ~/go/pkg/mod (a volume mount point) and a go-build dir holding only the
+# README and trim.txt markers `go clean -cache` writes back.
+mkimg pi-gomod-pem      "$BASE_IMG" "d=$IMG_HOME/go/pkg/mod/example.org/probe@v1.0.0/testdata && mkdir -p \$d && openssl genpkey -algorithm ed25519 -out \$d/key.pem && grep -q 'PRIVATE KEY' \$d/key.pem"
+mkimg pi-gobuild-cache  "$BASE_IMG" "mkdir -p $IMG_HOME/.cache/go-build/ab && printf 'x\\n' > $IMG_HOME/.cache/go-build/ab/ab00-d && test -s $IMG_HOME/.cache/go-build/ab/ab00-d"
+mkimg pi-gomod-empty    "$BASE_IMG" "mkdir -p $IMG_HOME/go/pkg/mod $IMG_HOME/go/bin $IMG_HOME/.cache/go-build && printf 'cache\\n' > $IMG_HOME/.cache/go-build/README && printf '1700000000' > $IMG_HOME/.cache/go-build/trim.txt && test -d $IMG_HOME/go/pkg/mod"
 mkimg pi-ssh-host-key   "$BASE_IMG" "sudo ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key"
 # Round-3 cases: names the PWD/PASSPHRASE/_PASS rules and SECRET_VARS must catch, a
 # PGP private key (armored, generated now in a throwaway GNUPGHOME, so the header is
@@ -403,6 +411,10 @@ expect pi-extraheader   fail 'git config sets.*http\.https://github\.com/\.extra
 expect pi-includeif     fail 'git config sets.*/opt/probe-inc/gitconfig.user\.email=someone@example\.org' "$PUBLIC" "${tag_prefix}-pi-includeif"
 expect pi-containers-auth fail "credential files baked.*${IMG_HOME_RE}/\.config/containers/auth\.json" "$PUBLIC" "${tag_prefix}-pi-containers-auth"
 expect pi-etc-pem       fail 'PEM private key\(s\) in the image: /etc/ssl/private/ssl-cert-snakeoil\.key' "$PUBLIC" "${tag_prefix}-pi-etc-pem"
+expect pi-gomod-pem     fail "Go module/build cache content in the image .*${IMG_HOME_RE}/go/pkg/mod \\([1-9][0-9]* entries" "$PUBLIC" "${tag_prefix}-pi-gomod-pem"
+expect pi-gobuild-cache fail "Go module/build cache content in the image .*${IMG_HOME_RE}/\\.cache/go-build \\([1-9][0-9]* entries" "$PUBLIC" "${tag_prefix}-pi-gobuild-cache"
+# positive control: an empty ~/go/pkg/mod (as the go image ships it) passes, and is seen
+expect pi-gomod-empty-ok pass 'PUBLIC-IMAGE: PASS &&& go cache check \([^)]*\): [1-9][0-9]* path\(s\) checked .*, [1-9][0-9]* present' "$PUBLIC" "${tag_prefix}-pi-gomod-empty"
 expect pi-ssh-host-key  fail 'credential files baked.*/etc/ssh/ssh_host_ed25519_key' "$PUBLIC" "${tag_prefix}-pi-ssh-host-key"
 expect pi-env-root-pwd   fail 'variable has a value in image history/env/labels: .*ROOT_PWD' "$PUBLIC" "${tag_prefix}-pi-env-root-pwd"
 expect pi-env-gpg-pass   fail 'variable has a value in image history/env/labels: .*GPG_PASSPHRASE' "$PUBLIC" "${tag_prefix}-pi-env-gpg-pass"

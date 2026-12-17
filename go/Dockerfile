@@ -20,19 +20,10 @@ RUN if [ -z "${DEV_USER:-}" ] || [ -z "${DEV_UID:-}" ] || [ -z "${DEV_GID:-}" ];
 
 ARG IMAGE_LABEL="docker-ubuntu-go"
 
-ENV DEBIAN_FRONTEND=noninteractive
 ENV TERM=xterm
 ENV TZ=America/New_York
 
 LABEL stage=$IMAGE_LABEL
-
-# apt-retry (from base): retries the step while an Ubuntu mirror is mid-publish.
-RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
-    && until { sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql postgresql-contrib postgresql-client; } \
-       >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
-    && apt_retry_done \
-    && sudo apt-get autoremove -y && sudo apt-get autoclean && sudo apt-get clean \
-    && sudo rm -rf /var/lib/apt/lists/* /tmp/* /var/cache/apt
 
 # Named user so Docker loads supplementary groups (sudo, docker).
 USER $DEV_USER

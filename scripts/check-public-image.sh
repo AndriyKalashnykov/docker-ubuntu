@@ -34,7 +34,11 @@
 #      /etc/skel, /etc/profile.d, /etc/environment, /etc/gitconfig): no email but
 #      the placeholder, no token-shaped string, no credential/identity assignment
 #      (the name rule of 1); no PEM private key in any small text file under /etc
-#      or the homes (toolchain/cache trees pruned; PEM_ALLOW lists the exceptions);
+#      or the homes (toolchain/cache trees pruned; no exceptions); the Go caches the
+#      scans above prune hold nothing: in /root and every /home/*, go/pkg/mod is
+#      absent or an empty real directory and .cache/go-build is absent or holds
+#      only the two small marker files `go clean -cache` itself re-creates (README,
+#      trim.txt; measured, go 1.27) (a Go module cache ships third-party test keys);
 #      every account in /etc/shadow is locked (! or *), so no runtime password hash
 #      was committed into the image;
 #   4. a BARE run through the entrypoint (no env, no mounts): placeholder identity,
@@ -88,12 +92,6 @@ NAME_EXCLUDE=(
 dev_user="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$img" 2>/dev/null | sed -n 's/^DEV_USER=//p' | head -1 || true)"
 NAME_ALLOW=(
   "/home/${dev_user:-?no-DEV_USER?}/.bashrc|SSH_AUTH_SOCK|a socket path (the profile's per-container ssh-agent), not a credential"
-)
-# PEM private keys allowed by EXACT path, as "path|package": only when that package
-# (which generates the file) is installed in the image.
-PEM_ALLOW=(
-  # Ubuntu ssl-cert snakeoil, regenerated per install; go image is never published; tracked in backlog
-  "/etc/ssl/private/ssl-cert-snakeoil.key|ssl-cert"
 )
 
 # filter_names KIND: reads NAME (meta) or FILE:NAME (content) lines on stdin, prints
@@ -221,7 +219,35 @@ files="$(docker run --rm --network none -u 0 --entrypoint bash -e TOKEN_RE="$TOK
   done < <(find /etc /root /home \( -path "*/.local/share/mise" -o -path "*/.cache" -o -path "*/go/pkg" -o -path "*/.m2/repository" \
              -o -path "*/.nuget/packages" -o -path "*/.dotnet" \) -prune -o -type f -size -64k -print0 2>/dev/null)
   echo "PEM_FILES=$p"
-  echo "SSLCERT_PKG=$(dpkg-query -W -f="\${Status}" ssl-cert 2>/dev/null || true)"
+  # The Go caches both scans above prune (*/go/pkg, */.cache): they must hold nothing,
+  # so the prune hides no file. A symlink or a non-directory is reported too (a link
+  # to a populated tree would read as empty). go-build may keep the two markers that
+  # `go clean -cache` writes back (README, trim.txt), only as small regular files.
+  g=0; gp=0
+  for h in /root /home/*; do
+    [ -d "$h" ] || continue
+    for d in "$h/go/pkg/mod" "$h/.cache/go-build"; do
+      g=$((g+1))
+      if [ -L "$d" ]; then gp=$((gp+1)); echo "GOCACHE=$d (a symlink)"; continue; fi
+      [ -e "$d" ] || continue
+      gp=$((gp+1))
+      if [ ! -d "$d" ]; then echo "GOCACHE=$d (not a directory)"; continue; fi
+      mk=""
+      if [ "${d##*/}" = go-build ]; then
+        for m in README trim.txt; do
+          [ -e "$d/$m" ] || [ -L "$d/$m" ] || continue
+          if [ -L "$d/$m" ] || [ ! -f "$d/$m" ] || [ "$(stat -c %s "$d/$m")" -gt 4096 ]; then
+            echo "GOCACHE=$d/$m (a go marker that is not a small regular file)"
+          fi
+          mk="$mk -e $d/$m"
+        done
+      fi
+      # $mk (unquoted) is a list of "-e PATH" words, split on purpose
+      k="$(find "$d" -mindepth 1 2>/dev/null | grep -vxF -e /nonexistent $mk | wc -l)"
+      [ "$k" -eq 0 ] || echo "GOCACHE=$d ($k entries, e.g. $(find "$d" -mindepth 1 2>/dev/null | grep -vxF -e /nonexistent $mk | head -1))"
+    done
+  done
+  echo "GOCACHE_PATHS=$g GOCACHE_PRESENT=$gp"
   awk -F: "\$2 !~ /^[!*]/ {print \"SHADOW=\" \$1}" /etc/shadow
   echo "HOMES=$n SHADOW_LINES=$(grep -c . /etc/shadow)"' 2>&1)"
 homes="$(sed -n 's/^HOMES=\([0-9]*\) .*/\1/p' <<< "$files")"
@@ -245,22 +271,14 @@ c="$( { grep '^CONTENT=' <<< "$files" | grep -v '^CONTENT=credential-assignment 
 [ -z "$c" ] || bad "identity or credentials in config file contents: ${c//$'\n'/; }"
 pf="$(sed -n 's/^PEM_FILES=//p' <<< "$files")"
 [ "${pf:-0}" -ge 50 ] || bad "the PEM private-key scan examined too few files (${pf:-?})"
-sslpkg="$(sed -n 's/^SSLCERT_PKG=//p' <<< "$files")"
-pem=""
-while IFS= read -r p; do
-  [ -n "$p" ] || continue
-  allowed=""
-  for entry in "${PEM_ALLOW[@]}"; do
-    pkg="${entry#*|}"
-    if [ "$p" = "${entry%%|*}" ] && [ "$pkg" = ssl-cert ] && [ "$sslpkg" = "install ok installed" ]; then allowed="$pkg"; fi
-  done
-  if [ -n "$allowed" ]; then
-    echo "allowed (pem): $p - Ubuntu ssl-cert snakeoil, regenerated per install (package $allowed installed); go image is never published; tracked in backlog" >&2
-  else
-    pem="$pem $p"
-  fi
-done < <(sed -n 's/^PEM=//p' <<< "$files")
-[ -z "$pem" ] || bad "PEM private key(s) in the image:$pem"
+pem="$(sed -n 's/^PEM=//p' <<< "$files")"
+[ -z "$pem" ] || bad "PEM private key(s) in the image: ${pem//$'\n'/ }"
+gpaths="$(sed -n 's/^GOCACHE_PATHS=\([0-9]*\) .*/\1/p' <<< "$files")"
+gpres="$(sed -n 's/^GOCACHE_PATHS=[0-9]* GOCACHE_PRESENT=\([0-9]*\)$/\1/p' <<< "$files")"
+echo "go cache check ($img): ${gpaths:-?} path(s) checked (go/pkg/mod and .cache/go-build in /root and every /home/*), ${gpres:-?} present"
+[ "${gpaths:-0}" -ge 4 ] || bad "the Go cache check examined too few paths (${gpaths:-?} < 4: two per home, at least /root and one /home/*)"
+gc="$(sed -n 's/^GOCACHE=//p' <<< "$files")"
+[ -z "$gc" ] || bad "Go module/build cache content in the image (the PEM and content scans skip these trees): ${gc//$'\n'/; }"
 
 # 4. bare run through the real entrypoint
 bare="$(docker run --rm --network none -w /tmp "$img" bash -c '
@@ -272,7 +290,7 @@ grep -qxF "IDENT=$PLACEHOLDER_IDENT" <<< "$bare" || bad "bare-run commit identit
 grep -qx 'GPGSIGN=unset' <<< "$bare" || bad "commit signing is on in a bare run: $(grep '^GPGSIGN=' <<< "$bare")"
 
 # --secrets: Trivy (the version CI pins) over every layer's file contents + the config
-scanned="history=$nhist env/labels=$nenv homes=${homes:-?} config-files=${cf:-?}(homes ${cfh:-?}) pem-files=${pf:-?} shadow=${shl:-?}"
+scanned="history=$nhist env/labels=$nenv homes=${homes:-?} config-files=${cf:-?}(homes ${cfh:-?}) pem-files=${pf:-?} go-cache-paths=${gpaths:-?} shadow=${shl:-?}"
 if [ "$secrets" -eq 1 ]; then
   cfgdir="$(cd "$(dirname "$0")/.." && pwd)"
   wf="$cfgdir/.github/workflows/main.yml"
@@ -295,4 +313,4 @@ if [ "$secrets" -eq 1 ]; then
 fi
 
 if [ "$fail" -ne 0 ]; then echo "PUBLIC-IMAGE: FAIL ($img)"; exit 1; fi
-echo "PUBLIC-IMAGE: PASS ($img; $scanned): none of the checked identity/credential forms found (history, env, labels, git config as user and root from /tmp and a repo under \$HOME, listed credential files, config file contents, PEM private keys); accounts locked; bare run = placeholder, signing off, commit works"
+echo "PUBLIC-IMAGE: PASS ($img; $scanned): none of the checked identity/credential forms found (history, env, labels, git config as user and root from /tmp and a repo under \$HOME, listed credential files, config file contents, PEM private keys, Go module/build caches empty); accounts locked; bare run = placeholder, signing off, commit works"

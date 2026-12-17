@@ -45,7 +45,16 @@
 #     its id; a failed pull is refused with a cause-neutral message and no secret
 #     dir left; a failed ls (daemon down) is refused without a pull; no case with a
 #     present image pulls (global, with a denominator), a podman-docker present
-#     image included; no refusal that needs nothing from the image inspects or pulls.
+#     image included; no refusal that needs nothing from the image inspects or pulls;
+#   - WORKSPACE (command line only), for every run-*: the project is bind-mounted at
+#     its resolved path (through a symlink) with -w there, as one literal argument;
+#     each refusal (relative, literal ~, missing, a file, $HOME, a parent of it,
+#     ~/.ssh/x, outside $HOME, the image user's home, `,`, whitespace, glob,
+#     newline, .env) names the variable only and runs before docker run; an
+#     environment value is ignored with a warning; the grant, uid-mismatch and
+#     rootless-engine warnings; run-go mounts nothing else and sets no --name;
+#   - REGISTRY_OWNER comes from the Makefile's own checkout under `make -f` from
+#     another repo (another origin owner).
 # The .env fixtures are literal make/shell text on purpose (single-quoted).
 # shellcheck disable=SC2016
 set -uo pipefail
@@ -72,6 +81,8 @@ __spec:
 	@printf '%s\n' '$(ENV_SPEC)'
 __ver:
 	@printf '%s\n' '$(MAKE_VERSION)'
+__owner:
+	@printf 'OWNER=[%s]\n' '$(REGISTRY_OWNER)'
 EOF
 printf 'echo "BASH_ENV-SOURCED: ${BASH_EXECUTION_STRING:0:40}" >&2\n' > "$tmp/bash_env.sh"
 mver="$(cd "$tmp" && env -i PATH="$PATH" make -s -f probe.mk __ver 2>/dev/null || true)"
@@ -84,7 +95,8 @@ printf 'override IMAGE_REGISTRY := evil.example\noverride MAKEFILES :=\n' > "$tm
 # $STUB_INFO_RC (default 0: real docker 29 with the daemon down prints `[]` and exits
 # 1; podman-docker fails the template and exits 125). image
 # inspect answers as `-f '{{println .ID}}{{range .Config.Env}}...'` would: the id
-# ($STUB_ID, default a well-formed sha256 id), then DEV_UID/DEV_GID/DEV_USER (none
+# ($STUB_ID, default a well-formed sha256 id), then DEV_UID/DEV_GID/DEV_USER
+# (DEV_UID=$STUB_DEVUID, default 1000; DEV_USER=$STUB_DEVUSER, default user; none
 # with STUB_NODEV: an image from an older base) and,
 # when non-empty, $STUB_NESTED (the image's nested-opt-in marker; empty = an image
 # built before the opt-ins), then `@digest $STUB_DIGEST` when set. With STUB_ABSENT
@@ -118,11 +130,13 @@ case "${1:-}" in
            if [ -n "${STUB_PODMAN:-}" ] && [[ "$*" == *'println .Id}}'* ]]; then
                echo "Error: template: inspect:1:21: executing \"inspect\" at <.Id>: can't evaluate field Id in type interface {}" >&2; exit 125; fi
            if [ "${STUB_INSPECT_RC:-0}" != 0 ]; then echo "stub: inspect failed" >&2; exit "$STUB_INSPECT_RC"; fi
+           # STUB_SWAP_LINK: repoint that symlink at $STUB_SWAP_TO while run-* inspects (a race).
+           if [ -n "${STUB_SWAP_LINK:-}" ]; then ln -sfn "$STUB_SWAP_TO" "$STUB_SWAP_LINK"; fi
            if [ -n "${STUB_ABSENT:-}" ] && [ ! -e "$STUB_PULLED" ]; then
                echo "Error response from daemon: No such image: ${*: -1}" >&2; exit 1; fi
            id="$STUB_ID"; if [ -e "${STUB_PULLED:-/nonexistent}" ] && [ -n "${STUB_PULLED_ID:-}" ]; then id="$STUB_PULLED_ID"; fi
            printf '%s\n' "$id"
-           if [ -z "${STUB_NODEV:-}" ]; then printf 'DEV_UID=1000\nDEV_GID=1000\nDEV_USER=user\n'; fi
+           if [ -z "${STUB_NODEV:-}" ]; then printf 'DEV_UID=%s\nDEV_GID=1000\nDEV_USER=%s\n' "${STUB_DEVUID:-1000}" "${STUB_DEVUSER:-user}"; fi
            if [ -n "${STUB_NESTED:-}" ]; then printf '%s\n' "$STUB_NESTED"; fi
            if [ -n "${STUB_DIGEST:-}" ]; then printf '@digest %s\n' "$STUB_DIGEST"; fi ;;
     pull) echo "stub pull progress"
@@ -414,10 +428,12 @@ post='[ "$(tail -n 2 <<< "$out" | tr "\n" " ")" = "ARG=$GOOD_ID ARG=bash " ]'
 case_ run-by-image-id          pass "^ARG=$GOOD_ID\$"                      <<< 'USER_UID=1000'
 envs=("${STUB[@]}" STUB_ID=not-an-id) args=(run-base) not='^ARG=run$'
 case_ run-refuses-non-id       fail 'ERROR: cannot resolve image .* to an image id' <<< 'USER_UID=1000'
-# run-go mounts the launch dir under the DEV_USER of that same single inspect.
+# run-go: one inspect, and no mount nor container name of its own (WORKSPACE is the
+# only project mount; a fixed --name blocked two run-go at once).
 # (Counts IMAGE inspects: `docker context inspect` is another inspect, `image ls` is not one.)
-envs=("${STUB[@]}") args=(run-go) post='[ "$(verbs)" = "image:ls image:inspect run " ]' not='docker\.sock'
-case_ run-go-one-inspect       pass '^ARG=.*:/home/user/host_launchdir$'  <<< 'USER_UID=1000'
+envs=("${STUB[@]}") args=(run-go) post='[ "$(verbs)" = "image:ls image:inspect run " ]'
+not='docker\.sock|host_launchdir|^ARG=--name$|^ARG=(-v|--mount|-w)$'
+case_ run-go-one-inspect       pass '^ARG=bash$'                          <<< 'USER_UID=1000'
 envs=("${STUB[@]}") args=(help) post='[ ! -e "$DLOG" ]'
 case_ help-zero-docker-calls   pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
 envs=("${STUB[@]}" STUB_REF="ghcr.io/example-owner/docker-ubuntu-base:$UBV" STUB_IMAGE_ID=feedface0001) args=(delete-base)
@@ -429,44 +445,45 @@ case_ delete-base-absent       pass ''                                    <<< 'U
 
 # --- hostile registry/image values are data, never code (marker: $tmp/pwned) -----
 RO='ERROR: REGISTRY_OWNER .* is not a valid lowercase GHCR namespace'
-envs=("${STUB[@]}") args=(check-registry 'REGISTRY_OWNER=x$$(touch pwned)') post='[ ! -e "$tmp/pwned" ]'
+envs=("${STUB[@]}") args=(check-registry 'REGISTRY_OWNER=x$(touch pwned)') post='[ ! -e "$tmp/pwned" ]'
 case_ owner-dollar-paren       fail "$RO"                                 <<< 'USER_UID=1000'
 envs=("${STUB[@]}") args=(check-registry 'REGISTRY_OWNER=x`touch pwned`') post='[ ! -e "$tmp/pwned" ]'
 case_ owner-backtick           fail "$RO"                                 <<< 'USER_UID=1000'
-envs=("${STUB[@]}") args=(check-registry "REGISTRY_OWNER=x'\$\$(touch pwned)'") post='[ ! -e "$tmp/pwned" ]'
+envs=("${STUB[@]}") args=(check-registry "REGISTRY_OWNER=x'\$(touch pwned)'") post='[ ! -e "$tmp/pwned" ]'
 case_ owner-squote-dollar      fail "$RO"                                 <<< 'USER_UID=1000'
 envs=("${STUB[@]}") args=(help 'REGISTRY_OWNER=x;touch pwned;') post='[ ! -e "$tmp/pwned" ]'
 case_ owner-help-parse         pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
 # shellcheck disable=SC2034  # H_IMG and H_USER are read by the eval'd post check
 H_IMG="a b'c\$(touch pwned)"
-envs=("${STUB[@]}") args=(run-base "IMAGE_NAME=a b'c\$\$(touch pwned)")
+envs=("${STUB[@]}") args=(run-base "IMAGE_NAME=a b'c\$(touch pwned)")
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=$H_IMG" "$DLOG"'
 case_ image-name-one-word      pass '^ARG=bash$'                          <<< 'USER_UID=1000'
 H_USER='a$(touch pwned)`touch pwned`'
 envs=("${STUB[@]}" GITHUB_PAT=fake "GITHUB_USER=$H_USER") args=(login)
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=$H_USER" "$DLOG"'
 case_ login-user-one-word      pass '^ARG=--password-stdin$'              <<< 'USER_UID=1000'
-# Every other recipe paste of an image name: one literal word, nothing run. `$b` must
-# survive the sub-make that smoke-base calls (it expands a `$` again).
-envs=("${STUB[@]}") args=(smoke-base 'IMAGE_NAME=a$$b')
+# Every other recipe paste of an image name: one literal word, nothing run. A
+# command-line value is raw text (the Makefile's _CMDLINE_VARS): `$b` stays `$b`,
+# through the sub-make that smoke-base calls too.
+envs=("${STUB[@]}") args=(smoke-base 'IMAGE_NAME=a$b')
 post='grep -qxF "S=a\$b" "$DLOG"'
 case_ smoke-base-dollar        pass ''                                    <<< 'USER_UID=1000'
-envs=("${STUB[@]}") args=(smoke-base 'IMAGE_NAME=x$$(touch pwned)')
+envs=("${STUB[@]}") args=(smoke-base 'IMAGE_NAME=x$(touch pwned)')
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "S=x\$(touch pwned)" "$DLOG"'
 case_ smoke-base-cmdsubst      pass ''                                    <<< 'USER_UID=1000'
-envs=("${STUB[@]}") args=(smoke-image 'IMG=x$$(touch pwned)' MANIFESTS=base/.mise.toml)
+envs=("${STUB[@]}") args=(smoke-image 'IMG=x$(touch pwned)' MANIFESTS=base/.mise.toml)
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "S=x\$(touch pwned)" "$DLOG"'
 case_ smoke-image-img          pass ''                                    <<< 'USER_UID=1000'
-envs=("${STUB[@]}") args=(build-base 'IMAGE_NAME=x$$(touch pwned)')
+envs=("${STUB[@]}") args=(build-base 'IMAGE_NAME=x$(touch pwned)')
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=x\$(touch pwned)" "$DLOG"'
 case_ build-base-tag           pass ''                                    <<< 'USER_UID=1000'
-envs=("${STUB[@]}") args=(delete-base 'IMAGE_NAME=x$$(touch pwned)')
+envs=("${STUB[@]}") args=(delete-base 'IMAGE_NAME=x$(touch pwned)')
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=--filter=reference=x\$(touch pwned)" "$DLOG"'
 case_ delete-ref-literal       pass ''                                    <<< 'USER_UID=1000'
-envs=("${STUB[@]}") args=(delete-base 'IMAGE=x$$(touch pwned)' IMAGE_NAME=n IMAGE_INLINE_CACHE_NAME=c)
+envs=("${STUB[@]}") args=(delete-base 'IMAGE=x$(touch pwned)' IMAGE_NAME=n IMAGE_INLINE_CACHE_NAME=c)
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "A=label=x\$(touch pwned)" "$DLOG"'
 case_ delete-label-literal     pass ''                                    <<< 'USER_UID=1000'
-envs=("${STUB[@]}") args=(smoke-red 'IMAGE_NAME=x$$(touch pwned)')
+envs=("${STUB[@]}") args=(smoke-red 'IMAGE_NAME=x$(touch pwned)')
 post='[ ! -e "$tmp/pwned" ] && grep -qxF "S=x\$(touch pwned)" "$DLOG"'
 case_ smoke-red-args           pass ''                                    <<< 'USER_UID=1000'
 # podman-docker answers .ID as bare hex: accepted, and that id is what runs.
@@ -552,7 +569,7 @@ case_ optin-two-words           fail "^ERROR: DOCKER_SOCKET: $OB"          <<< '
 args=(run-go DOCKER_NESTED=true) envs=("${STUB[@]}") not='^ARG=run$'
 case_ optin-command-line-junk   fail "^ERROR: DOCKER_NESTED: $OB"          <<< 'USER_UID=1000'
 # .env cannot set any of them (shell/command line only).
-for var in DOCKER_SOCKET DOCKER_SOCKET_PATH DOCKER_NESTED PODMAN_SOCKET PODMAN_SOCKET_PATH PODMAN_NESTED DOCKERD_WAIT_SECONDS; do
+for var in DOCKER_SOCKET DOCKER_SOCKET_PATH DOCKER_NESTED PODMAN_SOCKET PODMAN_SOCKET_PATH PODMAN_NESTED DOCKERD_WAIT_SECONDS WORKSPACE; do
     args=(help)
     case_ "env-file-$var"           fail "^\.env:1: $var $SHO"           <<< "$var=1"
 done
@@ -666,11 +683,223 @@ case_ dsock-path-unused-ok      pass '^ARG=bash$'                          <<< '
 # help and check-env stay usable with every one exported, junk included, and ask
 # docker nothing (a $(...) in a value stays data).
 JUNK=(DOCKER_SOCKET=junk DOCKER_NESTED='1 1' PODMAN_SOCKET=yes PODMAN_NESTED=2
-      DOCKER_SOCKET_PATH='a b*' 'PODMAN_SOCKET_PATH=$(shell touch pwned)' 'DOCKERD_WAIT_SECONDS=$(shell touch pwned)')
+      DOCKER_SOCKET_PATH='a b*' 'PODMAN_SOCKET_PATH=$(shell touch pwned)' 'DOCKERD_WAIT_SECONDS=$(shell touch pwned)'
+      'WORKSPACE=$(shell touch pwned) *')
 envs=("${STUB[@]}" "${JUNK[@]}") args=(help) post='[ ! -e "$DLOG" ] && [ ! -e "$tmp/pwned" ]'
 case_ help-optin-junk           pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
 envs=("${STUB[@]}" "${JUNK[@]}") args=(check-env) post='[ ! -e "$tmp/pwned" ]'
 case_ check-env-optin-junk      pass 'docker'                              <<< 'USER_UID=1000'
+
+# --- WORKSPACE: the project mount (stub docker; fixture HOME inside $tmp) ----------
+# HOME is a fixture dir, never the caller's: run-* compares WORKSPACE with the
+# resolved $HOME. STUB_DEVUID = this uid, so only the uid case warns about it.
+WH="$tmp/home"
+mkdir -p "$WH/proj" "$WH/.ssh/x" "$WH/a,b" "$WH/sp ace" "$tmp/outside" "$WH/q'\$(touch\${IFS}pwned)\`touch\${IFS}pwned\`" \
+    "$WH/pro\$x" "$WH/\$(shell touch pwned)" "$WH/d\"q"
+ln -s "$WH/sp ace" "$WH/lsp"
+mkdir -p "$WH/proj2"
+ln -s "$WH/proj" "$WH/link"
+: > "$WH/file"
+WHR="$(realpath -e "$WH")" || { echo "harness: cannot resolve $WH" >&2; exit 2; }
+[ -d "$WHR/proj" ] && [ -L "$WH/link" ] && [ -f "$WH/file" ] || { echo "harness: WORKSPACE fixtures missing" >&2; exit 2; }
+WS=("${STUB[@]}" HOME="$WH" STUB_DEVUID="$(id -u)")
+# shellcheck disable=SC2034  # WS_SEQ is read by the eval'd post checks
+WS_SEQ=(--mount "type=bind,src=$WHR/proj,dst=$WHR/proj" -w "$WHR/proj")
+qwh="$(printf '%s' "$WHR" | sed 's/[][\.*^$()+?{}|]/\\&/g')"
+WSG="^run: WORKSPACE: the container can write $qwh/proj, including \\.git/hooks and \\.git/config: code put there runs as you on the host the next time you use git or make in it\$"
+WSUID='^run: WORKSPACE: owned by uid'
+# Positive: through the symlink, the RESOLVED path, same path inside, -w there; on
+# every run-*, contiguous and exactly 4 more arguments than that target's run with
+# no WORKSPACE under the same fixture HOME (recorded first: no host identity there).
+for t in run-base run-java run-go run-dotnet; do
+    envs=("${WS[@]}") args=("$t") not='^ARG=(--mount|-w)$|WORKSPACE' post="rec_base ws-$t"
+    case_ "$t-ws-none"             pass '^ARG=bash$'                     <<< 'USER_UID=1000'
+    envs=("${WS[@]}") args=("$t" "WORKSPACE=$WH/link") not="$WSUID|ignored"
+    post="has_seq ws-$t 4 \"\${WS_SEQ[@]}\" && [ \"\$(tail -n 2 <<< \"\$out\" | tr '\\n' ' ')\" = \"ARG=$GOOD_ID ARG=bash \" ]"
+    case_ "$t-workspace"           pass "$WSG"                           <<< 'USER_UID=1000'
+done
+# An environment value (Jenkins exports WORKSPACE) is ignored, with one warning, by name only.
+envs=("${WS[@]}" WORKSPACE="$WH/proj") args=(run-java) not='^ARG=(--mount|-w)$|/proj'
+post='[ "$(nargs)" -eq "${BASE_N[ws-run-java]}" ]'
+case_ ws-env-ignored            pass '^run: WORKSPACE from the environment or a makefile is ignored \(CI tools export one\); pass it on the make command line$' <<< 'USER_UID=1000'
+# Warnings (never refusals): the directory's owner is not the image uid; a rootless engine.
+envs=("${WS[@]}" STUB_DEVUID=4242) args=(run-java "WORKSPACE=$WH/proj") post='has_seq ws-run-java 4 "${WS_SEQ[@]}"'
+case_ ws-uid-mismatch           pass "${WSUID} $(id -u) but the image user is uid 4242: .*; build a matching image: make build-java USER_UID=\\\$\\(id -u\\) USER_GID=\\\$\\(id -g\\)\$" <<< 'USER_UID=1000'
+envs=("${WS[@]}" STUB_SECOPTS='[name=seccomp,profile=builtin name=rootless]') args=(run-java "WORKSPACE=$WH/proj")
+post='has_seq ws-run-java 4 "${WS_SEQ[@]}"'
+case_ ws-rootless-warns         pass '^run: WORKSPACE: the Docker engine is rootless or userns-remapped: the project looks root-owned inside' <<< 'USER_UID=1000'
+# A hostile directory name is one literal argument and runs nothing.
+# shellcheck disable=SC2034  # WSQ is read by the eval'd post check
+WSQ="$WHR/q'\$(touch\${IFS}pwned)\`touch\${IFS}pwned\`"
+envs=("${WS[@]}") args=(run-java "WORKSPACE=$WH/q'\$(touch\${IFS}pwned)\`touch\${IFS}pwned\`")
+post='[ ! -e "$tmp/pwned" ] && [ ! -e "$WH/pwned" ] && [ ! -e "$WH/proj/pwned" ] && grep -qxF "ARG=type=bind,src=$WSQ,dst=$WSQ" <<< "$out"'
+case_ ws-hostile-name           pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+# "$PWD" in a directory whose name holds a `$`: the literal name is mounted (make no
+# longer expands a command-line value: `pro$x` used to mount `pro`).
+envs=("${WS[@]}") args=(run-java "WORKSPACE=$WH/pro\$x")
+post='grep -qxF "ARG=type=bind,src=$WHR/pro\$x,dst=$WHR/pro\$x" <<< "$out"'
+case_ ws-dollar-literal         pass '^ARG=bash$'                          <<< 'USER_UID=1000'
+# A directory named `$(shell touch pwned)`: nothing runs at parse time (make's cwd and
+# the fixture home stay clean), on help and on run-java (refused: it has a space).
+for t in help run-java; do
+    envs=("${WS[@]}") args=("$t" "WORKSPACE=$WH/\$(shell touch pwned)")
+    post='[ ! -e "$tmp/pwned" ] && [ ! -e "$WH/pwned" ]'
+    if [ "$t" = help ]; then case_ "ws-shell-dir-$t" pass 'check-env[^ ]* +[^ ]* - Check' <<< 'USER_UID=1000'
+    else case_ "ws-shell-dir-$t" fail "^ERROR: WORKSPACE: a host path for run-\\* $HP" <<< 'USER_UID=1000'; fi
+done
+# The same for any other command-line variable, known or made up: raw text, never run.
+CLX=('IMG=x$(shell touch pwned)' 'MADEUP=$(shell touch pwned)' 'GITHUB_USER=$(shell touch pwned)')
+for t in help run-java; do
+    envs=("${WS[@]}") args=("$t" "${CLX[@]}") post='[ ! -e "$tmp/pwned" ] && [ ! -e "$WH/pwned" ]'
+    case_ "cmdline-raw-$t" pass '' <<< 'USER_UID=1000'
+done
+envs=("${WS[@]}") args=(help 'GPG_SECRET_KEY_FILE=/x$(shell touch pwned)') post='[ ! -e "$tmp/pwned" ]'
+case_ cmdline-raw-key-file      pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
+# Made raw, a command-line variable must still be EXPORTED to recipes, as make does:
+# the push guards read ALLOW_LOCAL_PUSH / ALLOW_GO_PUSH from their environment.
+args=(check-local-push ALLOW_LOCAL_PUSH=1) not='ERROR'
+case_ cmdline-exported-local-push pass ''                                 <<< 'USER_UID=1000'
+args=(check-go-push ALLOW_GO_PUSH=1) not='ERROR'
+case_ cmdline-exported-go-push  pass ''                                    <<< 'USER_UID=1000'
+# ENVIRONMENT values of variables outside RUNTIME_VARS are raw too (IMG is expanded at
+# parse time by the newline guard; MANIFESTS/MODE/ALLOW_* by recipes).
+envs=("${WS[@]}" 'IMG=$(shell touch pwned)' 'MANIFESTS=$(shell touch pwned)' 'MODE=$(shell touch pwned)'
+      'ALLOW_LOCAL_PUSH=$(shell touch pwned)' 'ALLOW_GO_PUSH=$(shell touch pwned)') args=(help)
+post='[ ! -e "$tmp/pwned" ]'
+case_ env-raw-img-manifests     pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
+# The same for the variables expanded only inside a recipe line make -n prints
+# (MANIFESTS in smoke-image, MODE in check-dotnet-support), and for SSH_AUTH_SOCK and
+# HOME, which RUN_CREDS' $(wildcard) expands at parse time under TRUST_CONTAINER=1.
+# Each sets only its own hostile variable (HOME too: it overrides the fixture HOME for
+# this case only).
+envs=("${WS[@]}" 'MANIFESTS=$(shell touch pwned)') args=(-n smoke-image IMG=x)
+post='[ ! -e "$tmp/pwned" ]'
+case_ env-raw-manifests-n       pass 'smoke-image\.sh'                     <<< 'USER_UID=1000'
+envs=("${WS[@]}" 'MODE=$(shell touch pwned)') args=(-n check-dotnet-support)
+post='[ ! -e "$tmp/pwned" ]'
+case_ env-raw-mode-n            pass 'check-dotnet-support\.sh'            <<< 'USER_UID=1000'
+envs=("${WS[@]}" TRUST_CONTAINER=1 'SSH_AUTH_SOCK=$(shell touch pwned)') args=(help)
+post='[ ! -e "$tmp/pwned" ]'
+case_ env-raw-ssh-auth-sock     pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
+envs=("${WS[@]}" TRUST_CONTAINER=1 'HOME=$(shell touch pwned)') args=(help)
+post='[ ! -e "$tmp/pwned" ]'
+case_ env-raw-home              pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
+# MAKEFILES on the command line, even empty, is refused (it becomes an override).
+args=(help MAKEFILES=)
+case_ makefiles-cmdline-empty   fail 'MAKEFILES is set .*refusing to load make code' <<< 'USER_UID=1000'
+# make gives a WORKSPACE inside the ENVIRONMENT's MAKEFLAGS `command line` origin, in
+# every assignment form: ignored, with its own warning (only make's own argv, read
+# from /proc, counts).
+WSMF="^run: WORKSPACE is ignored: its value is not an assignment on this make's command line \\(MAKEFLAGS in the environment, a parent make, or an option argument set it, or it is a := value make expanded\\); pass it as WORKSPACE=<dir> on the command line\$"
+for mf in "WORKSPACE=$WH/proj" "WORKSPACE:=$WH/proj" "WORKSPACE::=$WH/proj" "WORKSPACE+=$WH/proj" "WORKSPACE?=$WH/proj" \
+          "-s WORKSPACE:=$WH/proj" "-- WORKSPACE:=$WH/proj" "WORKSPACE\\ =$WH/proj"; do
+    envs=("${WS[@]}" MAKEFLAGS="$mf") args=(run-java) not='^ARG=(--mount|-w)$|/proj'
+    post='[ "$(nargs)" -eq "${BASE_N[ws-run-java]}" ]'
+    case_ "ws-makeflags-[${mf%%"$WH"*}]" pass "$WSMF" <<< 'USER_UID=1000'
+done
+# A WORKSPACE word on argv that is NOT the effective assignment: an option argument
+# (-I, -sI cluster, --include-dir prefix, -o, -W) or `?=` (whose effective value is
+# not the word's), with a hostile MAKEFLAGS in the environment supplying the value
+# make actually uses: ignored (only the LAST `=`/`:=`/`::=`/`:::=` word whose value
+# equals make's effective value counts).
+mkdir -p "$WH/evil"
+for av in "-I|WORKSPACE=$WH/proj" "-sI|WORKSPACE=$WH/proj" "--include|WORKSPACE=$WH/proj" \
+          "-o|WORKSPACE=$WH/proj" "-W|WORKSPACE=$WH/proj" "WORKSPACE?=$WH/proj"; do
+    IFS='|' read -r -a avw <<< "$av"
+    envs=("${WS[@]}" MAKEFLAGS="WORKSPACE=$WH/evil") args=("${avw[@]}" run-java) not='^ARG=(--mount|-w)$|/evil|/proj'
+    post='[ "$(nargs)" -eq "${BASE_N[ws-run-java]}" ]'
+    case_ "ws-argv-not-effective-[${av%%"$WH"*}]" pass "$WSMF" <<< 'USER_UID=1000'
+done
+# A WORKSPACE= line inside another argument (after a newline) is not an argv word.
+envs=("${WS[@]}" MAKEFLAGS="WORKSPACE=$WH/evil") args=(run-java "FOO=x"$'\n'"WORKSPACE=$WH/evil") not='^ARG=(--mount|-w)$|/evil'
+post='[ "$(nargs)" -eq "${BASE_N[ws-run-java]}" ]'
+case_ ws-argv-newline-word      pass "$WSMF"                               <<< 'USER_UID=1000'
+# An honoured value holding a newline, a backslash and `\n` text compares equal
+# (both sides encoded): it reaches the path checks, which refuse the newline.
+envs=("${WS[@]}") args=(run-java "WORKSPACE=$WH/a\\n"$'\n'"b") not='^ARG=run$|ignored'
+post='[ ! -e "$DLOG" ]'
+case_ ws-argv-encoded-honoured  fail "^ERROR: WORKSPACE: a host path for run-\\* $HP" <<< 'USER_UID=1000'
+# Option-argument skipping, alone: MAKEFLAGS supplies the SAME value as the `-I`
+# argument word, so only the skip (not the equality) can ignore it.
+envs=("${WS[@]}" MAKEFLAGS="WORKSPACE=$WH/proj") args=(-I "WORKSPACE=$WH/proj" run-java) not='^ARG=(--mount|-w)$|/proj'
+post='[ "$(nargs)" -eq "${BASE_N[ws-run-java]}" ]'
+case_ ws-argv-skip-same-value   pass "$WSMF"                               <<< 'USER_UID=1000'
+# Equality, alone: the last accepted word is `=` but a later `+=` changed the
+# effective value; with no MAKEFLAGS only the equality check can ignore it.
+envs=("${WS[@]}") args=("WORKSPACE=$WH/proj" 'WORKSPACE+=x' run-java) not='^ARG=(--mount|-w)$|/proj|ERROR'
+post='[ "$(nargs)" -eq "${BASE_N[ws-run-java]}" ]'
+case_ ws-argv-append-not-equal  pass "$WSMF"                               <<< 'USER_UID=1000'
+# The LAST word is the one make uses: evil then proj mounts proj.
+envs=("${WS[@]}") args=(run-java "WORKSPACE=$WH/evil" "WORKSPACE=$WH/proj") not='/evil|ignored'
+post='grep -qxF "ARG=type=bind,src=$WHR/proj,dst=$WHR/proj" <<< "$out"'
+case_ ws-argv-last-word-wins    pass "$WSG"                                <<< 'USER_UID=1000'
+# make strips leading blanks from the value; so does the comparison.
+envs=("${WS[@]}") args=(run-java "WORKSPACE= $WH/proj") not='ignored'
+post='grep -qxF "ARG=type=bind,src=$WHR/proj,dst=$WHR/proj" <<< "$out"'
+case_ ws-argv-leading-blank     pass "$WSG"                                <<< 'USER_UID=1000'
+# The argv assignment still wins over a hostile MAKEFLAGS when it IS the effective one.
+envs=("${WS[@]}" MAKEFLAGS="WORKSPACE=$WH/evil") args=(run-java "WORKSPACE=$WH/proj") not='/evil'
+post='grep -qxF "ARG=type=bind,src=$WHR/proj,dst=$WHR/proj" <<< "$out"'
+case_ ws-argv-beats-makeflags   pass "$WSG"                                <<< 'USER_UID=1000'
+# A parent make that got WORKSPACE on ITS command line (so the sub-make's MAKEFLAGS
+# carries it too) and passes it on the sub-make's argv: honoured.
+printf '__outer:\n\t@$(MAKE) -s -f Makefile run-java WORKSPACE=$(WORKSPACE)\n' > "$tmp/outer.mk"
+envs=("${WS[@]}") args=(-f outer.mk __outer "WORKSPACE=$WH/proj") not='ignored'
+post='grep -qxF "ARG=type=bind,src=$WHR/proj,dst=$WHR/proj" <<< "$out"'
+case_ ws-parent-make-argv       pass "$WSG"                                <<< 'USER_UID=1000'
+# An environment VALUE holding a newline and a fake MAKEFLAGS= line cannot hide the
+# real argv (cmdline is read NUL-separated).
+envs=("${WS[@]}" FOO=$'x\nMAKEFLAGS=-s WORKSPACE=/nope') args=(run-java "WORKSPACE=$WH/proj")
+post='has_seq ws-run-java 4 "${WS_SEQ[@]}"' not='ignored'
+case_ ws-env-newline-not-argv   pass "$WSG"                                <<< 'USER_UID=1000'
+# The resolved path is checked again right before docker run: a symlink repointed in
+# between (here during the image inspect) is refused. Narrows the window, not closes it.
+ln -sfn "$WH/proj" "$WH/swl"
+envs=("${WS[@]}" STUB_SWAP_LINK="$WH/swl" STUB_SWAP_TO="$WH/proj2") args=(run-java "WORKSPACE=$WH/swl")
+not='^ARG=run$'
+case_ ws-symlink-swapped        fail '^ERROR: WORKSPACE: now resolves to another directory than the one checked \(a symlink changed\); run again$' <<< 'USER_UID=1000'
+# The command line still wins over an unrelated MAKEFLAGS in the environment.
+envs=("${WS[@]}" MAKEFLAGS=s) args=(run-java "WORKSPACE=$WH/proj") post='has_seq ws-run-java 4 "${WS_SEQ[@]}"'
+case_ ws-makeflags-unrelated    pass "$WSG"                                <<< 'USER_UID=1000'
+# Refusals: each names WORKSPACE only (never its value), before docker run; the
+# path refusals need nothing from the image, so they run before the inspect.
+WSNO='^ARG=run$'
+WSPRE='[ "$(ncalls image)" = 0 ] && [ "$(ncalls run)" = 0 ]'
+ws_refuse() {  # ws_refuse NAME VALUE REASON-REGEX [POST]
+    envs=("${WS[@]}") args=(run-java "WORKSPACE=$2") not="$WSNO" post="${4:-$WSPRE}"
+    case_ "$1" fail "$3" <<< 'USER_UID=1000'
+}
+WSREL='^ERROR: WORKSPACE: must be an absolute path: use WORKSPACE="\$PWD" or WORKSPACE=\$HOME/<dir> \(zsh does not expand ~ after =\)$'
+ws_refuse ws-relative        proj              "$WSREL"
+# shellcheck disable=SC2088  # the literal ~ is the point: make never expands it
+ws_refuse ws-tilde-literal   '~/proj'          "$WSREL"
+ws_refuse ws-missing         "$WH/nope"        '^ERROR: WORKSPACE: not an existing directory$'
+ws_refuse ws-regular-file    "$WH/file"        '^ERROR: WORKSPACE: not an existing directory$'
+ws_refuse ws-home-itself     "$WH"             '^ERROR: WORKSPACE: is your home directory itself; give a project directory below it$'
+ws_refuse ws-home-via-dotdot "$WH/proj/.."     '^ERROR: WORKSPACE: is your home directory itself'
+ws_refuse ws-home-parent     "$tmp"            '^ERROR: WORKSPACE: is a parent of your home directory; give a project directory below your home$'
+ws_refuse ws-root            /                 '^ERROR: WORKSPACE: is a parent of your home directory'
+ws_refuse ws-hidden-ssh      "$WH/.ssh/x"      '^ERROR: WORKSPACE: is in a hidden directory of your home \(~/\.ssh, ~/\.gnupg, ~/\.config, \.\.\.\); give a project directory$'
+ws_refuse ws-outside-home    "$tmp/outside"    '^ERROR: WORKSPACE: is outside your home directory; only projects below your home are supported$'
+ws_refuse ws-comma           "$WH/a,b"         '^ERROR: WORKSPACE: may not contain , or " \(docker --mount syntax\); rename the directory$'
+ws_refuse ws-dquote          "$WH/d\"q"        '^ERROR: WORKSPACE: may not contain , or " \(docker --mount syntax\); rename the directory$'
+ws_refuse ws-symlink-to-space "$WH/lsp"        '^ERROR: WORKSPACE: resolves \(through a symlink\) to a path with whitespace, a glob character, , or "; rename the directory$'
+ws_refuse ws-space           "$WH/sp ace"      "^ERROR: WORKSPACE: a host path for run-\\* $HP" '[ ! -e "$DLOG" ]'
+ws_refuse ws-glob            "$WH/pro*"        "^ERROR: WORKSPACE: a host path for run-\\* $HP" '[ ! -e "$DLOG" ]'
+ws_refuse ws-newline         "$WH/a"$'\n'"b"   "^ERROR: WORKSPACE: a host path for run-\\* $HP" '[ ! -e "$DLOG" ]'
+# The image user's home (/home/<DEV_USER>), which the mount would hide: reachable only
+# when the host home is above it, so HOME=/home here (read-only: nothing is written
+# there) and the stub's DEV_USER is an existing directory of /home.
+# Where /home is itself a symlink (or has no user directory) the case cannot be built:
+# it is skipped with the reason printed, not counted.
+wsu="$(find /home -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | grep -E '^[a-z_][a-z0-9_-]*$' | head -n 1 || true)"
+if [ "$(realpath -e /home 2>/dev/null || true)" != /home ] || [ -z "$wsu" ] || [ "$(realpath -e "/home/$wsu" 2>/dev/null || true)" != "/home/$wsu" ]; then
+    printf '  %-30s SKIP: /home is a symlink or has no plain /home/<user> directory here\n' ws-image-home
+else
+    envs=("${STUB[@]}" HOME=/home STUB_DEVUSER="$wsu") args=(run-java "WORKSPACE=/home/$wsu") not="$WSNO"
+    post='[ "$(ncalls image)" = 2 ]'
+    case_ ws-image-home             fail "^ERROR: WORKSPACE: overlaps /home/$wsu, the home of the image user: .*make build-java USER_NAME=<name>\$" <<< 'USER_UID=1000'
+fi
 
 # --- run-* pulls an ABSENT image (image ls -q prints nothing, rc 0), once, never a present one --
 # (The present-image half is the global invariant in case_: zero pulls in every case
@@ -756,7 +985,7 @@ case_ pulled-old-base           fail '^ERROR: cannot read DEV_UID/DEV_GID/DEV_US
 # A hostile image name is ONE literal word after `--` in the pull, and runs nothing.
 # shellcheck disable=SC2034  # H_JIMG is read by the eval'd post check
 H_JIMG="a b'c\$(touch pwned)"
-envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1) args=(run-java "IMAGE_JAVA_NAME=a b'c\$\$(touch pwned)")
+envs=("${STUB[@]}" "${ABSENT[@]}" STUB_PULL_RC=1) args=(run-java "IMAGE_JAVA_NAME=a b'c\$(touch pwned)")
 post='[ ! -e "$tmp/pwned" ] && [ "$(argv_of pull)" = "$(printf "pull\037--\037%s\037" "$H_JIMG")" ]'
 case_ pull-hostile-name         fail 'build it locally: make build-java$'  <<< 'USER_UID=1000'
 # Pull progress (stdout of docker pull) goes to stderr: run-*'s stdout carries only
@@ -775,6 +1004,15 @@ envs=("${STUB[@]}" "${ABSENT[@]}") args=(help) post='[ ! -e "$DLOG" ]'
 case_ pull-help-zero-calls      pass 'check-env[^ ]* +[^ ]* - Check'       <<< 'USER_UID=1000'
 envs=("${STUB[@]}" "${ABSENT[@]}") args=(-n run-java) post='[ ! -e "$DLOG" ]'
 case_ pull-dry-run-zero-calls   pass 'docker pull --'                      <<< 'USER_UID=1000'
+
+# --- REGISTRY_OWNER comes from the Makefile's own checkout, not make's cwd ---------
+# `make -f <repo>/Makefile` run from another project (another GitHub owner).
+mkdir -p "$tmp/other"
+if ! { git -C "$tmp/other" init -q && git -C "$tmp/other" remote add origin https://github.com/other-owner/project.git; }; then
+    echo "harness: cannot create the other-owner repo" >&2; exit 2
+fi
+dir=other args=(-f ../Makefile -f ../probe.mk __owner) not='other-owner'
+case_ owner-from-makefile-dir   pass '^OWNER=\[example-owner\]$'         <<< 'USER_UID=1000'
 
 # --- .env.example: check-env greps it for secrets and runs the loader over it -----
 for line in 'GITHUB_PAT=x' 'run-go: GITHUB_PAT = x' 'define USER_PWD' '  export  ROOT_PWD ?= x'; do

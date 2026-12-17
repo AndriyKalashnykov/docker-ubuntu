@@ -33,18 +33,65 @@ Published images: `ghcr.io/andriykalashnykov/docker-ubuntu-<image>:26.04`, linux
 
 ## Quick start
 
+Open a project as yourself, from the project's directory (this checkout at
+`~/projects/docker-ubuntu`):
+
 ```bash
-make run-java                     # pulls the image if it is not local; your git identity applied
-make run-java TRUST_CONTAINER=1   # + your ssh-agent, gpg-agent, ~/.ssh keys and gh token
-make build-go && make run-go      # go is not published: build it first
+cd ~/projects/my-app
+make -C ~/projects/docker-ubuntu run-java TRUST_CONTAINER=1 WORKSPACE="$PWD"
 ```
 
-`run-*` opens `bash` in a `--rm` container and mounts none of your project files
-(`run-go` mounts the directory you run make from at `~/host_launchdir`). A local image is never re-pulled; update it
-with `docker pull ghcr.io/<owner>/docker-ubuntu-java:26.04` (`<owner>`: your `origin`
-owner, lowercased).
+Expect a `bash` prompt in your project, at the same absolute path as on the host
+(symlinks resolved: with a symlinked home you land in the real path); `git push` over
+ssh and signed commits work as you. The first run pulls the image.
+
+Make it one word: add this function to `~/.bashrc` or `~/.zshrc`, then run `dev` (java)
+or `dev go`, `dev dotnet`, `dev base` in any project:
+
+```bash
+dev() { make -C "$HOME/projects/docker-ubuntu" "run-${1:-java}" TRUST_CONTAINER=1 WORKSPACE="$PWD"; }
+```
+
+> **Both settings give the container your rights.** `TRUST_CONTAINER=1`: any process
+> in it can use your ssh and gpg keys and your `gh` token
+> ([details](#identity-and-credentials)). `WORKSPACE`: it can write your project,
+> including `.git/hooks` and `.git/config`, so code it puts there runs as you on the
+> host the next time you run `git` or `make` in it. Use them only for containers you
+> trust.
+
+```bash
+make run-java                     # no project, no forwarded keys: your git identity only
+make build-go                     # go is not published: build it before run-go
+```
+
+`run-*` opens `bash` in a `--rm` container: files outside `WORKSPACE` are deleted on
+exit (what you do through `DOCKER_SOCKET=1` or `PODMAN_SOCKET=1` happens on the host
+and stays). Without `WORKSPACE` it mounts no project files. A local image is never re-pulled;
+update it with `docker pull ghcr.io/<owner>/docker-ubuntu-java:26.04` (`<owner>`: your
+`origin` owner, lowercased).
 
 ## Use it on a project
+
+With `make run-* WORKSPACE=<dir>` ([Quick start](#quick-start)):
+
+- Give an absolute directory below your home: `WORKSPACE="$PWD"` or
+  `WORKSPACE="$HOME/projects/my-app"`. zsh does not expand `~` after `=`.
+- Refused: projects outside your home, your home itself, its hidden directories
+  (`~/.ssh`, `~/.config`), a path with whitespace, `*`, `?`, `[`, `,` or `"`, and
+  `/home/user` or anything under it (the image user's home; if that is your home,
+  build the image for another name: `make build-java USER_NAME=dev`).
+- Set it on the make command line only, as `WORKSPACE=<dir>`. (`:=` works only for a
+  value without `$`: make expands it first, and the result is ignored.) A `WORKSPACE`
+  in your environment (Jenkins exports one) or in an exported `MAKEFLAGS` is ignored,
+  with a warning.
+- Linux hosts only, with GNU make 4.3 or newer (make reads its own argv from /proc);
+  elsewhere WORKSPACE is ignored with a warning.
+- Your project's `.mise.toml` pins apply inside it: a version the image lacks is
+  downloaded the first time you run the tool (needs network; lost on exit, like every
+  cache). If mise says the config is not trusted, run `mise trust` in the project.
+- Each run starts with empty tool caches (`~/.m2`, the Go module cache, NuGet).
+
+Without credentials (CI, macOS), plain `docker run`:
 
 ```bash
 # Java
@@ -163,6 +210,7 @@ values marked `.env`; make refuses the whole file on any bad line.
 | `GOPRIVATE` | `github.com/<GITHUB_USER>` | `.env`, shell, command line |
 | `USER_UID`, `USER_GID`, `USER_NAME` | `1000`, `1000`, `user` (builds only) | `.env`, shell, command line |
 | `REGISTRY_USER` | `GITHUB_USER`, then the owner | `.env`, shell, command line |
+| `WORKSPACE` | none | command line only |
 | `TRUST_CONTAINER` | off | shell, command line |
 | `DOCKER_SOCKET`, `PODMAN_SOCKET`, `DOCKER_NESTED`, `PODMAN_NESTED` | off | shell, command line |
 | `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE` | none | shell, command line |

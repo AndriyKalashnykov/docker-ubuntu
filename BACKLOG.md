@@ -40,7 +40,7 @@ a change must follow. Remove an item in the change that completes it.
 
 - **`run-*` with a remote Docker daemon mounts the wrong host's paths** — every
   `-v` source `run-*` passes (the `DOCKER_SOCKET_PATH`/`PODMAN_SOCKET_PATH` sockets,
-  secret files, key files, run-go's `$(pwd)`) is checked on the client filesystem
+  secret files, key files, the `WORKSPACE` project dir) is checked on the client filesystem
   (`[ -S ]`, `$(wildcard)`) but resolved by the daemon on ITS host. With
   `DOCKER_HOST` or a `tcp://`/`ssh://` context, the checks pass against local files
   while the daemon mounts whatever sits at those paths remotely (or creates empty
@@ -50,12 +50,12 @@ a change must follow. Remove an item in the change that completes it.
   form. docs/containers.md and the context refusals tell users `docker context use default`.
 
 - **`-v` host paths are not checked for `:`** — `docker run -v SRC:DST[:OPTS]` splits
-  on `:`, so a host path containing one mounts the wrong source or fails. 0 of the 7
+  on `:`, so a host path containing one mounts the wrong source or fails. 0 of the 6
   older bind sites in `run-image` refuse it: `SSH_AUTH_SOCK`, `~/.ssh/id_*`,
-  `HOST_GPG_AGENT_SOCK`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE`, the `$(pwd)`
-  that run-go mounts at `~/host_launchdir` (and the secret-file tmpfs dir under
-  `XDG_RUNTIME_DIR`). The container opt-in socket paths (`DOCKER_SOCKET_PATH`,
-  `PODMAN_SOCKET_PATH`) already do (`sock_gid` refuses `:` and `,`). Fix: extend
+  `HOST_GPG_AGENT_SOCK`, `GPG_SECRET_KEY_FILE`, `GPG_OWNERTRUST_FILE` (and the
+  secret-file tmpfs dir under `XDG_RUNTIME_DIR`). The container opt-in socket paths
+  (`DOCKER_SOCKET_PATH`, `PODMAN_SOCKET_PATH`) already do (`sock_gid` refuses `:` and
+  `,`), and `WORKSPACE` uses `--mount` (`:` is safe there; `,` and `"` are refused). Fix: extend
   `check-host-paths` (or switch those mounts to `--mount type=bind,source=…`, which
   then needs `,` refused instead) with a check-env-test case per site.
 
@@ -154,9 +154,8 @@ a change must follow. Remove an item in the change that completes it.
     path fails;
   - the Trivy `ssl-cert-snakeoil` allow rule in `trivy-secret.yaml` is path-only too.
 - **`--volumes-from` a `run-*` container carries `/run/secrets/*`** (pre-existing) —
-  any container started with it reads the PAT and passwords; `run-go`'s fixed
-  `--name docker-ubuntu-go` makes it easy to target. Needs docker access (root on
-  the host), so document it or drop the fixed name.
+  any container started with it reads the PAT and passwords. Needs docker access
+  (root on the host), so document it (no `run-*` sets a fixed `--name` any more).
 - **Four defence-in-depth reader checks have no smoke leg** — the ownership/symlink
   checks on the reader side (`entry.sh` and `.bashrc` before exporting `GNUPGHOME`,
   `.bashrc` before `ssh-add`, `gpg-rt` before running gpg) are not RED-proven, so a

@@ -242,8 +242,9 @@ make delete-java                   # remove only this repo's java image
 
 - Every run: a Trivy secret scan of the whole repository, and `ci-pass`, the single
   required check.
-- When image inputs, `README.md` or `docs/` change (always on a tag): `make lint` and a
-  Trivy filesystem scan.
+- When image inputs or `docs/` change (always on a tag): `make lint`; the Trivy
+  filesystem vulnerability scan runs only when image inputs change. A change to
+  `README.md` alone runs only the secret scan.
 - When image inputs change (always on a tag): all four images are built, smoke-tested
   offline (every pinned tool at its version) and secret-scanned. base and dotnet also
   fail on a fixable CRITICAL/HIGH CVE in OS packages (java adds none to base's, so the
@@ -260,8 +261,10 @@ make delete-java                   # remove only this repo's java image
   again: it reuses the digest `:sha-<7>` already has (only when that image's
   `org.opencontainers.image.revision` label is this commit) and builds java and
   dotnet on that published base. `:26.04`/`:latest` move only forward in `main`'s
-  history: only when the commit they point at now (their image's revision label)
-  is an ancestor of this run's commit, asked of GitHub's compare API. Re-running an
+  history, and only after `:sha-<7>` is signed: only when the commit they point at
+  now (their image's revision label) is an ancestor of this run's commit, asked of
+  GitHub's compare API (a tag that does not exist yet, or whose image predates the
+  label, is moved). Re-running an
   older commit, a diverged history or an unknown commit publishes `:sha-<7>` alone
   and leaves them where they are (the run shows a warning); a run that a docs-only
   push overtook still moves them, since that push publishes nothing. A `v*` tag run

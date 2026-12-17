@@ -92,7 +92,7 @@ jobs:
       # downloads have no --max-time. The version cosign-installer v4.1.4 pinned
       # (its `cosign-release` default). Held 7 days by renovate.json.
       # renovate: datasource=github-releases depName=sigstore/cosign
-      COSIGN_VERSION: v3.1.5
+      COSIGN_VERSION: v3.1.6
       # Registry reads in scripts/publish-image.sh (manifest/config reads, tag
       # copies, and the GitHub reads of a floating-tag move: this run's commit, the
       # compare of the tag's commit): a read takes ~1-2 s. One read, every attempt timing

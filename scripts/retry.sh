@@ -62,14 +62,28 @@
 #
 # Signals. Every attempt runs under timeout(1), also when RETRY_ATTEMPT_TIMEOUT is 0
 # (then `timeout 0`: no limit). timeout makes itself a process-group leader
-# (measured on GNU coreutils, a duration of 0 included), so the attempt, its
-# children and grandchildren are one group, which a timeout kills whole. The attempt
-# runs in the background and is waited for, so a SIGINT (Ctrl-C reaches this
-# script's group, not the attempt's) or a SIGTERM to this script is handled at once:
-# TERM goes to the attempt's whole group (or to the sleep between attempts), this
-# script waits for timeout(1) to exit (it KILLs what is left RETRY_KILL_GRACE s later), then exits
-# 130 (INT) or 143 (TERM). The command reads this script's stdin (a background job
-# would otherwise get /dev/null).
+# (measured on GNU coreutils and on uutils coreutils 0.10.0, Ubuntu 26.04's default
+# `timeout`, a duration of 0 included), so the attempt, its children and
+# grandchildren are one group. The two implementations differ on --kill-after:
+# GNU KILLs the whole group, uutils 0.10.0 only its direct child (measured: a
+# TERM-ignoring grandchild kept tee's pipe open and the attempt hung past its
+# timeout under uutils, not under GNU). So timeout(1) is not trusted to clean up:
+# a small bash wrapper starts it in the background, writes its pid (= the group id)
+# to a pid file, waits for it, and then KILLs whatever is left of that group,
+# whichever implementation ran. Nothing the command started survives its attempt
+# (a daemon it forks is killed too). The attempt runs in the background and is
+# waited for, so a SIGINT (Ctrl-C reaches this script's group, not the attempt's)
+# or a SIGTERM to this script is handled at once: TERM goes to the attempt's whole
+# group (or to the sleep between attempts), this script waits for the wrapper,
+# whose sweep KILLs what is left, then exits 130 (INT) or 143 (TERM). A signal that
+# lands before the wrapper has written the pid file: the handler polls it for 1 s,
+# then TERMs the wrapper itself, which forwards TERM to the group once it knows it.
+#
+# STDIN. The command reads this script's stdin (a background job would otherwise get
+# /dev/null), and attempt 1 consumes it: a retried attempt reads EOF. A command
+# that needs input must produce it itself (a file argument, a here-string inside a
+# `bash -c`); never pipe into this helper. scripts/check-net-retry.sh refuses a
+# pipe into a helper in a workflow step.
 #
 # Messages (stderr): "<name>: attempt i/N", "<name>: attempt i/N failed (exit rc): <last
 # error line>", "<name>: retrying in Ws", on success "<name>: succeeded (attempt i/N)
@@ -144,9 +158,19 @@ on_signal() {
   echo "$name: interrupted by SIG$1 during attempt $i/$attempts: stopping it" >&2
   if [ -n "$spid" ]; then kill -TERM "$spid" 2>/dev/null || true; fi
   if [ -n "$bpid" ]; then
-    tpid="$(cat "$pidf" 2>/dev/null || true)"
+    # The wrapper writes the pid file right after it forks timeout(1); a signal can
+    # land before that. Poll for up to 1 s, then TERM the wrapper (and tee), whose
+    # trap forwards TERM to the group as soon as it knows it.
+    local _k
+    for _k in 1 2 3 4 5 6 7 8 9 10; do
+      tpid="$(cat "$pidf" 2>/dev/null || true)"
+      if [[ $tpid =~ ^[0-9]+$ ]]; then break; fi
+      sleep 0.1
+    done
     if [[ $tpid =~ ^[0-9]+$ ]]; then
       kill -TERM -- "-$tpid" 2>/dev/null || kill -TERM "$tpid" 2>/dev/null || true
+    else
+      pkill -TERM -P "$bpid" 2>/dev/null || true
     fi
     wait "$bpid" 2>/dev/null || true
   fi
@@ -156,12 +180,27 @@ trap 'on_signal INT 130' INT
 trap 'on_signal TERM 143' TERM
 
 # attempt CMD...: one attempt. stdout -> fd 3 (FILE or stderr); stderr -> tee (live
-# on stderr + this attempt's log). The small bash writes its own pid, then execs
-# timeout(1) under that pid: the attempt's process-group id, for on_signal. Exits
-# with timeout's status after tee has drained, so the log is complete when read.
+# on stderr + this attempt's log). The wrapper bash starts timeout(1) in the
+# background (stdin passed on explicitly), writes timeout's pid (its process-group
+# id) to the pid file for on_signal, waits for it, then KILLs what is left of that
+# group (uutils timeout leaves grandchildren behind), so tee sees EOF and the log is
+# complete when read. A TERM to the wrapper (on_signal's fallback) is forwarded to
+# the group. Exits with timeout's status.
+# shellcheck disable=SC2016 # the wrapper's $t/$0/$@ expand in the child bash
+WRAPPER='t=""
+trap '"'"'if [ -n "$t" ]; then kill -TERM -- "-$t" 2>/dev/null || kill -TERM "$t" 2>/dev/null; fi'"'"' TERM
+"$@" <&0 &
+t=$!
+printf "%s" "$t" >"$0"
+rc=0
+while :; do
+  if wait "$t"; then rc=0; else rc=$?; fi
+  kill -0 "$t" 2>/dev/null || break
+done
+kill -KILL -- "-$t" 2>/dev/null
+exit "$rc"'
 attempt() {
-  # shellcheck disable=SC2016 # $$ and $0 expand in the child bash
-  bash -c 'printf "%s" "$$" >"$0"; exec "$@"' "$pidf" timeout --kill-after="$grace" "$tmo" "$@" \
+  bash -c "$WRAPPER" "$pidf" timeout --kill-after="$grace" "$tmo" "$@" \
     2>&1 1>&3 3>&- | tee "$log" >&2
   return "${PIPESTATUS[0]}"
 }

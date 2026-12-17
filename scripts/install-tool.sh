@@ -18,10 +18,14 @@
 # Per tool: download the release asset and the release's checksums file, verify the
 # asset's sha256 against it, install the binary into INSTALL_TOOL_DIR, assert its
 # own version output reports the pin, and append INSTALL_TOOL_DIR to $GITHUB_PATH
-# when that is set. Every download is one curl with its own retries
-# (--retry-all-errors: a reset, a 5xx, a timeout), a per-transfer --max-time and a
-# stall guard (under 1 KiB/s for 30 s is aborted, then retried), so a hang cannot
-# eat the job.
+# when that is set. Every download runs through scripts/retry.sh (the one retry
+# helper: bounded attempts, a per-attempt timeout with a kill, a ::warning per
+# retried attempt, an HTTP 404 permanent), each attempt ONE curl with its own retry
+# OFF, a per-transfer --max-time and a stall guard (under 1 KiB/s for 30 s is
+# aborted, then retried by the helper), so a hang cannot eat the job and a retried
+# green is visible in the run. Not curl's --retry: its retries are silent, and
+# with --retry-max-time below --max-time a transfer that ran into --max-time was
+# never retried at all (measured, curl 8.18: --retry-max-time 60 --max-time 120).
 #
 # TRUST. The checksums file comes from the same release as the asset, so the sha256
 # check proves INTEGRITY (an intact, complete download of what the release holds),
@@ -43,20 +47,21 @@
 #   INSTALL_TOOL_DOWNLOAD_BASE  release download URL prefix, ".../<tag>/<file>" is
 #                               appended (default: the tool's GitHub releases; the
 #                               tests point it at file://)
-#   INSTALL_TOOL_CURL_RETRIES        curl --retry                          (default 6)
-#   INSTALL_TOOL_CURL_RETRY_DELAY    curl --retry-delay, seconds           (default 5)
-#   INSTALL_TOOL_CURL_RETRY_MAX_TIME curl --retry-max-time, seconds        (default 60)
-#   INSTALL_TOOL_CURL_MAX_TIME       curl --max-time per transfer, seconds (default 120:
+#   INSTALL_TOOL_FETCH_ATTEMPTS      attempts per download, 1-99           (default 3)
+#   INSTALL_TOOL_FETCH_WAITS         seconds between them               (default "5 15")
+#   INSTALL_TOOL_CURL_MAX_TIME       curl --max-time per attempt, seconds  (default 90:
 #                                    the ~60 MB trivy tarball took a few seconds here)
 #   INSTALL_TOOL_CURL_CONNECT_TIMEOUT curl --connect-timeout, seconds      (default 10)
+#   The helper's per-attempt timeout is INSTALL_TOOL_CURL_MAX_TIME + 15 s (a backstop
+#   behind curl's own --max-time), kill grace 5 s.
 #   INSTALL_TOOL_VERIFY_ATTEMPT_TIMEOUT  seconds per `cosign verify-blob` attempt under
 #                                    scripts/retry.sh (3 attempts; it
 #                                    fetches the Sigstore trust root)      (default 60)
 #   INSTALL_TOOL_VERIFY_WAITS        seconds between those attempts   (default "5 10")
-# Budget: one download, every retry used = --retry-max-time (a retry may START until
-# then) + --max-time (that last transfer) + --retry-delay = 60 + 120 + 5 = 185 s.
-#   cosign: 2 downloads = 370 s.  trivy: 2 downloads = 370 s; with --verify-signature
-#   + 1 bundle download (185 s) + verify 3 x (60 + 30) + 5 + 10 = 285 s = 840 s.
+# Budget: one download, every attempt timing out = attempts x (max-time + 15 + 5
+# kill grace) + waits = 3 x (90 + 15 + 5) + 5 + 15 = 350 s.
+#   cosign: 2 downloads = 700 s.  trivy: 2 downloads = 700 s; with --verify-signature
+#   + 1 bundle download (350 s) + verify 3 x (60 + 30) + 5 + 10 = 285 s = 1335 s.
 # Exit: 0 installed; 1 download, signature, checksum, archive or version failure;
 # 2 usage or a bad tunable.
 set -euo pipefail
@@ -86,11 +91,13 @@ if [ "$verify" = 1 ] && [ -z "$signer" ]; then
   echo "$me: --verify-signature: no signer identity is known for $tool" >&2; exit 2
 fi
 
-for v in INSTALL_TOOL_CURL_RETRIES INSTALL_TOOL_CURL_RETRY_DELAY INSTALL_TOOL_CURL_RETRY_MAX_TIME \
-         INSTALL_TOOL_CURL_MAX_TIME INSTALL_TOOL_CURL_CONNECT_TIMEOUT INSTALL_TOOL_VERIFY_ATTEMPT_TIMEOUT; do
+for v in INSTALL_TOOL_FETCH_ATTEMPTS INSTALL_TOOL_CURL_MAX_TIME INSTALL_TOOL_CURL_CONNECT_TIMEOUT INSTALL_TOOL_VERIFY_ATTEMPT_TIMEOUT; do
   val="${!v:-}"
-  [ -z "$val" ] || [[ $val =~ ^[0-9]{1,5}$ ]] || { echo "$me: $v must be a whole number (seconds or a count), got '$val'" >&2; exit 2; }
+  [ -z "$val" ] || [[ $val =~ ^[1-9][0-9]{0,4}$ ]] || { echo "$me: $v must be a whole number >= 1 (seconds or a count), got '$val'" >&2; exit 2; }
 done
+fetch_attempts="${INSTALL_TOOL_FETCH_ATTEMPTS:-3}"
+fetch_waits="${INSTALL_TOOL_FETCH_WAITS-5 15}"
+max_time="${INSTALL_TOOL_CURL_MAX_TIME:-90}"
 dest="${INSTALL_TOOL_DIR:-${RUNNER_TEMP:?set RUNNER_TEMP or INSTALL_TOOL_DIR}/${tool}-bin}"
 base="${INSTALL_TOOL_DOWNLOAD_BASE:-$def_base}"
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -98,14 +105,18 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# fetch FILE: one download through scripts/retry.sh; curl's own retry stays off
+# (--retry 0), so every retry is the helper's (visible, stop list, timeout). A 404
+# is permanent (the pinned release has no such file); anything else is retried.
 fetch() {
+  local rc=0
   echo "$me: downloading $base/$tag/$1" >&2
-  curl -fsSL --show-error \
-    --retry "${INSTALL_TOOL_CURL_RETRIES:-6}" --retry-delay "${INSTALL_TOOL_CURL_RETRY_DELAY:-5}" --retry-all-errors \
-    --retry-max-time "${INSTALL_TOOL_CURL_RETRY_MAX_TIME:-60}" --max-time "${INSTALL_TOOL_CURL_MAX_TIME:-120}" \
-    --connect-timeout "${INSTALL_TOOL_CURL_CONNECT_TIMEOUT:-10}" --speed-limit 1024 --speed-time 30 \
-    -o "$work/$1" "$base/$tag/$1" \
-    || { echo "ERROR: $me: download of $base/$tag/$1 failed (after curl's retries)" >&2; exit 1; }
+  RETRY_ATTEMPTS="$fetch_attempts" RETRY_WAITS="$fetch_waits" RETRY_ATTEMPT_TIMEOUT="$((max_time + 15))" RETRY_KILL_GRACE=5 \
+    "$here/retry.sh" --name "$me: download $1" --permanent 'returned error: 404' \
+    -- curl -fsSL --show-error --retry 0 --max-time "$max_time" \
+       --connect-timeout "${INSTALL_TOOL_CURL_CONNECT_TIMEOUT:-10}" --speed-limit 1024 --speed-time 30 \
+       -o "$work/$1" "$base/$tag/$1" || rc=$?
+  [ "$rc" -eq 0 ] || { echo "ERROR: $me: download of $base/$tag/$1 failed (scripts/retry.sh exit $rc)" >&2; [ "$rc" -eq 2 ] && exit 2; exit 1; }
 }
 fetch "$sums"
 if [ "$verify" = 1 ]; then

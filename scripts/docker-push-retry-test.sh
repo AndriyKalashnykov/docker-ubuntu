@@ -8,21 +8,24 @@
 #                          PUSH_DIGESTS for the Nth push, else DIG_A; PUSH_LINE=none
 #                          prints no digest line, =two prints it twice, =other names
 #                          another tag) and records the tag in $REMOTE
-#   image inspect ... REF  prints LOCAL_DIGESTS (default REPO@DIG_A); with a
-#                          revision-label format, LOCAL_REVISION (default REV)
+#   image inspect ... REF  prints LOCAL_DIGESTS (default REPO@DIG_A); with the
+#                          label format, "LOCAL_REVISION LOCAL_TITLE" (defaults: REV
+#                          and the last path segment of the repository)
 #   tag A B                recorded only
 #   pull -- REF            fails the first PULL_FAILS calls (PULL_ERR); image inspect
 #                          of a repo@digest ref succeeds only when PRESENT=1
 #   buildx imagetools inspect --format F REF   fails the first INSPECT_FAILS calls
 #                          (INSPECT_ERR), then prints {"digest":D} or "ERROR: REF: not found";
-#                          for the .Image format, a config whose revision label is
-#                          REMOTE_REVISION (default REV; set empty = an empty label)
-#   buildx imagetools create --tag REPO:TAG REPO@D   writes D for TAG (CREATE_NOOP=1:
+#                          for the .Image format of REPO@D, a config whose revision
+#                          label is D's entry in REMOTE_REVISIONS ("D=rev,D=rev"),
+#                          else REMOTE_REVISION (default REV; empty = an empty label)
+#   buildx imagetools create --tag REPO:TAG REPO@D   fails the first CREATE_FAILS
+#                          calls (CREATE_ERR), then writes D for TAG (CREATE_NOOP=1:
 #                          not; CREATE_LAG=N: only after N read-backs of that tag)
-# A stub `git` answers `ls-remote origin REF REF^{}` with GIT_LS (default: REV for
-# refs/heads/main), fails the first GIT_FAILS calls (GIT_ERR). publish-image.sh
-# runs with PUBLISH_REVISION=REV and PUBLISH_REF=refs/heads/main unless a case says
-# otherwise. Stub `sleep` and `timeout` record their arguments; `timeout` runs the
+# A stub `gh` answers `gh api repos/<repo>/compare/A...B --jq .status` with
+# GH_STATUS (default ahead), fails the first GH_FAILS calls (GH_ERR, exit 1).
+# publish-image.sh runs with PUBLISH_REVISION=REV, PUBLISH_REF=refs/heads/main and
+# PUBLISH_REPO=o/r unless a case says otherwise. Stub `sleep` and `timeout` record their arguments; `timeout` runs the
 # command, or with TIMEOUT_RC set returns that at once (a timed-out attempt). Every
 # case asserts the exit code, stdout (exactly the digest, or empty), the docker
 # calls that matter and a message.
@@ -57,7 +60,8 @@ case "$1 ${2:-}" in
   "image inspect")
     ref="${*: -1}"
     # publish-image.sh's local revision-label read
-    case "$*" in *image.revision*) printf '%s\n' "${LOCAL_REVISION-$REV}"; exit 0 ;; esac
+    r="${ref%:*}"
+    case "$*" in *image.revision*) printf '%s %s\n' "${LOCAL_REVISION-$REV}" "${LOCAL_TITLE-${r##*/}}"; exit 0 ;; esac
     # a repo@digest ref (docker-pull-retry.sh's presence check) is local only if PRESENT=1
     if [[ $ref == *@* ]]; then [ "${PRESENT:-0}" = 1 ]; exit; fi
     printf '%s\n' "${LOCAL_DIGESTS:-${ref%:*}@$DIG_A}" ;;
@@ -73,7 +77,10 @@ case "$1 ${2:-}" in
         n=$(cnt 'buildx imagetools inspect')
         if [ "$n" -le "${INSPECT_FAILS:-0}" ]; then echo "${INSPECT_ERR:-ERROR: stub: EOF}" >&2; exit 1; fi
         if [ "$5" = '{{json .Image}}' ]; then
-          printf '{"architecture":"amd64","config":{"Labels":{"org.opencontainers.image.revision":"%s"}}}\n' "${REMOTE_REVISION-$REV}"
+          rv="${REMOTE_REVISION-$REV}"
+          IFS=, read -r -a rvs <<<"${REMOTE_REVISIONS:-}"
+          for p in "${rvs[@]}"; do [ "${p%%=*}" = "${ref##*@}" ] && rv="${p#*=}"; done
+          printf '{"architecture":"amd64","config":{"Labels":{"org.opencontainers.image.revision":"%s"}}}\n' "$rv"
           exit 0
         fi
         tag="${ref##*:}"
@@ -87,6 +94,8 @@ case "$1 ${2:-}" in
         else echo "ERROR: $ref: not found" >&2; exit 1; fi ;;
       create)
         # create --tag REPO:TAG REPO@D
+        n=$(cnt 'buildx imagetools create')
+        if [ "$n" -le "${CREATE_FAILS:-0}" ]; then echo "${CREATE_ERR:-ERROR: stub: EOF}" >&2; exit 1; fi
         tag="${5##*:}" d="${6##*@}"
         if [ "${CREATE_NOOP:-0}" != 1 ]; then printf '%s' "$d" >"$REMOTE/$tag.pending"; fi ;;
       *) echo "stub: unexpected docker $*" >&2; exit 99 ;;
@@ -94,15 +103,13 @@ case "$1 ${2:-}" in
   *) echo "stub: unexpected docker $*" >&2; exit 99 ;;
 esac
 STUB
-cat >"$TMP/bin/git" <<'STUB'
+cat >"$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
-printf 'git %s\n' "$*" >>"$STUB_LOG"
-[ "$1" = -C ] && shift 2
-[ "$1" = ls-remote ] || { echo "stub: unexpected git $*" >&2; exit 99; }
-n=$(grep -c '^git ' "$STUB_LOG" || true)
-if [ "$n" -le "${GIT_FAILS:-0}" ]; then echo "${GIT_ERR:-fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com}" >&2; exit 128; fi
-# GIT_LS: the remote's answer, "sha<TAB>ref" lines ('\t' and '\n' escapes); default: $3 at $REV
-printf '%b' "${GIT_LS-$REV\t$3\n}"
+printf 'gh %s\n' "$*" >>"$STUB_LOG"
+[ "$1 $3 $4" = "api --jq .status" ] && [[ $2 == repos/*/compare/*...* ]] || { echo "stub: unexpected gh $*" >&2; exit 99; }
+n=$(grep -c '^gh ' "$STUB_LOG" || true)
+if [ "$n" -le "${GH_FAILS:-0}" ]; then echo "${GH_ERR:-Get \"https://api.github.com/repos/o/r/compare\": read: connection reset by peer}" >&2; exit 1; fi
+echo "${GH_STATUS:-ahead}"
 STUB
 cat >"$TMP/bin/timeout" <<'STUB'
 #!/usr/bin/env bash
@@ -113,7 +120,7 @@ exec "$@"
 STUB
 # shellcheck disable=SC2016 # literal stub body
 printf '%s\n' '#!/usr/bin/env bash' 'printf "sleep %s\n" "$*" >>"$STUB_LOG"' >"$TMP/bin/sleep"
-chmod +x "$TMP/bin/docker" "$TMP/bin/git" "$TMP/bin/timeout" "$TMP/bin/sleep"
+chmod +x "$TMP/bin/docker" "$TMP/bin/gh" "$TMP/bin/timeout" "$TMP/bin/sleep"
 
 DIG_A="sha256:$(printf 'a%.0s' {1..64})"
 DIG_B="sha256:$(printf 'b%.0s' {1..64})"
@@ -137,11 +144,11 @@ run_case() {
   fi
   local so rc=0 calls ok=1
   so="$(env -u DOCKER_PUSH_ATTEMPTS -u DOCKER_PUSH_WAITS -u DOCKER_PUSH_ATTEMPT_TIMEOUT -u RETRY_ATTEMPTS \
-        -u RETRY_WAITS -u RETRY_ATTEMPT_TIMEOUT -u RETRY_KILL_GRACE -u GITHUB_ACTIONS -u GITHUB_SHA -u GITHUB_REF \
+        -u RETRY_WAITS -u RETRY_ATTEMPT_TIMEOUT -u RETRY_KILL_GRACE -u GITHUB_ACTIONS -u GITHUB_SHA -u GITHUB_REF -u GITHUB_REPOSITORY \
         -u REGISTRY_READ_ATTEMPTS -u REGISTRY_READ_WAITS -u REGISTRY_READ_ATTEMPT_TIMEOUT -u REGISTRY_READ_KILL_GRACE \
         -u REGISTRY_READBACK_ATTEMPTS -u REGISTRY_READBACK_WAIT \
         PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" REMOTE="$TMP/remote" DIG_A="$DIG_A" REV="$REV" \
-        PUBLISH_REVISION="$REV" PUBLISH_REF=refs/heads/main "${envs[@]}" "$@" 2>"$TMP/err")" || rc=$?
+        PUBLISH_REVISION="$REV" PUBLISH_REF=refs/heads/main PUBLISH_REPO=o/r "${envs[@]}" "$@" 2>"$TMP/err")" || rc=$?
   calls=$(grep -cE -- "$cre" "$TMP/log" || true)
   [ "$rc" = "$want_rc" ] && [ "$so" = "$want_so" ] && [ "$calls" = "$wcalls" ] && grep -qE -- "$want" "$TMP/err" || ok=0
   if [ "$ok" = 1 ]; then
@@ -251,30 +258,74 @@ run_case pub-no-revision            2 ''       'PUBLISH_REVISION .* must be a fu
 run_case pub-revision-from-github-sha 0 "$DIG_A" 'pushing it' '^docker push' 1 - PUBLISH_REVISION= "GITHUB_SHA=$REV" \
   -- "$PUB" "$R" 26.04 sha-1234567
 
-# --- floating tags move only when this commit is the ref's remote head ------------
-run_case pub-not-head-keeps-floating 0 "$DIG_A" "no longer the head of refs/heads/main: NOT moving 26.04 latest" \
-  '^docker (push|buildx imagetools create)' 1 - "GIT_LS=$OTHER\\trefs/heads/main\\n" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-remote_is sha-1234567 "$DIG_A"; remote_is 26.04 '<absent>'; remote_is latest '<absent>'
-run_case pub-not-head-gha-warning   0 "$DIG_B" '^::warning title=publish::.*NOT moving 26.04 latest' '^docker (push|buildx imagetools create)' 0 \
-  "sha-1234567=$DIG_B,26.04=$DIG_A,latest=$DIG_A" GITHUB_ACTIONS=true "GIT_LS=$OTHER\\trefs/heads/main\\n" \
+# --- floating tags move only FORWARD (the current tag's commit is an ancestor) ----
+# A re-run of an OLDER commit: latest is at OTHER's image, REV is behind it -> kept.
+run_case pub-backwards-rerun-keeps   0 "$DIG_B" "NOT moving 26.04" '^docker (push|buildx imagetools create)' 0 \
+  "sha-1234567=$DIG_B,26.04=$DIG_A,latest=$DIG_A" "REMOTE_REVISIONS=$DIG_A=$OTHER,$DIG_B=$REV" GH_STATUS=behind \
   -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
 remote_is 26.04 "$DIG_A"; remote_is latest "$DIG_A"
-run_case pub-ref-gone-keeps-floating 0 "$DIG_A" "is at '<absent>' on the remote" '^docker buildx imagetools create' 0 - \
-  GIT_LS= -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-annotated-tag-peeled   0 "$DIG_A" 'refs/tags/v1.2.3 is at .0123456789abcdef' '^docker buildx imagetools create' 2 - \
-  PUBLISH_REF=refs/tags/v1.2.3 "GIT_LS=$OTHER\\trefs/tags/v1.2.3\\n$REV\\trefs/tags/v1.2.3^{}\\n" \
+grep -qxF "gh api repos/o/r/compare/$OTHER...$REV --jq .status" "$TMP/log" && { pass=$((pass + 1)); echo "ok     compare asks <current>...<this run>"; } \
+  || { failn=$((failn + 1)); echo "FAIL   compare argv"; cat "$TMP/log"; }
+run_case pub-backwards-gha-warning   0 "$DIG_B" '^::warning title=publish::.*is .behind. relative to it.*NOT moving latest' '^docker buildx imagetools create' 0 \
+  "sha-1234567=$DIG_B,26.04=$DIG_A,latest=$DIG_A" "REMOTE_REVISIONS=$DIG_A=$OTHER,$DIG_B=$REV" GH_STATUS=behind GITHUB_ACTIONS=true \
   -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-grep -qF "ls-remote origin refs/tags/v1.2.3 refs/tags/v1.2.3^{}" "$TMP/log" && { pass=$((pass + 1)); echo "ok     ls-remote asks for the ref and its peeled ^{}"; } \
-  || { failn=$((failn + 1)); echo "FAIL   ls-remote argv"; cat "$TMP/log"; }
-run_case pub-lightweight-tag-head   0 "$DIG_A" 'pointing it at' '^docker buildx imagetools create' 2 - \
-  PUBLISH_REF=refs/tags/v1.2.3 "GIT_LS=$REV\\trefs/tags/v1.2.3\\n" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-ls-remote-transient    0 "$DIG_A" 'git ls-remote .*attempts=2' '^docker buildx imagetools create' 2 - GIT_FAILS=1 \
+# A docs-only commit landed during this publish (this commit is no longer main's
+# head, and the docs commit publishes nothing): the tags were at an OLDER image
+# commit (OTHER), REV is ahead of it -> they still move.
+run_case pub-overtaken-by-docs-moves 0 "$DIG_A" 'an ancestor of .* \(ahead\): moving it forward' '^docker buildx imagetools create' 2 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=ahead -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+remote_is 26.04 "$DIG_A"; remote_is latest "$DIG_A"
+run_case pub-diverged-keeps          0 "$DIG_A" "is 'diverged' relative to it.*NOT moving 26.04" '^docker buildx imagetools create' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=diverged -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+remote_is latest "$DIG_B"
+run_case pub-unknown-commit-keeps    0 "$DIG_A" "is 'unknown' relative to it" '^docker buildx imagetools create' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 'GH_ERR=gh: Not Found (HTTP 404)' \
   -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-ls-remote-fails        1 ''       'cannot read refs/heads/main from the remote' '^docker buildx imagetools create' 0 - GIT_FAILS=9 \
+run_case pub-missing-label-moves     0 "$DIG_A" 'has no org.opencontainers.image.revision label .*: moving it' '^(docker buildx imagetools create|gh )' 2 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+remote_is latest "$DIG_A"
+run_case pub-same-commit-moves       0 "$DIG_A" "already this commit's build" '^(docker buildx imagetools create|gh )' 2 \
+  "26.04=$DIG_B,latest=$DIG_B" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-absent-floating-no-compare 0 "$DIG_A" 'does not exist yet: creating it' '^gh ' 0 - -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-compare-transient       0 "$DIG_A" 'gh api compare .*attempts=2' '^docker buildx imagetools create' 2 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=1 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-compare-fails           1 ''       'cannot ask GitHub whether' '^docker buildx imagetools create' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-compare-401-permanent   1 ''       'permanent error' '^gh ' 1 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 'GH_ERR=gh: Bad credentials (HTTP 401)' \
   -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-compare-odd-status      1 ''       "answered 'weird', not ahead" '^docker buildx imagetools create' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=weird -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-label-not-a-commit-keeps 0 "$DIG_A" "carries org.opencontainers.image.revision='v1', not a commit" '^(docker buildx imagetools create|gh )' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=v1" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+# Floating tags move only from refs/heads/main: a v* tag run publishes sha-<7> only.
+run_case pub-tag-ref-no-floating     0 "$DIG_A" 'move only from refs/heads/main, not from refs/tags/v1.2.3' '^(docker buildx imagetools create|gh )' 0 - \
+  PUBLISH_REF=refs/tags/v1.2.3 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+remote_is sha-1234567 "$DIG_A"; remote_is latest '<absent>'
+run_case pub-other-branch-no-floating 0 "$DIG_A" 'move only from refs/heads/main' '^docker buildx imagetools create' 0 - \
+  PUBLISH_REF=refs/heads/dev -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
 run_case pub-no-ref                 2 ''       'PUBLISH_REF .* must be refs/heads' '^docker' 0 - PUBLISH_REF= \
   -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-key-only-needs-no-ref  0 "$DIG_A" 'pushing it' '^git' 0 - PUBLISH_REF= -- "$PUB" "$R" 26.04 sha-1234567
+run_case pub-no-repo                2 ''       'PUBLISH_REPO .* must be <owner>/<name>' '^docker' 0 - PUBLISH_REPO= \
+  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-key-only-needs-no-ref  0 "$DIG_A" 'pushing it' '^gh' 0 - PUBLISH_REF= PUBLISH_REPO= -- "$PUB" "$R" 26.04 sha-1234567
+
+# --- the tag copy: only buildx's own ": not found" is permanent ---------------------
+run_case pub-create-404-page-retried 0 "$DIG_A" 'attempt 1/3 failed .*404 page not found' '^docker buildx imagetools create' 3 - CREATE_FAILS=1 \
+  'CREATE_ERR=ERROR: unexpected status from POST request to https://ghcr.io/v2/o/img/blobs/uploads/: 404 page not found' \
+  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-create-not-found-stops 1 ''        'permanent error' '^docker buildx imagetools create' 1 - CREATE_FAILS=9 \
+  "CREATE_ERR=ERROR: $R@$DIG_A: not found" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+
+# --- the title label: the local check is per image (a variant built without its
+# own --label flags inherits base's, whose revision is the same commit) -----------
+run_case pub-variant-inherited-title 1 ''       "has org.opencontainers.image.title='docker-ubuntu-base', want img" '^docker (push|tag)' 0 - \
+  LOCAL_TITLE=docker-ubuntu-base -- "$PUB" "$R" 26.04 sha-1234567
+run_case pub-no-title               1 ''       "has org.opencontainers.image.title='', want img" '^docker (push|tag)' 0 - \
+  LOCAL_TITLE= -- "$PUB" "$R" 26.04 sha-1234567
+# --reuse-local: a GHCR 429 on the reuse pull is transient for that caller.
+run_case reuse-pull-429-retried     0 "$DIG_B" 'pulled .*attempt 2/3' '^docker pull' 2 "sha-1234567=$DIG_B" PULL_FAILS=1 \
+  'PULL_ERR=toomanyrequests: retry later' -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
 
 # --- read-back of a floating tag: a stale answer is read again, then fails --------
 run_case pub-readback-lag-recovers  0 "$DIG_A" 'read back as .* \(read 3/3\)' '^sleep 5$' 4 - CREATE_LAG=2 \

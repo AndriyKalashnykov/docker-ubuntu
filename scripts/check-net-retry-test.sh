@@ -71,7 +71,7 @@ $TRIVY_VULN
 expect good 0 'steps marked 4 of 4 in 1 file(s)' --workflows "$TMP/good" --makefile "$GOODMK"
 expect good-counts-trivy 0 'trivy-action steps with skip-setup-trivy + install 1 of 1' --workflows "$TMP/good" --makefile "$GOODMK"
 expect good-counts-helper 0 'retry-helper calls verified 1 of 1' --workflows "$TMP/good" --makefile "$GOODMK"
-expect good-counts-push 0 'via docker-push-retry.sh 1, bare 0' --workflows "$TMP/good" --makefile "$GOODMK"
+expect good-counts-push 0 'Makefile recipe lines calling a helper 1, bare push/pull 0' --workflows "$TMP/good" --makefile "$GOODMK"
 
 wf unmarked "$(head_)
 $CHECKOUT
@@ -234,7 +234,7 @@ while IFS='|' read -r label cmd; do
   net1 "pos$i" none "$cmd"
   expect "position-wf-$label" 1 "$BS" --workflows "$TMP/pos$i" --makefile "$GOODMK"
   mk "pos$i" "all:\n\t$cmd"
-  expect "position-mk-$label" 1 "'$DK $PS' at a command position" --workflows "$TMP/good" --makefile "$TMP/pos$i.mk"
+  expect "position-mk-$label" 1 "'$DK push/pull' at a command position" --workflows "$TMP/good" --makefile "$TMP/pos$i.mk"
 done <<PREFIXES
 env-assign|FOO=1 $DK $PS img:t
 sudo|sudo $DK $PS img:t
@@ -307,7 +307,7 @@ expect steps-runs-on-zero-steps 1 'has a runs-on: job but zero parsed steps' --w
 
 # Makefile: a push at a command position, in each spelling, fails.
 mk bare "all:\n\t@$DK $PS img:t"
-expect mk-bare-push 1 "'$DK $PS' at a command position" --workflows "$TMP/good" --makefile "$TMP/bare.mk"
+expect mk-bare-push 1 "'$DK push/pull' at a command position" --workflows "$TMP/good" --makefile "$TMP/bare.mk"
 mk abspath "all:\n\t/usr/bin/$DK $PS img:t"
 expect mk-abs-path 1 'at a command position' --workflows "$TMP/good" --makefile "$TMP/abspath.mk"
 mk globalopt "all:\n\t$DK --context ci $PS img:t"
@@ -319,7 +319,124 @@ expect mk-after-and 1 'at a command position' --workflows "$TMP/good" --makefile
 mk continued "all:\n\t@echo start; \\\\\n\t\t$DK $PS img:t"
 expect mk-continuation 1 'at a command position' --workflows "$TMP/good" --makefile "$TMP/continued.mk"
 mk comment "all:\n\t@# $DK $PS img:t\n# $DK $PS img:t\n\t@true"
-expect mk-comment-ok 0 'bare 0' --workflows "$TMP/good" --makefile "$TMP/comment.mk"
+expect mk-comment-ok 0 'bare push/pull 0' --workflows "$TMP/good" --makefile "$TMP/comment.mk"
+
+# --- every list item is a step (S2): flow mappings, quoted keys, keyless items ---
+wf flowitem "$(head_)
+$CHECKOUT
+      - {name: a, run: $DK $PS img:t}"
+expect step-flow-mapping 1 "a flow-mapping step" --workflows "$TMP/flowitem" --makefile "$GOODMK"
+expect step-flow-mapping-counted 1 'steps marked 1 of 2' --workflows "$TMP/flowitem" --makefile "$GOODMK"
+wf quotedrun "$(head_)
+$CHECKOUT
+      - name: a
+        \"run\": $DK $PS img:t"
+expect step-quoted-run-key 1 "a quoted run/uses key" --workflows "$TMP/quotedrun" --makefile "$GOODMK"
+wf quoteduses "$(head_)
+$CHECKOUT
+      - name: a
+        'uses': actions/x@v1"
+expect step-quoted-uses-key 1 "a quoted run/uses key" --workflows "$TMP/quoteduses" --makefile "$GOODMK"
+wf keyless "$(head_)
+$CHECKOUT
+      - name: a
+        if: always()"
+expect step-without-run-or-uses 1 "a step with no run: or uses: key" --workflows "$TMP/keyless" --makefile "$GOODMK"
+# S4: extra spaces after the dash: the keys sit at the column after them.
+wf widedash "$(head_)
+      -   name: s
+          $NM none
+          run: $DK $PS img:t"
+expect step-wide-dash-scanned 1 "$BS" --workflows "$TMP/widedash" --makefile "$GOODMK"
+wf widedash-ok "$(head_)
+      -   name: s
+          $NM none
+          run: make lint"
+expect step-wide-dash-ok 0 'steps marked 1 of 1' --workflows "$TMP/widedash-ok" --makefile "$GOODMK"
+
+# --- S6/S7: a helper counts only at a command position; messages with $( ---------
+net1 helper-after none "$DK $PS img:t scripts/retry.sh"
+expect backstop-helper-after-the-command 1 "$BS" --workflows "$TMP/helper-after" --makefile "$GOODMK"
+# A helper at a command position but AFTER the network command does not run it.
+net1 helper-later none "$DK $PS img:t \$(scripts/retry.sh -- true)"
+expect backstop-helper-later-in-command 1 "$BS" --workflows "$TMP/helper-later" --makefile "$GOODMK"
+net1 helper-assign none "H=scripts/retry.sh $DK $PS img:t"
+expect backstop-helper-in-assignment 1 "$BS" --workflows "$TMP/helper-assign" --makefile "$GOODMK"
+net1 echo-subst none "echo \"\$($DK $PS img:t)\""
+expect backstop-echo-command-substitution 1 "$BS" --workflows "$TMP/echo-subst" --makefile "$GOODMK"
+net1 echo-backtick none "echo \"\`$DK $PS img:t\`\""
+expect backstop-echo-backtick 1 "$BS" --workflows "$TMP/echo-backtick" --makefile "$GOODMK"
+net1 curl-retry0 none "$CU --retry 0 -fsSL https://x/y -o y"
+expect backstop-curl-retry-0 1 "$BS" --workflows "$TMP/curl-retry0" --makefile "$GOODMK"
+net1 curl-retry-eq0 none "$CU --retry=0 -fsSL https://x/y -o y"
+expect backstop-curl-retry-eq-0 1 "$BS" --workflows "$TMP/curl-retry-eq0" --makefile "$GOODMK"
+net1 helper-subst retry-helper "d=\"\$(scripts/retry.sh -- $DK $PS img:t)\""
+expect backstop-helper-in-substitution 0 '0 bare network command(s)' --workflows "$TMP/helper-subst" --makefile "$GOODMK"
+net1 helper-assign-marker retry-helper "H=scripts/retry.sh make x"
+expect retry-helper-only-assigned 1 'marked retry-helper but calls none' --workflows "$TMP/helper-assign-marker" --makefile "$GOODMK"
+
+# --- S8: a pipe INTO a helper (its stdin is consumed by attempt 1) -----------------
+net1 pipe-in retry-helper "printf x | scripts/retry.sh -- cat"
+expect pipe-into-helper-wf 1 'a pipe feeds a helper' --workflows "$TMP/pipe-in" --makefile "$GOODMK"
+net1 pipe-or retry-helper "false || scripts/retry.sh -- make x"
+expect or-is-not-a-pipe 0 'PASS' --workflows "$TMP/pipe-or" --makefile "$GOODMK"
+mk pipein "all:\n\t@printf x | ./scripts/retry.sh -- cat"
+expect pipe-into-helper-mk 1 'a pipe feeds a helper' --workflows "$TMP/good" --makefile "$TMP/pipein.mk"
+
+# --- 6b: Makefile pulls; the run-image define is exempt by name --------------------
+mk mkpull "all:\n\t@$DK pull img:t"
+expect mk-bare-pull 1 "'$DK push/pull' at a command position" --workflows "$TMP/good" --makefile "$TMP/mkpull.mk"
+mk mkpullhelper "all:\n\t@scripts/$DK-pull-retry.sh img:t"
+expect mk-pull-through-helper 0 'bare push/pull 0' --workflows "$TMP/good" --makefile "$TMP/mkpullhelper.mk"
+mk runimage "define run-image\n\t@if ! $DK pull -- \"\$\$ref\"; then exit 1; fi\nendef\nall:\n\t@true"
+expect mk-run-image-pull-exempt 0 'exempt run-image pull 1' --workflows "$TMP/good" --makefile "$TMP/runimage.mk"
+mk otherdefine "define other\n\t@$DK pull -- x\nendef\nall:\n\t@true"
+expect mk-other-define-pull 1 "'$DK push/pull' at a command position" --workflows "$TMP/good" --makefile "$TMP/otherdefine.mk"
+mk runimagepush "define run-image\n\t@$DK $PS x\nendef\nall:\n\t@true"
+expect mk-run-image-push-not-exempt 1 "'$DK push/pull' at a command position" --workflows "$TMP/good" --makefile "$TMP/runimagepush.mk"
+
+# --- 6b: scripts/*.sh at a strict command position ---------------------------------
+# sc NAME FILE BODY: a scripts dir holding FILE with BODY (plus nothing else).
+sc() { mkdir -p "$TMP/sc-$1"; printf '%s\n' "$3" >"$TMP/sc-$1/$2"; }
+SCBAD="at a command position, not run by a helper"
+sc pull a.sh "#!/bin/sh
+$DK pull img:t"
+expect sc-bare-pull 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-pull"
+sc ifpush a.sh "if ! $DK $PS img:t; then exit 1; fi"
+expect sc-if-push 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-ifpush"
+sc subst a.sh "d=\"\$($DK pull img:t)\""
+expect sc-in-substitution 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-subst"
+sc sudo a.sh "sudo -E $DK pull img:t"
+expect sc-sudo-option-pull 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-sudo"
+sc sudo2 a.sh "sudo $DK pull img:t"
+expect sc-sudo-pull 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-sudo2"
+sc helper a.sh "scripts/$DK-pull-retry.sh img:t
+x=\"\$(scripts/retry.sh -- $CR digest img:t)\""
+expect sc-through-helpers 0 'scripts scanned 1 of 1' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-helper"
+sc words a.sh "echo \"run $DK pull img:t later\"
+fail \"$CU not found\"
+command -v $CU >/dev/null
+grep -q '$DK pull --' f
+$CU --retry \"\$N\" -fsSL https://x/y"
+expect sc-words-not-commands 0 'scripts scanned 1 of 1 (helpers and *-test.sh exempt), bare 0' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-words"
+sc curl0 a.sh "$CU --retry 0 -fsSL https://x/y"
+expect sc-curl-retry-0 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-curl0"
+sc pipe a.sh "printf x | scripts/retry.sh -- cat"
+expect sc-pipe-into-helper 1 'a pipe feeds a helper' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-pipe"
+mkdir -p "$TMP/sc-exempt"; printf '%s\n' "$DK pull x" >"$TMP/sc-exempt/retry.sh"; printf '%s\n' "$DK pull x" >"$TMP/sc-exempt/foo-test.sh"
+printf '%s\n' "true" >"$TMP/sc-exempt/a.sh"
+expect sc-helpers-and-tests-exempt 0 'scripts scanned 1 of 3' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-exempt"
+rm "$TMP/sc-exempt/a.sh"
+expect sc-starved 1 '0 scripts to scan' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-exempt"
+cp -r "$ROOT/scripts" "$TMP/sc-real"
+printf '%s\n' "$DK pull mirror.gcr.io/x:1" >>"$TMP/sc-real/smoke-image.sh"
+expect sc-real-injected-pull 1 "smoke-image.sh: '$DK push/pull/login' at a command position" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-real"
+
+# --- S9: relative arguments are the CALLER's paths ---------------------------------
+mkdir -p "$TMP/rel/wf"; cp "$TMP/good/ci.yml" "$TMP/rel/wf/ci.yml"; cp "$GOODMK" "$TMP/rel/g.mk"; cp -r "$TMP/sc-helper" "$TMP/rel/sc"
+n=$((n + 1)); rc=0; out="$(cd "$TMP/rel" && "$CHECK" --workflows wf --makefile g.mk --scripts sc 2>&1)" || rc=$?
+if [ "$rc" = 0 ] && grep -qF 'steps marked 4 of 4 in 1 file(s)' <<<"$out" && grep -qF 'scripts scanned 1 of 1' <<<"$out"; then echo "ok    relative-args-from-caller-cwd (rc $rc)"
+else echo "WRONG relative-args-from-caller-cwd: rc $rc:"; printf '%s\n' "$out" | sed 's/^/      /'; wrong=$((wrong + 1)); fi
 
 # Corpus starvation: empty inputs fail closed, with a reason.
 mkdir -p "$TMP/nowf"
@@ -336,7 +453,7 @@ cp -r "$ROOT/.github/workflows" "$TMP/real-wf"
 cp "$ROOT/Makefile" "$TMP/real.mk"
 expect real-copy 0 'PASS' --workflows "$TMP/real-wf" --makefile "$TMP/real.mk"
 sed -i "0,/@\.\/scripts\/$DK-$PS-retry\.sh /s//@$DK $PS /" "$TMP/real.mk"
-expect real-wrapper-removed 1 "'$DK $PS' at a command position" --workflows "$TMP/real-wf" --makefile "$TMP/real.mk"
+expect real-wrapper-removed 1 "'$DK push/pull' at a command position" --workflows "$TMP/real-wf" --makefile "$TMP/real.mk"
 cp "$ROOT/Makefile" "$TMP/real.mk"
 cp -r "$ROOT/.github/workflows" "$TMP/wf-noskip"
 sed -i '0,/^          skip-setup-trivy: true$/{/^          skip-setup-trivy: true$/d}' "$TMP/wf-noskip/build-images.yml"

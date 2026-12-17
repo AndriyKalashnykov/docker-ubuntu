@@ -250,18 +250,22 @@ make delete-java                   # remove only this repo's java image
   base scan covers it); language packages inside the images (Maven, Go modules, NuGet)
   are not CVE-gated.
 - Push to `main` that changes image inputs, or any `v*` tag (this repository only):
-  base, java and dotnet are pushed as `:26.04`, `:latest` and `:sha-<7>`, cosign
-  keyless-signed by digest, with an SPDX SBOM in the image index.
+  base, java and dotnet are pushed as `:sha-<7>` (and, from `main` only, pointed
+  to by `:26.04` and `:latest`), cosign keyless-signed by digest, with an SPDX SBOM
+  in the image index.
   Pull requests never push or sign. go is never pushed.
   `:sha-<7>` is uploaded once per commit; a re-run never re-uploads it, and
   `:26.04`/`:latest` are pointed at its digest. A re-run of the same commit (a
   retried job, or the `v*` tag of a commit `main` already published) does not push
   again: it reuses the digest `:sha-<7>` already has (only when that image's
   `org.opencontainers.image.revision` label is this commit) and builds java and
-  dotnet on that published base. `:26.04`/`:latest` move only while the commit is
-  still the head of the branch or tag that triggered the run: re-running an older
-  commit, or a run a newer push overtook, publishes `:sha-<7>` alone and leaves
-  them where they are (the run shows a warning). Publishes run one at a time.
+  dotnet on that published base. `:26.04`/`:latest` move only forward in `main`'s
+  history: only when the commit they point at now (their image's revision label)
+  is an ancestor of this run's commit, asked of GitHub's compare API. Re-running an
+  older commit, a diverged history or an unknown commit publishes `:sha-<7>` alone
+  and leaves them where they are (the run shows a warning); a run that a docs-only
+  push overtook still moves them, since that push publishes nothing. A `v*` tag run
+  never moves them. Publishes run one at a time.
 
 Verify a published image, then read its SBOM by the verified digest (never by tag):
 

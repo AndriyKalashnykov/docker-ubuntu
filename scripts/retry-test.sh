@@ -163,57 +163,129 @@ case_ unknown-option         2 0 ''          'usage:'                           
 
 # --- The REAL timeout(1) and real signals (no stubs on PATH) ----------------------
 # Each attempt's command is `bash -c 'sleep 30.<tag> & sleep 20.<tag>'`: a child AND
-# a background grandchild, told apart from every other process by the tag.
+# a background grandchild, told apart from every other process by the tag. The suite
+# runs once per timeout(1) implementation found: the default `timeout` on PATH
+# (uutils coreutils 0.10.0 on Ubuntu 26.04) and GNU coreutils' (as `gnutimeout` on
+# Ubuntu 26.04, through a PATH shim named timeout; or the default when it is GNU).
+# uutils --kill-after KILLs only its direct child, GNU the whole group: the
+# term-ignoring-grandchild case is the one that tells them apart.
 REALPATH="$PATH"
-tag="$$$RANDOM"
 # shellcheck disable=SC2009 # pgrep -f would match the probing shell itself; whole-line ps match
-alive() { ps -eo args= | grep -cE "^(sleep (30|20)\.$1|timeout --kill-after=30 [0-9]+ bash -c sleep 30\.$1.*)\$" || true; }
+alive() { ps -eo args= | grep -cE "^(sleep (30|20)\.$1|timeout --kill-after=[0-9]+ [0-9]+ bash -c .*sleep 30\.$1.*)\$" || true; }
 # wait_for TAG: up to 5 s for the attempt's grandchild to be running.
 wait_for() { local _k; for _k in $(seq 50); do [ "$(alive "$1")" -ge 2 ] && return 0; /bin/sleep 0.1; done; return 1; }
+# bwait PID SECS: wait at most SECS for PID (a child of this shell); brc = its exit
+# status, or 255 after KILLing it when it overran (a hang is a FAIL, not a stuck test).
+bwait() {
+  local _k
+  for _k in $(seq $(( $2 * 10 ))); do
+    if [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != S ] && [ "$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)" != R ]; then
+      brc=0; wait "$1" || brc=$?; return 0
+    fi
+    /bin/sleep 0.1
+  done
+  kill -KILL "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; brc=255
+}
+# reap TAG: KILL whatever a failed case left behind (tagged processes only).
+reap() { pkill -KILL -f "^(sleep (30|20)\.$1|timeout .*\.$1)" 2>/dev/null || true; }
 real_check() { # real_check NAME CONDITION...
   local n="$1"; shift
   if "$@"; then pass=$((pass + 1)); echo "ok   $n"; else failn=$((failn + 1)); echo "FAIL $n"; sed 's/^/     | /' "$TMP/err"; fi
 }
-# 1) RETRY_ATTEMPT_TIMEOUT=1: timeout kills the attempt's whole group (the grandchild
-#    `sleep 30` too, or tee would wait 30 s for its pipe), rc 1 in well under 5 s.
-t0=$(date +%s); rc=0
-env -u GITHUB_ACTIONS PATH="$REALPATH" RETRY_ATTEMPTS=1 RETRY_ATTEMPT_TIMEOUT=1 \
-  "$SCRIPT" -- bash -c "sleep 30.$tag & sleep 20.$tag" 2>"$TMP/err" || rc=$?
-el=$(( $(date +%s) - t0 ))
-real_check "real-timeout-kills-group rc=$rc in ${el}s (want 1, < 5 s)" test "$rc" = 1 -a "$el" -lt 5
-real_check "real-timeout-message" grep -q 'attempt 1/1 failed (exit 124): attempt timed out after 1s' "$TMP/err"
-real_check "real-timeout-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
-# 2) SIGTERM to retry.sh mid-attempt: the attempt's group is stopped, nothing is
-#    orphaned, exit 143 at once (not after the 600 s attempt timeout).
-tag2="${tag}1"
-env -u GITHUB_ACTIONS PATH="$REALPATH" RETRY_ATTEMPT_TIMEOUT=600 \
-  "$SCRIPT" -- bash -c "sleep 30.$tag2 & sleep 20.$tag2" 2>"$TMP/err" &
-rpid=$!
-if wait_for "$tag2"; then
-  t0=$(date +%s); kill -TERM "$rpid"; rc=0; wait "$rpid" || rc=$?; el=$(( $(date +%s) - t0 ))
-  real_check "sigterm-exits-143 rc=$rc in ${el}s (want 143, < 5 s)" test "$rc" = 143 -a "$el" -lt 5
-  real_check "sigterm-message" grep -q 'interrupted by SIGTERM during attempt 1/3' "$TMP/err"
-  /bin/sleep 0.5
-  real_check "sigterm-no-orphan ($(alive "$tag2") left)" test "$(alive "$tag2")" = 0
-else
-  failn=$((failn + 1)); echo "FAIL sigterm: HARNESS: the attempt never started"; kill -TERM "$rpid" 2>/dev/null || true; wait "$rpid" 2>/dev/null || true
+# A copy of the helper whose wrapper writes the pid file 3 s late: the window in
+# which a signal finds no pid file (on_signal's poll-then-TERM-the-wrapper path).
+mkdir -p "$TMP/slow"
+# shellcheck disable=SC2016 # the wrapper's literal $t/$0
+sed 's|^printf "%s" "\$t" >"\$0"$|sleep 3; printf "%s" "$t" >"$0"|' "$SCRIPT" >"$TMP/slow/retry.sh"
+chmod +x "$TMP/slow/retry.sh"
+# shellcheck disable=SC2016 # the wrapper's literal $t/$0
+grep -qx 'sleep 3; printf "%s" "$t" >"$0"' "$TMP/slow/retry.sh" || { echo "HARNESS: the slow-pid-file copy did not change the wrapper"; exit 1; }
+
+impls=("")
+mkdir -p "$TMP/gnu"
+if timeout --version 2>/dev/null | head -1 | grep -q 'GNU coreutils'; then :
+elif g="$(command -v gnutimeout)"; then ln -s "$g" "$TMP/gnu/timeout"; impls+=("$TMP/gnu")
 fi
-# 3) Ctrl-C: SIGINT to retry.sh's whole process group (its own session here, with
-#    SIGINT reset to default: a background job of this script starts with it
-#    ignored). The attempt is in timeout's group, so only the handler can stop it.
-tag3="${tag}2"
-env -u GITHUB_ACTIONS PATH="$REALPATH" RETRY_ATTEMPT_TIMEOUT=600 \
-  setsid python3 -I -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
-  "$SCRIPT" -- bash -c "sleep 30.$tag3 & sleep 20.$tag3" 2>"$TMP/err" &
-rpid=$!
-if wait_for "$tag3"; then
-  t0=$(date +%s); kill -INT -- "-$rpid"; rc=0; wait "$rpid" || rc=$?; el=$(( $(date +%s) - t0 ))
-  real_check "group-sigint-exits-130 rc=$rc in ${el}s (want 130, < 5 s)" test "$rc" = 130 -a "$el" -lt 5
-  /bin/sleep 0.5
-  real_check "group-sigint-no-orphan ($(alive "$tag3") left)" test "$(alive "$tag3")" = 0
-else
-  failn=$((failn + 1)); echo "FAIL sigint: HARNESS: the attempt never started"; kill -TERM "$rpid" 2>/dev/null || true; wait "$rpid" 2>/dev/null || true
-fi
+real_suite() { # real_suite SHIMDIR ('' = the default timeout)
+  local P="${1:+$1:}$REALPATH" impl tag rc el rpid
+  impl="$(PATH="$P" timeout --version 2>/dev/null | head -1)"
+  echo "---- real timeout(1): $impl"
+  tag="$$$RANDOM"
+  # 1) RETRY_ATTEMPT_TIMEOUT=1: the attempt's whole group is killed (the grandchild
+  #    `sleep 30` too, or tee would wait 30 s for its pipe), rc 1 in well under 5 s.
+  t0=$(date +%s)
+  env -u GITHUB_ACTIONS PATH="$P" RETRY_ATTEMPTS=1 RETRY_ATTEMPT_TIMEOUT=1 \
+    "$SCRIPT" -- bash -c "sleep 30.$tag & sleep 20.$tag" 2>"$TMP/err" &
+  rpid=$!; bwait "$rpid" 15; rc=$brc; el=$(( $(date +%s) - t0 ))
+  real_check "real-timeout-kills-group rc=$rc in ${el}s (want 1, < 5 s)" test "$rc" = 1 -a "$el" -lt 5
+  real_check "real-timeout-message" grep -q 'attempt 1/1 failed (exit 124): attempt timed out after 1s' "$TMP/err"
+  real_check "real-timeout-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
+  reap "$tag"
+  # (tags are digits only: `sleep 30.<tag>` must stay a valid duration)
+  # 2) The same with a grandchild that IGNORES TERM: timeout TERMs the group, KILLs
+  #    only what its --kill-after reaches (uutils: its direct child); the wrapper's
+  #    sweep must KILL the rest, or tee never sees EOF and the attempt hangs.
+  tag="${tag}7"
+  t0=$(date +%s)
+  env -u GITHUB_ACTIONS PATH="$P" RETRY_ATTEMPTS=1 RETRY_ATTEMPT_TIMEOUT=1 RETRY_KILL_GRACE=1 \
+    "$SCRIPT" -- bash -c "(trap '' TERM; : >'$TMP/gc.$tag'; exec sleep 30.$tag) & sleep 20.$tag" 2>"$TMP/err" &
+  rpid=$!; bwait "$rpid" 15; rc=$brc; el=$(( $(date +%s) - t0 ))
+  real_check "term-ignoring-grandchild rc=$rc in ${el}s (want 1, < 6 s)" test "$rc" = 1 -a "$el" -lt 6
+  real_check "term-ignoring-grandchild-ran (positive control)" test -e "$TMP/gc.$tag"
+  real_check "term-ignoring-grandchild-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
+  reap "$tag"
+  # 3) SIGTERM to retry.sh mid-attempt: the attempt's group is stopped, nothing is
+  #    orphaned, exit 143 at once (not after the 600 s attempt timeout).
+  tag="${tag}1"
+  env -u GITHUB_ACTIONS PATH="$P" RETRY_ATTEMPT_TIMEOUT=600 \
+    "$SCRIPT" -- bash -c "sleep 30.$tag & sleep 20.$tag" 2>"$TMP/err" &
+  rpid=$!
+  if wait_for "$tag"; then
+    t0=$(date +%s); kill -TERM "$rpid"; bwait "$rpid" 10; rc=$brc; el=$(( $(date +%s) - t0 ))
+    real_check "sigterm-exits-143 rc=$rc in ${el}s (want 143, < 5 s)" test "$rc" = 143 -a "$el" -lt 5
+    real_check "sigterm-message" grep -q 'interrupted by SIGTERM during attempt 1/3' "$TMP/err"
+    /bin/sleep 0.5
+    real_check "sigterm-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
+  else
+    failn=$((failn + 1)); echo "FAIL sigterm: HARNESS: the attempt never started"; kill -TERM "$rpid" 2>/dev/null || true; bwait "$rpid" 5
+  fi
+  reap "$tag"
+  # 4) Ctrl-C: SIGINT to retry.sh's whole process group (its own session here, with
+  #    SIGINT reset to default: a background job of this script starts with it
+  #    ignored). The attempt is in timeout's group, so only the handler can stop it.
+  tag="${tag}2"
+  env -u GITHUB_ACTIONS PATH="$P" RETRY_ATTEMPT_TIMEOUT=600 \
+    setsid python3 -I -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+    "$SCRIPT" -- bash -c "sleep 30.$tag & sleep 20.$tag" 2>"$TMP/err" &
+  rpid=$!
+  if wait_for "$tag"; then
+    t0=$(date +%s); kill -INT -- "-$rpid"; bwait "$rpid" 10; rc=$brc; el=$(( $(date +%s) - t0 ))
+    real_check "group-sigint-exits-130 rc=$rc in ${el}s (want 130, < 5 s)" test "$rc" = 130 -a "$el" -lt 5
+    /bin/sleep 0.5
+    real_check "group-sigint-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
+  else
+    failn=$((failn + 1)); echo "FAIL sigint: HARNESS: the attempt never started"; kill -TERM "$rpid" 2>/dev/null || true; bwait "$rpid" 5
+  fi
+  reap "$tag"
+  # 5) SIGTERM before the pid file exists (the slow copy writes it 3 s late): the
+  #    handler polls 1 s, then TERMs the wrapper, which forwards TERM to the group
+  #    once it knows it. rc 143 well before the 600 s attempt timeout, no orphan.
+  tag="${tag}3"
+  env -u GITHUB_ACTIONS PATH="$P" RETRY_ATTEMPT_TIMEOUT=600 \
+    "$TMP/slow/retry.sh" -- bash -c "sleep 30.$tag & sleep 20.$tag" 2>"$TMP/err" &
+  rpid=$!
+  if wait_for "$tag"; then
+    t0=$(date +%s); kill -TERM "$rpid"; bwait "$rpid" 12; rc=$brc; el=$(( $(date +%s) - t0 ))
+    real_check "sigterm-before-pidfile rc=$rc in ${el}s (want 143, < 8 s)" test "$rc" = 143 -a "$el" -lt 8
+    /bin/sleep 0.5
+    real_check "sigterm-before-pidfile-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
+  else
+    failn=$((failn + 1)); echo "FAIL sigterm-before-pidfile: HARNESS: the attempt never started"; kill -TERM "$rpid" 2>/dev/null || true; bwait "$rpid" 5
+  fi
+  reap "$tag"
+}
+for d in "${impls[@]}"; do real_suite "$d"; done
+echo "retry-test: timeout(1) implementations exercised: ${#impls[@]}"
 
 echo "retry-test: $pass passed, $failn failed"
 [ "$failn" -eq 0 ] && [ "$pass" -gt 0 ]

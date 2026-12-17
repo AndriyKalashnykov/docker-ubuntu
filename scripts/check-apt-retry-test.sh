@@ -311,6 +311,10 @@ sed -i '\|^COPY --chmod=0644 build/apt-retry.sh|d' "$TMP/real/base/Dockerfile"
 expect real-base-without-copy 1 'before any COPY of the helper' "$TMP/real/base/Dockerfile"
 cp "$ROOT/base/Dockerfile" "$TMP/real/base/Dockerfile"
 sed -i 's|^SHELL \["/bin/bash", "-o", "pipefail", "-c"\]|SHELL ["/bin/bash", "-c"]|' "$TMP/real/base/Dockerfile"
+# The real get.docker.com RUN downloads to a file (no pipe), so it needs no
+# pipefail; put the old `curl … | sudo sh` form back to prove the rule still fires.
+sed -i 's@--max-time 120 -o /tmp/get-docker.sh https://get.docker.com/ && sudo sh /tmp/get-docker.sh;@--max-time 120 https://get.docker.com/ | sudo sh;@' "$TMP/real/base/Dockerfile"
+grep -q 'https://get.docker.com/ | sudo sh;' "$TMP/real/base/Dockerfile" || { echo "HARNESS: the piped get.docker.com form did not land"; exit 1; }
 expect real-base-shell-without-pipefail 1 'RUN with a pipe, but no SHELL' "$TMP/real/base/Dockerfile"
 cp "$ROOT/go/Dockerfile" "$TMP/real/go/Dockerfile"
 sed -i 's|install -y --no-install-recommends postgresql|install -y postgresql|' "$TMP/real/go/Dockerfile"

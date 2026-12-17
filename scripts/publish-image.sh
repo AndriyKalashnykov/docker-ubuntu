@@ -16,6 +16,15 @@
 #   PUBLISH_REF       the ref this run publishes for (default $GITHUB_REF, e.g.
 #                     refs/heads/main, refs/tags/v1.2.3). Required when <tag>s
 #                     beyond <key-tag> are given (the floating tags, below).
+#   PUBLISH_REPO      owner/name of the GitHub repository (default
+#                     $GITHUB_REPOSITORY), for the ancestry question below.
+#                     Required when floating tags may move. `gh` reads its token
+#                     from GH_TOKEN (contents: read is enough).
+# The local image must also carry org.opencontainers.image.title=<the last path
+# segment of <repo>> (e.g. docker-ubuntu-java): a variant built without its own
+# --label flags inherits base's labels, whose revision is the same commit, so the
+# revision check alone cannot tell "labelled" from "inherited". The title is
+# per image, so an inherited one (docker-ubuntu-base on java) fails the check.
 #
 # <key-tag> is this commit's tag (sha-<7>). It is the ONLY tag uploaded, once per
 # commit (a re-run never uploads it again), and it decides what a run does:
@@ -35,11 +44,23 @@
 #   anything else (an auth error, retries exhausted) -> fail, nothing pushed.
 #
 # Then the floating tags (each <tag> after <key-tag>, in order: 26.04, then latest)
-# move ONLY when PUBLISH_REVISION is still the head of PUBLISH_REF on the remote
-# (`git ls-remote origin <ref> <ref>^{}`, under scripts/retry.sh; an annotated tag's
-# peeled ^{} line wins: measured, `git ls-remote` prints it only when asked). So a
-# re-run of an older commit, or a run that a newer push overtook, keeps sha-<7> and
-# leaves 26.04/latest where they are, with a warning. A floating tag is pointed at D
+# move only FORWARD in history, and only from refs/heads/main (a `v*` tag run
+# publishes its sha-<7> and leaves them alone). Per floating tag: the commit it
+# points at now is the revision label of its current digest; the tag moves when
+# that commit is an ancestor of, or equal to, PUBLISH_REVISION, asked of GitHub's
+# compare API (`gh api repos/<PUBLISH_REPO>/compare/<current>...<this> --jq
+# .status` under scripts/retry.sh: `ahead` or `identical` -> move). Absent tag ->
+# move. No label (an image published before the label existed) -> move. `behind`
+# (a re-run of an older commit), `diverged`, or a commit GitHub does not know (HTTP
+# 404/422: force-pushed away, another repository) -> keep, with a ::warning. Not
+# "is this run's commit the head of the ref": that moved tags BACKWARDS for an old
+# commit's re-run of a ref whose head it still was, and left `latest` stale after a
+# green run when a docs-only commit (which publishes nothing) landed during the
+# publish. The compare API, not `git merge-base --is-ancestor`: the checkout is
+# depth 1 with no persisted credentials, so a local ancestry test would first need
+# an unbounded `git fetch --unshallow` of both commits; the API answers in one
+# read with the job's own token, and names an unknown commit (404) instead of
+# erroring like a missing local object. A floating tag is pointed at D
 # unless it already is: `docker buildx imagetools create --tag <repo>:<tag>
 # <repo>@D`, a registry-side copy of the index (no upload; with one source buildx
 # keeps the bytes, so the digest is D: measured on registry:2), then read back until
@@ -48,15 +69,16 @@
 # D is printed, for signing and the SBOM check.
 #
 # WHICH ARMS RUN WHEN. A first publish of a commit runs: key absent -> label check ->
-# push -> head check -> point each floating tag (absent or stale -> create ->
-# read back). These arms run on every publish. Only a RE-RUN (or a publish of a
-# `v*` tag of a commit main already published) runs: key present -> remote label
-# check -> reuse; a floating tag that already points at D; --reuse-local's pull.
-# Only a run overtaken by a newer push runs the not-head skip. Those re-run arms are
-# proven by the fixtures in scripts/docker-push-retry-test.sh only (a stub docker
-# and git), not by any CI run.
+# push -> per floating tag: read its current digest and label -> compare -> point
+# it (create -> read back). These arms run on every publish from main. Only a
+# RE-RUN (or a publish of a `v*` tag of a commit main already published) runs: key
+# present -> remote label check -> reuse; a floating tag that already points at D;
+# --reuse-local's pull. Only an older commit's re-run, a diverged history or a
+# commit GitHub does not know runs the keep arm. Those arms are proven by the
+# fixtures in scripts/docker-push-retry-test.sh only (a stub docker and gh), not by
+# any CI run.
 #
-# Every registry call goes through scripts/retry.sh (reads, tagging, ls-remote) or
+# Every registry call goes through scripts/retry.sh (reads, tagging, compare) or
 # scripts/docker-push-retry.sh (the push). A missing tag is told apart from an error
 # by the registry's own answer: buildx prints `ERROR: <ref>: not found` (measured,
 # registry:2, a missing tag and a missing repository alike), so only a line ending in
@@ -65,7 +87,7 @@
 # output is permanent (exit 3) and fails. Never an exit code alone.
 #
 # Tunables (environment; each checked here under its own name, exit 2):
-#   REGISTRY_READ_ATTEMPTS         attempts per registry read/tag/ls-remote (default 3)
+#   REGISTRY_READ_ATTEMPTS         attempts per registry read/tag/compare (default 3)
 #   REGISTRY_READ_WAITS            seconds between them             (default "10 30")
 #   REGISTRY_READ_ATTEMPT_TIMEOUT  seconds per attempt, 0 = none        (default 30:
 #                                  a manifest read or tag copy takes ~1-2 s)
@@ -77,9 +99,11 @@
 #   DOCKER_PUSH_*                  the push (scripts/docker-push-retry.sh)
 # Worst case per image with the defaults, every attempt timing out:
 #   one read R = 3 x (30 + 5) + 10 + 30 = 145 s;  push P = 3 x (300 + 30) + 40 = 1030 s
-#   per floating tag T = R (current) + R (create) + 3 R (read-back) + 2 x 5 = 735 s
-#   first publish: R (key) + P + R (head) + 2 T = 145 + 1030 + 145 + 1470 = 2790 s
-#   re-run:        R (key) + R (label) + R (head) + 2 T = 1905 s
+#   per floating tag T = R (current) + R (its label) + R (compare) + R (create)
+#                        + 3 R (read-back) + 2 x 5 = 7 R + 10 = 1025 s
+#   first publish: R (key) + P + 2 T = 145 + 1030 + 2050 = 3225 s
+#   re-run:        R (key) + R (label) + 2 T = 2340 s
+# (the compare is a GitHub API read, under the same REGISTRY_READ_* knobs)
 # The workflow sets tighter read values; its step comments carry that arithmetic.
 # Messages on stderr; only the digest on stdout.
 # Exit: 0 published (or already published; --reuse-local: reused or nothing to
@@ -110,6 +134,11 @@ pref="${PUBLISH_REF:-${GITHUB_REF:-}}"
 if [ "${#tags[@]}" -gt 1 ] && ! [[ $pref =~ ^refs/(heads|tags)/[A-Za-z0-9._/-]+$ ]]; then
   echo "$me: PUBLISH_REF (or GITHUB_REF) must be refs/heads/<b> or refs/tags/<t> to move floating tags, got '$pref'" >&2; exit 2
 fi
+FLOAT_REF=refs/heads/main
+ghrepo="${PUBLISH_REPO:-${GITHUB_REPOSITORY:-}}"
+if [ "${#tags[@]}" -gt 1 ] && [ "$pref" = "$FLOAT_REF" ] && ! [[ $ghrepo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+  echo "$me: PUBLISH_REPO (or GITHUB_REPOSITORY) must be <owner>/<name> to move floating tags, got '$ghrepo'" >&2; exit 2
+fi
 
 read_attempts="${REGISTRY_READ_ATTEMPTS:-3}"
 read_waits="${REGISTRY_READ_WAITS-10 30}"
@@ -131,6 +160,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 LABEL=org.opencontainers.image.revision
+TITLE=org.opencontainers.image.title
 
 # rr ARGS...: scripts/retry.sh with the registry-read knobs.
 rr() { RETRY_ATTEMPTS="$read_attempts" RETRY_WAITS="$read_waits" RETRY_ATTEMPT_TIMEOUT="$read_tmo" RETRY_KILL_GRACE="$read_grace" "$here/retry.sh" "$@"; }
@@ -181,31 +211,46 @@ check_reuse() {
   echo "$me: $repo@$1 carries $LABEL=$rev: it is this commit's build" >&2
 }
 
-# is_head: is PUBLISH_REVISION the current head of PUBLISH_REF on the remote?
-# Prints yes or no; returns 1 when the remote cannot be read.
-is_head() {
-  local rc=0 head
-  rr --name "$me: git ls-remote origin $pref" --stdout "$tmp/ls-remote" \
-    --permanent 'repository not found|authentication failed|could not read username' \
-    -- git -C "$here/.." ls-remote origin "$pref" "$pref^{}" || rc=$?
-  [ "$rc" -eq 0 ] || { echo "ERROR: $me: cannot read $pref from the remote (see above)" >&2; return 1; }
-  head="$(awk -v r="$pref^{}" '$2 == r { print $1; exit }' "$tmp/ls-remote")"
-  if [ -z "$head" ]; then head="$(awk -v r="$pref" '$2 == r { print $1; exit }' "$tmp/ls-remote")"; fi
-  echo "$me: $pref is at '${head:-<absent>}' on the remote; this run publishes $rev" >&2
-  if [ "$head" = "$rev" ]; then echo yes; else echo no; fi
+# may_move TAG CUR: may <repo>:TAG, now at digest CUR ('' = absent), move to this
+# commit's digest? Prints yes or no (the reason on stderr; no = a ::warning).
+# Returns 1 when the registry or GitHub cannot be read (never read as yes or no).
+may_move() {
+  local t="$1" cur="$2" crev rc=0 st
+  if [ -z "$cur" ]; then echo "$me: $repo:$t does not exist yet: creating it" >&2; echo yes; return 0; fi
+  crev="$(remote_revision "$cur")" || return 1
+  if [ -z "$crev" ]; then
+    echo "$me: $repo:$t ($cur) has no $LABEL label (published before the label existed): moving it" >&2; echo yes; return 0
+  fi
+  if [ "$crev" = "$rev" ]; then echo "$me: $repo:$t is already this commit's build ($cur)" >&2; echo yes; return 0; fi
+  if ! [[ $crev =~ ^[0-9a-f]{40}$ ]]; then
+    warn "$repo:$t ($cur) carries $LABEL='$crev', not a commit: NOT moving $t"; echo no; return 0
+  fi
+  rr --name "$me: gh api compare $crev...$rev" --stdout "$tmp/compare" \
+    --permanent 'HTTP 401|bad credentials|gh auth login|GH_TOKEN' --expect 'HTTP 404|HTTP 422' \
+    -- gh api "repos/$ghrepo/compare/$crev...$rev" --jq .status || rc=$?
+  case "$rc" in
+    0) st="$(tr -d '[:space:]' <"$tmp/compare")" ;;
+    4) st=unknown ;;
+    2) echo "ERROR: $me: scripts/retry.sh refused its arguments or knobs (see above)" >&2; return 1 ;;
+    *) echo "ERROR: $me: cannot ask GitHub whether $crev is an ancestor of $rev (see above)" >&2; return 1 ;;
+  esac
+  case "$st" in
+    ahead|identical)
+      echo "$me: $repo:$t is at $crev, an ancestor of $rev ($st): moving it forward" >&2; echo yes ;;
+    behind|diverged|unknown)
+      warn "$repo:$t is at $crev; $rev is '$st' relative to it (not a descendant): NOT moving $t (a re-run of an older commit, a diverged history, or a commit GitHub does not know)"
+      echo no ;;
+    *) echo "ERROR: $me: GitHub's compare of $crev...$rev answered '$st', not ahead/identical/behind/diverged" >&2; return 1 ;;
+  esac
 }
 
-# point_tag TAG DIGEST: make <repo>:TAG point at DIGEST (registry-side; no upload).
+# point_tag TAG DIGEST CUR: make <repo>:TAG (now at CUR) point at DIGEST
+# (registry-side; no upload), then read it back.
 point_tag() {
-  local t="$1" d="$2" cur now="" n
-  cur="$(remote_digest "$t")" || return
-  if [ "$cur" = "$d" ]; then
-    echo "$me: $repo:$t already points at $d" >&2
-    return 0
-  fi
+  local t="$1" d="$2" cur="$3" now="" n
   echo "$me: $repo:$t points at '${cur:-<absent>}': pointing it at $d" >&2
   rr --name "$me: tag $repo:$t" \
-    --permanent 'not found|manifest unknown|unauthorized|denied|forbidden' \
+    --permanent ': not found$|manifest unknown|unauthorized|denied|forbidden' \
     -- docker buildx imagetools create --tag "$repo:$t" "$repo@$d" || return 1
   for n in $(seq "$rb_attempts"); do
     now="$(remote_digest "$t")" || return
@@ -232,7 +277,7 @@ if [ "$mode" = reuse ]; then
   fi
   check_reuse "$digest"
   echo "$me: $repo:$key is already published at $digest (a re-run of this commit): pulling it as $repo:$src_tag instead of rebuilding" >&2
-  "$here/docker-pull-retry.sh" "$repo@$digest" || exit 1
+  "$here/docker-pull-retry.sh" --retry-rate-limit "$repo@$digest" || exit 1
   docker tag "$repo@$digest" "$repo:$src_tag"
   printf '%s\n' "$digest"
   exit 0
@@ -241,9 +286,14 @@ if [ -n "$digest" ]; then
   check_reuse "$digest"
   echo "$me: $repo:$key is already published at $digest (a re-run of this commit): NOT pushing this run's build; reusing that digest" >&2
 else
-  local_rev="$(docker image inspect --format "{{ index .Config.Labels \"$LABEL\" }}" -- "$repo:$src_tag" 2>/dev/null || true)"
+  local_labels="$(docker image inspect --format "{{ index .Config.Labels \"$LABEL\" }} {{ index .Config.Labels \"$TITLE\" }}" -- "$repo:$src_tag" 2>/dev/null || true)"
+  local_rev="${local_labels%% *}" local_title="${local_labels#* }"
   if [ "$local_rev" != "$rev" ]; then
     echo "ERROR: $me: the local $repo:$src_tag has $LABEL='$local_rev', want $rev (build it with --label $LABEL=$rev); nothing pushed" >&2
+    exit 1
+  fi
+  if [ "$local_title" != "${repo##*/}" ]; then
+    echo "ERROR: $me: the local $repo:$src_tag has $TITLE='$local_title', want ${repo##*/} (build it with its OWN --label $TITLE=${repo##*/} and --label $LABEL=$rev: a variant without them inherits base's labels); nothing pushed" >&2
     exit 1
   fi
   echo "$me: $repo:$key is not in the registry: pushing it" >&2
@@ -253,14 +303,17 @@ else
   [ "$rc" -eq 0 ] || { [ "$rc" -eq 2 ] && exit 2; exit 1; }
 fi
 if [ "${#tags[@]}" -gt 1 ]; then
-  head="$(is_head)" || exit 1
-  if [ "$head" = yes ]; then
-    for t in "${tags[@]:1}"; do
-      point_tag "$t" "$digest" || exit
-    done
-    echo "$me: $repo:{${tags[*]}} -> $digest" >&2
+  if [ "$pref" != "$FLOAT_REF" ]; then
+    echo "$me: $repo:$key -> $digest published; ${tags[*]:1} move only from $FLOAT_REF, not from $pref: left where they are" >&2
   else
-    warn "$repo:$key -> $digest published, but $rev is no longer the head of $pref: NOT moving ${tags[*]:1} (a re-run of an older commit, or a newer push overtook this run)"
+    moved=()
+    for t in "${tags[@]:1}"; do
+      cur="$(remote_digest "$t")" || exit
+      if [ "$cur" = "$digest" ]; then echo "$me: $repo:$t already points at $digest" >&2; moved+=("$t"); continue; fi
+      ok="$(may_move "$t" "$cur")" || exit 1
+      if [ "$ok" = yes ]; then point_tag "$t" "$digest" "$cur" || exit; moved+=("$t"); fi
+    done
+    echo "$me: $repo:{$key${moved[*]:+ ${moved[*]}}} -> $digest" >&2
   fi
 fi
 printf '%s\n' "$digest"

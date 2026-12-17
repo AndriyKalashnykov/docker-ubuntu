@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Make a pinned image local, retrying a failed pull: scripts/docker-pull-retry.sh <ref>
+# Make a pinned image local, retrying a failed pull:
+#   scripts/docker-pull-retry.sh [--retry-rate-limit] <ref>
 #
 # For the lint images `make lint` / `actionlint` / `renovate-validate` run with
 # --network none, and for the published base a CI re-run reuses
@@ -23,13 +24,20 @@
 # is a ::warning annotation under GitHub Actions). After the last failed attempt it
 # prints every attempt's last error and exits 1. A failure whose error contains
 # "not found", "manifest unknown" (a missing tag or digest), "denied",
-# "unauthorized" (no access) or "toomanyrequests" (the registry's rate limit; it
-# does not lift within these waits) is permanent (case-insensitive): it exits 3 at
-# once, error printed, with no further attempt or wait. Usage errors exit 2.
+# "unauthorized" (no access) or "toomanyrequests" (the registry's rate limit) is
+# permanent (case-insensitive): it exits 3 at once, error printed, with no further
+# attempt or wait. Usage errors exit 2.
+# The rate limit is permanent PER CALLER: for the lint images (mirror.gcr.io answers
+# a tag it has not cached with a 429 that no wait fixes; Docker Hub's anonymous
+# window is hours) a retry only burns time, so it stops. --retry-rate-limit makes
+# toomanyrequests transient, for a GHCR pull a 429 can hit briefly
+# (scripts/publish-image.sh --reuse-local: the published base, by digest).
 set -euo pipefail
 
 me="docker-pull-retry"
-[ "$#" -eq 1 ] && [ -n "$1" ] || { echo "usage: $0 <image-ref>" >&2; exit 2; }
+permanent='not found|manifest unknown|denied|unauthorized|toomanyrequests'
+if [ "${1:-}" = --retry-rate-limit ]; then permanent='not found|manifest unknown|denied|unauthorized'; shift; fi
+[ "$#" -eq 1 ] && [ -n "$1" ] || { echo "usage: $0 [--retry-rate-limit] <image-ref>" >&2; exit 2; }
 ref="$1"
 
 attempts="${DOCKER_PULL_ATTEMPTS:-3}"
@@ -53,7 +61,7 @@ rc=0
 # shellcheck disable=SC2016 # $1 and $RETRY_ATTEMPT* expand in the child bash, per attempt
 RETRY_ATTEMPTS="$attempts" RETRY_WAITS="$waits" RETRY_ATTEMPT_TIMEOUT="$tmo" \
   "$here/retry.sh" --name "$me: docker pull $ref" \
-  --permanent 'not found|manifest unknown|denied|unauthorized|toomanyrequests' -- \
+  --permanent "$permanent" -- \
   bash -c 'docker pull -- "$1" && echo "'"$me"': pulled $1 (attempt $RETRY_ATTEMPT/$RETRY_ATTEMPTS)" >&2' _ "$ref" \
   || rc=$?
 case "$rc" in

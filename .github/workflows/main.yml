@@ -42,20 +42,24 @@ jobs:
       # Tag pushes (v*) have an empty diff vs `main` (same SHA), so paths-filter
       # returns images=false and static-check/build would skip — a silent no-op
       # release. Force images=true on tag refs so the publish path always runs.
-      images: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.images }}
-      config: ${{ steps.filter.outputs.config }}
+      # Each output takes the attempt that succeeded (filter: attempt 1, filter2:
+      # attempt 2, run only when attempt 1 failed). A failed attempt has empty
+      # outputs ('' is falsy), and a successful one answers 'true'/'false' (a
+      # non-empty string, truthy), so `a || b` picks attempt 1 whenever it ran OK.
+      images: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.images || steps.filter2.outputs.images }}
+      config: ${{ steps.filter.outputs.config || steps.filter2.outputs.config }}
       # docs/ is read by a `make lint` gate (check-env-test.sh: OPTIN_SEE's file
       # and heading; that case also fails when the file leaves the `docs:` filter).
       # README.md is deliberately NOT here: no gate reads it. A docs-only
       # change runs static-check but builds no image.
-      docs: ${{ steps.filter.outputs.docs }}
+      docs: ${{ steps.filter.outputs.docs || steps.filter2.outputs.docs }}
       # Inputs of `make check-dotnet-support` (the pinned SDK lines, the script,
       # the Makefile target). Forced true on tags so a release re-checks them.
-      dotnet: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.dotnet }}
+      dotnet: ${{ startsWith(github.ref, 'refs/tags/') && 'true' || steps.filter.outputs.dotnet || steps.filter2.outputs.dotnet }}
       # A PR generates the in-image SBOM only when build-images.yml (which holds
       # the SBOM_GENERATOR pin and the --attest wiring) changed; build-publish
       # always generates it, whatever this output says.
-      sbom: ${{ steps.filter.outputs.sbom }}
+      sbom: ${{ steps.filter.outputs.sbom || steps.filter2.outputs.sbom }}
       # The env context is not available in a reusable-workflow call's `with:`, so
       # the single Renovate-tracked pin (TRIVY_CLI_VERSION above) reaches
       # build-images.yml through this output.
@@ -64,13 +68,21 @@ jobs:
       - name: Checkout
         # net: internal-retry actions/checkout src/git-command-manager.ts runs git fetch through retry-helper.ts (3 attempts, 10-20 s apart)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Filter paths
-        # net: single-shot dorny/paths-filter (GitHub API / git fetch, no retry); it runs before any build or publish and has no side effect, so a re-run is safe and cheap
+      # dorny/paths-filter has no retry of its own (GitHub API / git fetch), and it
+      # gates every other job: a blip here used to fail the whole run. Its inputs
+      # are a uses: action, so it cannot run under scripts/retry.sh; this is the
+      # duplicated-step fallback (ci-workflow contract (c)3): attempt 1 may fail
+      # (continue-on-error), a warning step waits PATHS_FILTER_RETRY_WAIT and
+      # annotates the retry, attempt 2 runs only then and has no continue-on-error,
+      # so both failing fails `changes`, which ci-pass reads as a failure.
+      - name: Filter paths (attempt 1 of 2)
+        # net: single-shot dorny/paths-filter (GitHub API / git fetch, no retry of its own); attempt 2 below runs only when this one fails
         id: filter
+        continue-on-error: true
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
           base: ${{ github.event_name == 'push' && 'main' || '' }}
-          filters: |
+          filters: &paths-filters |
             images:
               - 'base/**'
               - 'java/**'
@@ -118,6 +130,24 @@ jobs:
               - 'scripts/check-net-retry.sh'
               - 'scripts/check-net-retry-test.sh'
 
+      - name: Paths filter attempt 1 failed, retrying
+        # net: none (an annotation and a wait)
+        if: steps.filter.outcome == 'failure'
+        env:
+          PATHS_FILTER_RETRY_WAIT: '15'
+        run: |
+          echo "::warning title=retry::dorny/paths-filter attempt 1/2 failed; attempt 2 in ${PATHS_FILTER_RETRY_WAIT}s"
+          sleep "${PATHS_FILTER_RETRY_WAIT}"
+      - name: Filter paths (attempt 2 of 2)
+        # net: single-shot dorny/paths-filter, attempt 2 of the duplicated step (runs only when attempt 1 failed; no continue-on-error, so a second failure fails this job)
+        id: filter2
+        if: steps.filter.outcome == 'failure'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        with:
+          base: ${{ github.event_name == 'push' && 'main' || '' }}
+          # The same filters as attempt 1, by YAML anchor (one copy, no drift).
+          filters: *paths-filters
+
   static-check:
     needs: changes
     if: |
@@ -125,8 +155,8 @@ jobs:
       (needs.changes.outputs.images == 'true' || needs.changes.outputs.docs == 'true')
     runs-on: ubuntu-latest
     # Budget = the sum of the step timeouts below, so no step is cut by the job
-    # before it reports its own diagnosis: 5 + 2 + 15 + 15 + 10 = 47 -> 50.
-    timeout-minutes: 50
+    # before it reports its own diagnosis: 5 + 2 + 3 + 15 + 20 + 10 = 55.
+    timeout-minutes: 55
     env:
       # make lint's hadolint pull (scripts/docker-pull-retry.sh): the slowest
       # lint-image pull measured 12.9 s (renovate, CI job 153991977804); 120 s is
@@ -162,6 +192,19 @@ jobs:
             echo "::error::retry self-test: no '::warning title=retry-selftest::' line for the retried attempt: retries are invisible"
             exit 1
           fi
+      # scripts/retry.sh must not trust timeout(1) to clean up an attempt: uutils
+      # coreutils' timeout (Ubuntu 26.04's default) KILLs only its direct child on
+      # --kill-after, GNU's the whole group. This puts the runner's implementation(s)
+      # on record and runs the helper's fixtures, whose real-timeout cases (a
+      # TERM-ignoring grandchild, signals, the pid-file race) run once per
+      # implementation found (the default timeout, and GNU's as gnutimeout).
+      - name: timeout(1) on this runner + retry.sh real-timeout cases
+        # net: none (local processes only)
+        timeout-minutes: 3
+        run: |
+          timeout --version 2>&1 | sed -n 1p
+          if command -v gnutimeout >/dev/null 2>&1; then gnutimeout --version 2>&1 | sed -n 1p; else echo "no gnutimeout on this runner"; fi
+          scripts/retry-test.sh
       # Same pinned hadolint image as local `make lint` (HADOLINT_IMAGE in the
       # Makefile, from ghcr.io). Budget: pull 490 s (job env above) + the lint
       # itself (measured locally: see the PR) < 15 min.
@@ -175,12 +218,12 @@ jobs:
       # only here (sha256 against the release's checksums file, the same trust as
       # the action's own setup): no cosign in this job; the build job also verifies
       # the checksums file's signature (scripts/install-tool.sh header).
-      # Budget: 2 downloads x 185 s (scripts/install-tool.sh header) = 370 s
-      # + DB 3 x (120 + 30 kill grace) + 10 + 30 = 490 s -> 860 s < 15 min.
+      # Budget: 2 downloads x 350 s (scripts/install-tool.sh header) = 700 s
+      # + DB 3 x (120 + 30 kill grace) + 10 + 30 = 490 s -> 1190 s < 20 min.
       - name: Install Trivy CLI + DB (retried)
         # net: retry-helper
         if: needs.changes.outputs.images == 'true'
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           scripts/install-tool.sh trivy "$TRIVY_CLI_VERSION"
           RETRY_ATTEMPT_TIMEOUT=120 scripts/retry.sh --name "trivy DB download" -- \
@@ -213,8 +256,8 @@ jobs:
   # files are scanned too. All severities, fail on any finding.
   secrets:
     runs-on: ubuntu-latest
-    # Budget = the sum of the step timeouts: 5 + 10 + 10 = 25.
-    timeout-minutes: 25
+    # Budget = the sum of the step timeouts: 5 + 12 + 10 = 27 -> 30.
+    timeout-minutes: 30
     steps:
       - name: Checkout
         # net: internal-retry actions/checkout src/git-command-manager.ts runs git fetch through retry-helper.ts (3 attempts, 10-20 s apart)
@@ -224,10 +267,10 @@ jobs:
           persist-credentials: false
       # Secret scanning needs no DB, so only the CLI; integrity only (sha256 against
       # the release's checksums file, as in static-check). Budget: 2 downloads x
-      # 185 s (scripts/install-tool.sh header) = 370 s < 10 min.
+      # 350 s (scripts/install-tool.sh header) = 700 s < 12 min.
       - name: Install Trivy CLI (retried)
         # net: retry-helper
-        timeout-minutes: 10
+        timeout-minutes: 12
         run: scripts/install-tool.sh trivy "$TRIVY_CLI_VERSION"
       - name: Trivy secret scan (repo tree, incl. markdown)
         # net: none (CLI from the install step; a secret scan needs no DB)

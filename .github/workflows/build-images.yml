@@ -58,13 +58,13 @@ jobs:
     #    + 14 min  4 apt-retry RUNs x 210 s of sleep (30 + 60 + 120)
     #    + 48 min  ONE wrapped step at its full budget: the largest is go's
     #              `mise install` loop (go/Dockerfile: 3 x 930 + 60 = 2850 s); a
-    #              publish step is 2190 s (below)
-    #    + 23 min  the Trivy install step at its full budget (1330 s, below)
+    #              publish step is 2475 s (below)
+    #    + 31 min  the Trivy install step at its full budget (1825 s, below)
     #    + 11 min  the waits of the other wrapped steps (login, sign, SBOM reads,
     #              cosign install), which take seconds when green
-    #    = 118 -> 120 min. Several steps all exhausting at once is an outage,
+    #    = 126 -> 130 min. Several steps all exhausting at once is an outage,
     #    which this job timeout then ends.
-    timeout-minutes: 120
+    timeout-minutes: 130
     env:
       REGISTRY: ghcr.io
       TRIVY_CLI_VERSION: ${{ inputs.trivy-version }}
@@ -94,7 +94,7 @@ jobs:
       # renovate: datasource=github-releases depName=sigstore/cosign
       COSIGN_VERSION: v3.1.5
       # Registry reads in scripts/publish-image.sh (manifest/config reads, tag
-      # copies, git ls-remote): a read takes ~1-2 s. One read, every attempt timing
+      # copies, the GitHub compare of a floating tag's commit): a read takes ~1-2 s. One read, every attempt timing
       # out: 3 x (20 + 5 kill grace) + 5 + 15 = 95 s.
       REGISTRY_READ_ATTEMPT_TIMEOUT: '20'
       REGISTRY_READ_KILL_GRACE: '5'
@@ -236,10 +236,10 @@ jobs:
       # signature of the Trivy release's checksums file with it, and the publish
       # steps sign with it. Integrity only for cosign itself (sha256 against its
       # release's checksums file; scripts/install-tool.sh header says why).
-      # Budget: 2 downloads x 185 s = 370 s < 8 min.
+      # Budget: 2 downloads x 350 s (scripts/install-tool.sh header) = 700 s < 13 min.
       - name: Install cosign (retried)
         # net: retry-helper
-        timeout-minutes: 8
+        timeout-minutes: 13
         run: scripts/install-tool.sh cosign "$COSIGN_VERSION"
 
       # The pinned Trivy CLI for every trivy-action step of this job (retried,
@@ -247,11 +247,11 @@ jobs:
       # cosign against Trivy's release workflow identity: trivy-action's own setup
       # downloads it single-shot) and the vulnerability DB (retried; the vuln steps
       # run with TRIVY_SKIP_DB_UPDATE, so the action downloads nothing).
-      # Budget: trivy with --verify-signature 840 s (scripts/install-tool.sh header)
-      # + DB 3 x (120 + 30 kill grace) + 10 + 30 = 490 s -> 1330 s < 23 min.
+      # Budget: trivy with --verify-signature 1335 s (scripts/install-tool.sh header)
+      # + DB 3 x (120 + 30 kill grace) + 10 + 30 = 490 s -> 1825 s < 32 min.
       - name: Install Trivy CLI + DB (retried, signature-verified)
         # net: retry-helper
-        timeout-minutes: 23
+        timeout-minutes: 32
         run: |
           scripts/install-tool.sh --verify-signature trivy "$TRIVY_CLI_VERSION"
           RETRY_ATTEMPT_TIMEOUT=120 scripts/retry.sh --name "trivy DB download" -- \
@@ -356,6 +356,7 @@ jobs:
             DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
               --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
               --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --label "org.opencontainers.image.title=docker-ubuntu-base" \
               "${ATTEST[@]}" \
               -t "${BASE}:${UBUNTU_VERSION}" ./base
           fi
@@ -363,6 +364,7 @@ jobs:
             --build-arg BASE_IMAGE="${BASE}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.title=docker-ubuntu-java" \
             "${ATTEST[@]}" \
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
 
@@ -488,18 +490,24 @@ jobs:
       # org.opencontainers.image.revision label is this GITHUB_SHA (a 7-character
       # collision is refused); else the local image is pushed once as sha-<7>
       # through scripts/docker-push-retry.sh (retried; the digest is the registry's
-      # own answer, never a local inspect). Then 26.04 and latest are pointed at
-      # that digest registry-side (no upload) and read back, but ONLY while
-      # GITHUB_SHA is still the head of GITHUB_REF on the remote (git ls-remote):
-      # a re-run of an older commit, or a run a newer push overtook, keeps them
-      # where they are and warns. *_DIGEST is what the registry holds.
-      # Budget per image (read R = 95 s with the job env above; push P =
-      # 3 x (300 + 30) + 40 = 1030 s; per floating tag T = R + R + 3 R + 10 = 485 s):
-      # R (key) + P + R (head) + 2 T = 95 + 1030 + 95 + 970 = 2190 s < 40 min.
+      # own answer, never a local inspect; the local image must carry its OWN
+      # revision and title labels). Then, only on refs/heads/main, 26.04 and latest
+      # are pointed at that digest registry-side (no upload) and read back, but only
+      # FORWARD: when the commit each one points at now (its revision label) is an
+      # ancestor of, or equal to, GITHUB_SHA (GitHub's compare API through gh, the
+      # job token in GH_TOKEN). A re-run of an older commit, a diverged history or an
+      # unknown commit keeps them and warns; a commit that a docs-only push
+      # overtook still moves them. *_DIGEST is what the registry holds.
+      # Budget per image (read R = 95 s with the job env above, the compare
+      # included; push P = 3 x (300 + 30) + 40 = 1030 s; per floating tag
+      # T = R (current) + R (label) + R (compare) + R (create) + 3 R + 10 = 675 s):
+      # R (key) + P + 2 T = 95 + 1030 + 1350 = 2475 s < 45 min.
       - name: Publish base (sha-<7>, then 26.04, then latest)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 40
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
@@ -508,7 +516,9 @@ jobs:
       - name: Publish java (sha-<7>, then 26.04, then latest)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 40
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
@@ -555,7 +565,7 @@ jobs:
             ref="${REGISTRY}/${OWNER_LC}/docker-ubuntu-${img}@${digest}"
             f="${RUNNER_TEMP:?}/sbom-${img}.spdx.json"
             RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "SBOM read-back ${ref}" --stdout "$f" \
-              --permanent 'not found|manifest unknown|unauthorized|denied' \
+              --permanent ': not found$|manifest unknown|unauthorized|denied' \
               -- docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}'
             n="$(jq -r 'if type == "object" and (.packages | type) == "array" then (.packages | length) else "none" end' "$f")"
             case "$n" in
@@ -599,6 +609,7 @@ jobs:
             --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.title=docker-ubuntu-dotnet" \
             "${ATTEST[@]}" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
 
@@ -637,13 +648,15 @@ jobs:
           scanners: secret
           exit-code: '1'
 
-      # Same publish, sign and gate as base/java (budgets as there: publish 2190 s
-      # < 40 min; sign 3 x (60 + 30) + 10 + 30 = 310 s < 6 min). GHCR login and
+      # Same publish, sign and gate as base/java (budgets as there: publish 2475 s
+      # < 45 min; sign 3 x (60 + 30) + 10 + 30 = 310 s < 6 min). GHCR login and
       # cosign are already set up by the earlier steps.
       - name: Publish dotnet (sha-<7>, then 26.04, then latest)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 40
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
@@ -672,7 +685,7 @@ jobs:
           ref="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${digest}"
           f="${RUNNER_TEMP:?}/sbom-dotnet.spdx.json"
           RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "SBOM read-back ${ref}" --stdout "$f" \
-            --permanent 'not found|manifest unknown|unauthorized|denied' \
+            --permanent ': not found$|manifest unknown|unauthorized|denied' \
             -- docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}'
           n="$(jq -r 'if type == "object" and (.packages | type) == "array" then (.packages | length) else "none" end' "$f")"
           case "$n" in
@@ -704,7 +717,9 @@ jobs:
         run: |
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.title=docker-ubuntu-go" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" ./go
 
       - name: Smoke-test tools in go

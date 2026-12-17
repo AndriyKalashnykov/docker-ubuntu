@@ -4,7 +4,8 @@
 # tool, the asset (trivy: a tarball with a stub `trivy` printing "Version: <V>";
 # cosign: a raw stub printing "GitVersion: v<V>") and a checksums file; each case
 # breaks one thing. A `curl` shim first on PATH logs its argv and runs the real
-# curl, so the retry flags are asserted, not assumed. A stub `cosign` (only on PATH
+# curl, so the flags are asserted, not assumed; its first CURL_FAILS calls fail with
+# exit CURL_RC (default 28) and the line CURL_ERR instead (a timeout, a 404). A stub `cosign` (only on PATH
 # in the --verify-signature cases) logs its argv and answers COSIGN_VERIFY_ERR
 # (exit 1) or "Verified OK".
 # Usage: scripts/install-tool-test.sh
@@ -18,7 +19,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir "$TMP/bin" "$TMP/cosignbin"
 # shellcheck disable=SC2016 # the stub body expands at stub run time
-printf '%s\n' '#!/usr/bin/env bash' 'printf "curl %s\n" "$*" >>"$STUB_LOG"' "exec \"$REAL_CURL\" \"\$@\"" >"$TMP/bin/curl"
+printf '%s\n' '#!/usr/bin/env bash' 'printf "curl %s\n" "$*" >>"$STUB_LOG"' \
+  'n=$(grep -c "^curl " "$STUB_LOG" || true)' \
+  'if [ "$n" -le "${CURL_FAILS:-0}" ]; then echo "${CURL_ERR:-curl: (28) Operation timed out after 90000 milliseconds with 0 bytes received}" >&2; exit "${CURL_RC:-28}"; fi' \
+  "exec \"$REAL_CURL\" \"\$@\"" >"$TMP/bin/curl"
 cat >"$TMP/cosignbin/cosign" <<'STUB'
 #!/usr/bin/env bash
 printf 'cosign %s\n' "$*" >>"$STUB_LOG"
@@ -58,9 +62,10 @@ case_() {
   shift
   rm -rf "$TMP/dest"; : >"$TMP/log"; : >"$TMP/ghpath"
   local rc=0 so
-  so="$(env -u GITHUB_PATH -u INSTALL_TOOL_DIR -u GITHUB_ACTIONS PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" \
+  so="$(env -u GITHUB_PATH -u INSTALL_TOOL_DIR -u GITHUB_ACTIONS -u INSTALL_TOOL_FETCH_ATTEMPTS -u INSTALL_TOOL_CURL_MAX_TIME \
+        -u RETRY_ATTEMPTS -u RETRY_WAITS -u RETRY_ATTEMPT_TIMEOUT -u RETRY_KILL_GRACE PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" \
         INSTALL_TOOL_DOWNLOAD_BASE="file://$TMP/rel" INSTALL_TOOL_DIR="$TMP/dest" GITHUB_PATH="$TMP/ghpath" \
-        INSTALL_TOOL_CURL_RETRIES=1 INSTALL_TOOL_CURL_RETRY_DELAY=0 INSTALL_TOOL_VERIFY_WAITS=0 "${envs[@]}" "$SCRIPT" "$@" 2>"$TMP/err")" || rc=$?
+        INSTALL_TOOL_FETCH_WAITS=0 INSTALL_TOOL_VERIFY_WAITS=0 "${envs[@]}" "$SCRIPT" "$@" 2>"$TMP/err")" || rc=$?
   if [ "$rc" = "$want_rc" ] && [ -z "$so" ] && grep -qE -- "$want" "$TMP/err"; then
     pass=$((pass + 1)); printf 'ok   %-30s rc=%s\n' "$name" "$rc"
   else
@@ -79,11 +84,24 @@ trivy_rel "$V"
 case_ trivy-installs          0 "trivy $V installed" -- trivy "v$V"
 check "binary installed and runs" test "$("$TMP/dest/trivy" --version)" = "Version: $V"
 check "GITHUB_PATH gets the dir"  grep -qxF "$TMP/dest" "$TMP/ghpath"
-check "curl has --retry-all-errors, --max-time and a stall guard" \
-  grep -qE -- '--retry 1 --retry-delay 0 --retry-all-errors --retry-max-time 60 --max-time 120 --connect-timeout 10 --speed-limit 1024 --speed-time 30' "$TMP/log"
+check "curl: its own retry off, --max-time and a stall guard" \
+  grep -qE -- '^curl -fsSL --show-error --retry 0 --max-time 90 --connect-timeout 10 --speed-limit 1024 --speed-time 30 -o ' "$TMP/log"
 check "both files fetched, no bundle without --verify-signature" test "$(grep -c '^curl ' "$TMP/log")" = 2
-case_ default-retries-6       0 "installed" INSTALL_TOOL_CURL_RETRIES= INSTALL_TOOL_CURL_RETRY_DELAY= -- trivy "v$V"
-check "default curl --retry 6 --retry-delay 5" grep -q -- '--retry 6 --retry-delay 5 --retry-all-errors' "$TMP/log"
+check "each download went through scripts/retry.sh" test "$(grep -c 'install-tool: download .*: succeeded (attempt 1/3) attempts=1' "$TMP/err")" = 2
+# A timed-out transfer is retried by the helper, visibly (a ::warning under Actions).
+case_ timeout-retried-visible 0 "installed" GITHUB_ACTIONS=true CURL_FAILS=1 -- trivy "v$V"
+check "retry annotated: ::warning title=retry:: on the retried download" \
+  grep -qE '^::warning title=retry::install-tool: download trivy_0\.77\.0_checksums\.txt attempt 1/3: curl: \(28\) Operation timed out' "$TMP/err"
+check "3 curl calls (1 failed + 2 ok)" test "$(grep -c '^curl ' "$TMP/log")" = 3
+# A 404 is permanent: one call, no retry.
+case_ http-404-permanent      1 'permanent error .*returned error: 404' CURL_FAILS=9 CURL_RC=22 \
+  'CURL_ERR=curl: (22) The requested URL returned error: 404' -- trivy "v$V"
+check "404: one curl call" test "$(grep -c '^curl ' "$TMP/log")" = 1
+# The attempt timeout is max-time + 15 (helper backstop), and the knob reaches curl.
+case_ max-time-knob           0 "installed" INSTALL_TOOL_CURL_MAX_TIME=7 -- trivy "v$V"
+check "curl --max-time 7" grep -q -- '--retry 0 --max-time 7 ' "$TMP/log"
+case_ exhausted               1 'download of .*checksums.txt failed .*exit 1' CURL_FAILS=9 INSTALL_TOOL_FETCH_ATTEMPTS=2 -- trivy "v$V"
+check "exhausted: exactly INSTALL_TOOL_FETCH_ATTEMPTS curl calls" test "$(grep -c '^curl ' "$TMP/log")" = 2
 case_ no-github-path          0 "installed" GITHUB_PATH= -- trivy "v$V"
 check "no GITHUB_PATH, nothing written" test ! -s "$TMP/ghpath"
 
@@ -104,7 +122,7 @@ case_ no-binary-in-archive    1 'has no trivy binary' -- trivy "v$V"
 trivy_rel "$V"
 rm "$TMP/rel/v$V/trivy_${V}_Linux-64bit.tar.gz"
 case_ download-fails          1 'download of .*Linux-64bit.tar.gz failed' -- trivy "v$V"
-check "download retried (curl ran with --retry 1)" grep -q -- '--retry 1 ' "$TMP/log"
+check "download retried by the helper (3 attempts at the asset)" test "$(grep -c '^curl .*Linux-64bit.tar.gz' "$TMP/log")" = 3
 
 # --- trivy --verify-signature (stub cosign) -------------------------------------
 trivy_rel "$V"
@@ -128,7 +146,7 @@ case_ verify-without-cosign   1 'needs cosign on PATH' "PATH=$TMP/bin:/usr/bin:/
 cosign_rel "v$CV"
 case_ cosign-installs         0 "cosign $CV installed" -- cosign "v$CV"
 check "cosign binary runs" grep -q "GitVersion:    v$CV" <<<"$("$TMP/dest/cosign" version)"
-check "cosign: two downloads, curl retry flags" test "$(grep -c -- '--retry-all-errors .*--max-time 120' "$TMP/log")" = 2
+check "cosign: two downloads, curl retry off + --max-time" test "$(grep -c -- '--retry 0 --max-time 90 ' "$TMP/log")" = 2
 cosign_rel "v3.1.4"
 case_ cosign-wrong-version    1 "reports version '3.1.4', want $CV" -- cosign "v$CV"
 cosign_rel "v$CV"
@@ -140,7 +158,9 @@ case_ cosign-no-signer        2 'no signer identity is known for cosign' -- --ve
 case_ bad-version-arg         2 'usage:' -- trivy "0.77.0"
 case_ no-arg                  2 'usage:' --
 case_ unknown-tool            2 "unknown tool 'crane'" -- crane "v1.0.0"
-case_ bad-knob                2 'INSTALL_TOOL_CURL_RETRIES must be' INSTALL_TOOL_CURL_RETRIES=x -- trivy "v$V"
+case_ bad-knob                2 'INSTALL_TOOL_FETCH_ATTEMPTS must be' INSTALL_TOOL_FETCH_ATTEMPTS=x -- trivy "v$V"
+case_ bad-knob-zero           2 'INSTALL_TOOL_CURL_MAX_TIME must be' INSTALL_TOOL_CURL_MAX_TIME=0 -- trivy "v$V"
+case_ bad-waits               2 'RETRY_WAITS must be' INSTALL_TOOL_FETCH_WAITS=x -- trivy "v$V"
 
 echo "install-tool-test: $pass passed, $failn failed"
 [ "$failn" -eq 0 ] && [ "$pass" -gt 0 ]

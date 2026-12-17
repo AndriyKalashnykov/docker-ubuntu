@@ -77,6 +77,11 @@ case_ permanent-case-insensitive 3 1 ''  'permanent error \(no retry\)'  FAIL_PU
 # Owner decision 2026-12-17: a registry rate limit (toomanyrequests) and an access
 # refusal (denied/unauthorized) are permanent too.
 case_ permanent-429-toomanyrequests 3 1 '' 'permanent error \(no retry\)' FAIL_PULLS=99 'PULL_ERR=toomanyrequests: 429 Too Many Requests'
+# --retry-rate-limit (the GHCR reuse pull): a 429 is transient for that caller,
+# while the other permanent errors still stop.
+case_ rate-limit-retried-on-request 0 2 '10' 'pulled .* \(attempt 2/3\)' FAIL_PULLS=1 'PULL_ERR=toomanyrequests: 429 Too Many Requests' -- --retry-rate-limit "$REF"
+case_ rate-limit-flag-denied-stops 3 1 ''  'permanent error \(no retry\)' FAIL_PULLS=99 'PULL_ERR=denied: requested access to the resource is denied' -- --retry-rate-limit "$REF"
+case_ rate-limit-flag-no-ref  2 0 ''      'usage:'                        -- --retry-rate-limit
 case_ permanent-denied        3 1 ''     'permanent error \(no retry\)'  FAIL_PULLS=99 'PULL_ERR=Error response from daemon: denied: requested access to the resource is denied'
 case_ permanent-unauthorized  3 1 ''     'permanent error \(no retry\)'  FAIL_PULLS=99 'PULL_ERR=unauthorized: authentication required'
 case_ transient-503-retries   1 3 '10 30' 'failed after 3 attempt\(s\)'  FAIL_PULLS=99 'PULL_ERR=received unexpected HTTP status: 503 Service Unavailable'

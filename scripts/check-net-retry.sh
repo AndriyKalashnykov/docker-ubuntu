@@ -9,9 +9,13 @@
 #
 # Workflows (.github/workflows/*.y*ml) and composite actions
 # (.github/actions/**/action.y*ml; none exist today), tracked or untracked-not-ignored:
-#   (a) every step with `run:` or `uses:` carries exactly ONE marker comment, and it
-#       is the FIRST line inside the step's block (the line right after its `- `
-#       line, indented under it). Grammar, exactly:
+#   (a) every list item of a `steps:` list is a step and is counted; each must have
+#       an unquoted block-style `run:` or `uses:` key at the step's key indent (the
+#       column after `- `, however many spaces follow the dash): a flow-mapping
+#       item (`- {name: a, run: x}`), a quoted key ("run":) or an item with neither
+#       key fails, never "not a step". Every step carries exactly ONE marker
+#       comment, and it is the FIRST line inside the step's block (the line right
+#       after its `- ` line, indented under it). Grammar, exactly:
 #         # net: none                         no network
 #         # net: none <why>                   the same, with a note (allowed here)
 #         # net: retry-helper                 calls one of HELPERS below
@@ -20,9 +24,12 @@
 #       An unmarked step, a marker that is not the first line, a second marker, a
 #       malformed `# net:` line, or an internal-retry/single-shot without its text
 #       fails.
-#   (b) a `retry-helper` step must name one of HELPERS (scripts/retry.sh,
+#   (b) a `retry-helper` step must call one of HELPERS (scripts/retry.sh,
 #       docker-push-retry.sh, docker-pull-retry.sh, install-tool.sh,
-#       publish-image.sh) on a non-comment line.
+#       publish-image.sh) at a command position of its run: script (HELPER
+#       POSITION below), not merely name it. No pipe may feed a helper
+#       (`x | scripts/retry.sh ...`): attempt 1 consumes stdin, so a retry reads
+#       EOF (scripts/retry.sh header); workflows, the Makefile and scripts alike.
 #   (c) every aquasecurity/trivy-action step sets `skip-setup-trivy: true` (the
 #       action's own setup downloads trivy single-shot), and an EARLIER step of the
 #       same job runs `scripts/install-tool.sh [--verify-signature] trivy`; a
@@ -32,26 +39,43 @@
 #       DB (`--download-db-only`) through scripts/retry.sh.
 #   (d) BACKSTOP over every `run:` script line (comments dropped, `\` continuations
 #       folded): a network command at a command position fails unless a helper runs
-#       it, i.e. a HELPER appears earlier in the same shell command (split at
+#       it, i.e. a HELPER at a command position appears earlier in the same shell
+#       command (split at
 #       unquoted ; & | and newlines, not at parens; a quoted `bash -c '...'` stays one command,
 #       so `scripts/retry.sh -- bash -c '... | docker login ...'` is through the
 #       helper, and so is anything else inside that quoted string). The list:
 #       docker [image] push|pull|login, docker buildx imagetools, cosign sign*|
 #       verify*, crane, oras, skopeo, helm push|pull, wget, and curl without
-#       `--retry` in the same command. Lines whose command word is echo/printf are
-#       not scanned (messages).
+#       `--retry N` (N >= 1; a non-literal value such as "$VAR" is accepted, it
+#       cannot be evaluated here) in the same command. A command whose word is
+#       echo/printf is not scanned (a message) unless it holds `$(` or a backtick.
 #   (f) every `steps:` key is one this parser read: a quoted key ("steps":), an
 #       anchor (steps: &s), an alias or flow style (steps: [...]) fails, and so does
 #       a file with a `runs-on:` job but zero parsed steps.
 # Makefile: (e) the same command-position model over every recipe line (comment
-#   lines dropped, `\` continuations folded), for `docker [image] push` only: it
-#   fails unless scripts/docker-push-retry.sh runs it.
+#   lines dropped, `\` continuations folded), for `docker [image] push|pull`: it
+#   fails unless a helper runs it. EXEMPT BY NAME: the `docker pull` in
+#   `define run-image` (MK_PULL_EXEMPT_DEFINES): an interactive, local-only pull of
+#   an absent image whose failure the operator sees at once (single-shot).
+# Scripts: (g) every scripts/*.sh (--scripts DIR) except the HELPERS themselves
+#   (they wrap the tool by design: exempt by name) and the *-test.sh fixture
+#   harnesses (their stub bodies and quoted expectations hold the tool words; the
+#   only real network call in one, apt-retry-test.sh's image pull, goes through
+#   scripts/docker-pull-retry.sh and is local-only): the backstop list at a STRICT
+#   command position (segment start after assignments, if/then/!/sudo/command/
+#   exec/env/timeout/xargs/nice/time, or right after `$(`, a backtick, `(`, `{`),
+#   not merely after a non-word character, since scripts quote the tool words in
+#   messages and patterns. It prints scripts scanned N of M.
 # COMMAND POSITION (d, e): the tool word may follow anything that is not a word
 #   character, `.` or `-`, as in scripts/check-apt-retry.sh: so FOO=1 docker, sudo
 #   docker, if docker, then docker, ! docker, timeout 60 docker, command/exec/env/
 #   xargs docker, /usr/bin/docker, "docker", and a variable named after the tool
 #   ($DOCKER, ${DOCKER}, $(DOCKER), any case) are all seen; global options with or
 #   without a value may sit between the tool and its verb (docker --context x push).
+# HELPER POSITION (b, d, e, g): a helper counts only at a command position: the
+#   start of its command (after assignments and the prefixes above) or right after
+#   `$(`, a backtick or `(`. `H=scripts/retry.sh docker push x` (an assignment) and
+#   `docker push x scripts/retry.sh` (an argument) are bare.
 #
 # NOT seen (stated, not solved): whether a `none`/`internal-retry`/`single-shot`
 # declaration is TRUE (the gate checks it exists, not what it claims; review does);
@@ -59,28 +83,35 @@
 # --push, ...); one behind a variable not named after the tool, an alias, a
 # function, `eval`, or a word split by quotes (do'ck'er); one that a helper call
 # earlier in the same quoted `bash -c` string "covers"; network calls inside an
-# action's own code, or inside any script or make target a step runs (the step's
-# marker carries that claim, e.g. the lint steps' `internal-retry`); Dockerfiles
+# action's own code; in scripts, a tool inside a quoted `bash -c '...'` string, a
+# heredoc fed to a shell, or a tool not on the backstop list (git, gh, ...); the
+# *-test.sh harnesses (g); scripts outside scripts/ (base/scripts runs in the
+# image, not in CI); the make targets a step runs beyond the Makefile scan (e)
+# (the step's marker carries that claim, e.g. the lint steps' `internal-retry`); Dockerfiles
 # (scripts/check-apt-retry.sh covers apt and get.docker.com there; the other RUN
 # downloads are covered only by their own retry flags, reviewed by hand); any
-# Makefile network command other than docker push (the run-* `docker pull` of an
-# absent image is single-shot and interactive); YAML whose steps come from
-# anchors/aliases or flow style is REFUSED (f), not parsed.
+# Makefile network command other than docker push/pull; YAML whose steps come
+# from anchors/aliases or flow style is REFUSED (f), not parsed.
 # Tokens the gate looks for are composed at run time, so this file and its tests
 # contribute no match of their own.
-# Usage: scripts/check-net-retry.sh [--workflows DIR] [--makefile FILE]
+# Usage: scripts/check-net-retry.sh [--workflows DIR] [--makefile FILE] [--scripts DIR]
+#   (relative paths are taken from the caller's directory)
 # Exit: 0 pass; 1 a finding, or nothing to check (fail closed); 2 usage.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
-wf_dir="" mk=""
+usage() { echo "usage: $0 [--workflows DIR] [--makefile FILE] [--scripts DIR]" >&2; exit 2; }
+# abs P: P made absolute against the CALLER's directory (resolved before the cd below).
+abs() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$PWD" "$1" ;; esac; }
+wf_dir="" mk="" sc_dir=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --workflows) [ "$#" -ge 2 ] || { echo "usage: $0 [--workflows DIR] [--makefile FILE]" >&2; exit 2; }; wf_dir="$2"; shift 2 ;;
-    --makefile) [ "$#" -ge 2 ] || { echo "usage: $0 [--workflows DIR] [--makefile FILE]" >&2; exit 2; }; mk="$2"; shift 2 ;;
-    *) echo "usage: $0 [--workflows DIR] [--makefile FILE]" >&2; exit 2 ;;
+    --workflows) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; wf_dir="$(abs "$2")"; shift 2 ;;
+    --makefile) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; mk="$(abs "$2")"; shift 2 ;;
+    --scripts) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; sc_dir="$(abs "$2")"; shift 2 ;;
+    *) usage ;;
   esac
 done
+cd "$(dirname "$0")/.."
 files=()
 if [ -n "$wf_dir" ]; then
   while IFS= read -r f; do files+=("$f"); done < <(find "$wf_dir" -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
@@ -90,19 +121,28 @@ else
   done < <(git ls-files --cached --others --exclude-standard -- '.github/workflows/*.yml' '.github/workflows/*.yaml' \
              ':(glob).github/actions/**/action.yml' ':(glob).github/actions/**/action.yaml')
 fi
-mk="${mk:-Makefile}"
+mk="${mk:-$PWD/Makefile}"
+sc_dir="${sc_dir:-$PWD/scripts}"
 [ -r "$mk" ] || { echo "check-net-retry: FAIL: cannot read the Makefile '$mk'" >&2; exit 1; }
+[ -d "$sc_dir" ] || { echo "check-net-retry: FAIL: no scripts directory '$sc_dir'" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "check-net-retry: FAIL: python3 not found" >&2; exit 1; }
 
-python3 -I - "$mk" "${files[@]}" <<'PY'
-import re, sys
+python3 -I - "$mk" "$sc_dir" "${files[@]}" <<'PY'
+import os, re, sys
 
-mk_path, wf_paths = sys.argv[1], sys.argv[2:]
+mk_path, sc_dir, wf_paths = sys.argv[1], sys.argv[2], sys.argv[3:]
 # Composed at run time: no literal of the scanned forms in this file.
 D, P = "dock" + "er", "pu" + "sh"
 NET = "#" + r"\s*net:"
 HELPERS = ["retry", "docker-push-retry", "docker-pull-retry", "install-tool", "publish-image"]
-HELPER_RE = re.compile(r"(^|[^A-Za-z0-9_./-])(\./)?scripts/(" + "|".join(map(re.escape, HELPERS)) + r")\.sh([^A-Za-z0-9_.-]|$)")
+HELPER_PATH = r"(?:\./)?scripts/(?:" + "|".join(map(re.escape, HELPERS)) + r")\.sh(?![A-Za-z0-9_.-])"
+# Words that may precede a command word: assignments, keywords, wrappers.
+WRAP = (r"\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s\"';&|]*)|!|if|then|else|elif|do|while|until"
+        r"|sudo(?:\s+-\S+)*|exec|nice|time|command(?!\s+-[vV])|env(?:\s+-\S+)*|timeout(?:\s+-\S+)*\s+\S+|xargs(?:\s+-\S+)*)\s+)*")
+# A helper at a command position: the start of its command, or right after $( ` (
+HELPER_POS = re.compile(r"(?:^|\$\(|`|\()" + WRAP + HELPER_PATH)
+# A command position inside a segment, for the STRICT script model (g).
+CMD_START = re.compile(r"\$\(|`|(?<![$\w])\(|\{\s")
 MARK_ANY = re.compile(r"^\s*" + NET)
 MARK_OK = re.compile(r"^\s*" + NET + r"[ \t]*(none(?:[ \t]+\S.*)?|retry-helper|internal-retry[ \t]+\S.*|single-shot[ \t]+\S.*)[ \t]*$")
 TRIVY = re.compile(r"^\s*(-\s+)?uses:\s*['\"]?aquasecurity/trivy-" + "action@")
@@ -125,14 +165,24 @@ NETCMDS = [
     ("wget", re.compile(tool("wg" + "et") + r"(?=\s|$)")),
 ]
 CURL = re.compile(tool("cu" + "rl") + r"(?=\s|$)")
-CURL_RETRY = re.compile(r"(?<![A-Za-z0-9_-])--retry(?=[\s=]|$)")
-MK_PUSH = re.compile(tool(D) + OPTS + r"\s+(?:image\s+)?" + P + END)
+CURL_RETRY = re.compile(r"(?<![A-Za-z0-9_-])--retry(?:=|\s+)(\S+)")
+MK_NET = re.compile(tool(D) + OPTS + r"\s+(?:image\s+)?(" + P + r"|pull)" + END)
+MK_PULL_EXEMPT_DEFINES = {"run-image"}
+
+def curl_retries(seg):
+    """True when SEG gives curl a --retry of at least 1 (a non-literal counts)."""
+    m = CURL_RETRY.search(seg)
+    if not m:
+        return False
+    v = m.group(1).strip("\"'")
+    return not v.isdigit() or int(v) >= 1
 LEAD = re.compile(r"^\s*(?:(?:!|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)|if|then|else|elif|do|while|until|time|[@+-])\s+)*")
 
-def segments(text):
+def segments(text, seps=False):
     """Shell commands of TEXT: split at unquoted ; & | and newlines, unquoted
-    comments dropped; quoted text stays inside its command."""
-    out, cur, q, i = [], [], None, 0
+    comments dropped; quoted text stays inside its command. With seps, a list of
+    (separator before it, command): '|' and '|&' mark a pipe INTO the command."""
+    out, cur, q, i, sep, sepl = [], [], None, 0, "", []
     while i < len(text):
         c = text[i]
         if q == "'":
@@ -152,31 +202,59 @@ def segments(text):
                 i += 1
             continue
         elif c in ";&|\n":
-            out.append("".join(cur)); cur = []
+            out.append("".join(cur)); sepl.append(sep); cur = []
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            if c == "|" and nxt in "|&":
+                sep = c + nxt; i += 1
+            elif c == "&" and nxt == "&":
+                sep = "&&"; i += 1
+            else:
+                sep = c
         else:
             cur.append(c)
         i += 1
-    out.append("".join(cur))
-    return [s for s in out if s.strip()]
+    out.append("".join(cur)); sepl.append(sep)
+    pairs = [(sp, s) for sp, s in zip(sepl, out) if s.strip()]
+    return pairs if seps else [s for _, s in pairs]
+
+def piped_helpers(text):
+    """Commands of TEXT that start with a helper and are fed by a pipe."""
+    return [s.strip() for sp, s in segments(fold(text), seps=True)
+            if sp in ("|", "|&") and (lambda m: m and m.start() == 0)(HELPER_POS.search(s))]
 
 def fold(text):
     return re.sub(r"\\[ \t]*\n", " ", text)
 
-def bare_net(text, pats):
-    """[(label, command)] for each network command in TEXT not run by a helper."""
+def is_message(rest):
+    return re.match(r"(echo|printf)(\s|$)", rest) and "$(" not in rest and "`" not in rest
+
+def bare_net(text, pats, strict=False):
+    """[(label, command)] for each network command in TEXT not run by a helper.
+    strict: the tool must sit at a command position (scripts, g); else anywhere
+    after a non-word character (workflows d, Makefile e)."""
     found = []
     for seg in segments(fold(text)):
         rest = seg[LEAD.match(seg).end():]
-        if re.match(r"(echo|printf)(\s|$)", rest):
+        if is_message(rest):
             continue
-        h = HELPER_RE.search(seg)
-        for label, rx in pats:
-            for m in rx.finditer(seg):
-                if label == "curl" and CURL_RETRY.search(seg):
-                    continue
-                if h and h.start() < m.start():
-                    continue
-                found.append((label, seg.strip()))
+        h = HELPER_POS.search(seg)
+        if strict:
+            starts = [0] + [m.end() for m in CMD_START.finditer(seg)]
+            hits = []
+            for p0 in starts:
+                p = re.compile(WRAP).match(seg, p0).end()
+                for label, rx in pats:
+                    m = rx.match(seg, p)
+                    if m:
+                        hits.append((label, m))
+        else:
+            hits = [(label, m) for label, rx in pats for m in rx.finditer(seg)]
+        for label, m in hits:
+            if label == "curl" and curl_retries(seg):
+                continue
+            if h and h.start() < m.start():
+                continue
+            found.append((label, seg.strip()))
     return found
 
 WF_PATS = NETCMDS + [("curl", CURL)]
@@ -229,10 +307,31 @@ def steps_lists(lines):
         yield i + 1, steps
         i = j if j > i else i + 1
 
+def key_indent(head):
+    """The column of a step's keys: after its dash and ALL the spaces that follow."""
+    m = re.match(r"^\s*-\s+", head)
+    return len(m.group(0)) if m else indent(head)
+
+KEY = re.compile(r"""^(["']?)([A-Za-z_][A-Za-z0-9_-]*)(["']?)\s*:(\s|$)""")
+
+def step_keys(body):
+    """[(name, quoted)] of the step's own keys (at its key indent)."""
+    ki, keys = key_indent(body[0]), []
+    for n, l in enumerate(body):
+        if n == 0:
+            t = l[ki:]
+        elif is_code(l) and indent(l) == ki:
+            t = l[ki:]
+        else:
+            continue
+        m = KEY.match(t)
+        if m:
+            keys.append((m.group(2), bool(m.group(1) or m.group(3))))
+    return keys
+
 def run_script(body):
     """The `run:` script of a step body (block or inline), or None."""
-    head = body[0]
-    key_ind = indent(head) + 2 if head.lstrip().startswith("- ") else indent(head)
+    key_ind = key_indent(body[0])
     for k, l in enumerate(body):
         m = re.match(r"^(\s*)(-\s+)?run:\s*(.*)$", l)
         if not m:
@@ -264,11 +363,18 @@ for path in wf_paths:
         installed, prefetched = False, False
         for start, body in steps:
             code = [l for l in body if is_code(l)]
-            keyed = [l for l in code if re.match(r"^\s*(-\s+)?(run|uses):", l)]
             text = "\n".join(code)
             where = f"{path}:{start}"
+            n_steps += 1
+            keys = step_keys(body)
+            keyed = any(k in ("run", "uses") and not q for k, q in keys)
+            if re.match(r"^\s*-\s*\{", body[0]):
+                bad.append(f"{where}: a flow-mapping step ('- {{...}}') this gate cannot parse: write it in block style")
+            elif any(k in ("run", "uses") and q for k, q in keys):
+                bad.append(f"{where}: a quoted run/uses key this gate does not read: unquote it")
+            elif not keyed:
+                bad.append(f"{where}: a step with no run: or uses: key at its key indent (this gate counts every list item as a step)")
             if keyed:
-                n_steps += 1
                 marks = [l for l in body if MARK_ANY.match(l)]
                 if len(marks) == 0:
                     bad.append(f"{where}: step has no '# net: <class>' marker")
@@ -284,14 +390,17 @@ for path in wf_paths:
                     classes[cls] = classes.get(cls, 0) + 1
                     if cls == "retry-helper":
                         n_helper += 1
-                        if any(HELPER_RE.search(l) for l in code):
+                        rs = run_script(body)
+                        if rs is not None and any(HELPER_POS.search(sg) for sg in segments(fold(rs))):
                             n_helper_ok += 1
                         else:
                             bad.append(f"{where}: marked retry-helper but calls none of scripts/{{{','.join(HELPERS)}}}.sh")
             script = run_script(body)
             if script is not None:
                 n_runs += 1
-                n_net_ok += sum(1 for s in segments(fold(script)) if HELPER_RE.search(s))
+                n_net_ok += sum(1 for s in segments(fold(script)) if HELPER_POS.search(s))
+                for cmd in piped_helpers(script):
+                    bad.append(f"{where}: a pipe feeds a helper (attempt 1 consumes stdin; a retry reads EOF): {cmd[:120]}")
                 for label, cmd in bare_net(script, WF_PATS):
                     n_net_bare += 1
                     bad.append(f"{where}: '{label}' not run by a helper (backstop list): {cmd[:120]}")
@@ -314,7 +423,7 @@ for path in wf_paths:
                     n_trivy_ok += 1
             if any(INSTALL_TRIVY.search(l) for l in code):
                 installed = True
-            if any(re.search(r"scripts/retry\.sh", l) for l in code) and "--download-db-only" in text:
+            if script is not None and any(HELPER_POS.search(sg) for sg in segments(fold(script))) and "--download-db-only" in text:
                 prefetched = True
     for n, l in enumerate(lines, 1):
         if STEPS_ANY.match(l) and n not in parsed_keys:
@@ -322,31 +431,54 @@ for path in wf_paths:
     if n_file_steps == 0 and any(re.match(r"^\s*runs-on:", l) for l in lines):
         bad.append(f"{path}: has a runs-on: job but zero parsed steps")
 
-# Makefile: fold continuations, drop comment lines, the same model for D P.
+# Makefile: fold continuations, drop comment lines, the same model for D push|pull.
 with open(mk_path, encoding="utf-8") as fh:
     raw = fh.read().split("\n")
-logical, buf, start = [], "", 0
+logical, buf, start, define, in_def = [], "", 0, None, {}
 for n, l in enumerate(raw, 1):
     if not buf:
         start = n
+        m = re.match(r"^define\s+([A-Za-z0-9_.-]+)", l)
+        if m:
+            define = m.group(1)
+        elif re.match(r"^endef\b", l):
+            define = None
     if l.endswith("\\"):
         buf += l[:-1] + " "
         continue
-    logical.append((start, buf + l))
+    logical.append((start, buf + l, define))
     buf = ""
-n_recipe, n_push, n_push_ok = 0, 0, 0
-for start, l in logical:
+n_recipe, n_mk_net, n_mk_ok, n_mk_exempt = 0, 0, 0, 0
+for start, l, define in logical:
     if not l.startswith("\t"):
         continue
     body = l.lstrip("\t").lstrip("@+- ")
     if body.startswith("#") or not body.strip():
         continue
     n_recipe += 1
-    for label, cmd in bare_net(body, [(D + " " + P, MK_PUSH)]):
-        n_push += 1
-        bad.append(f"{mk_path}:{start}: '{D} {P}' at a command position; push through scripts/docker-push-retry.sh: {cmd[:120]}")
-    if HELPER_RE.search(body) and "docker-push-retry" in body:
-        n_push_ok += 1
+    for label, cmd in bare_net(body, [(D + " push/pull", MK_NET)]):
+        if define in MK_PULL_EXEMPT_DEFINES and re.search(r"\bpull\b", cmd) and not re.search(P, cmd):
+            n_mk_exempt += 1
+            continue
+        n_mk_net += 1
+        bad.append(f"{mk_path}:{start}: '{D} push/pull' at a command position; run it through scripts/docker-push-retry.sh or docker-pull-retry.sh: {cmd[:120]}")
+    for cmd in piped_helpers(body):
+        bad.append(f"{mk_path}:{start}: a pipe feeds a helper (attempt 1 consumes stdin; a retry reads EOF): {cmd[:120]}")
+    if any(HELPER_POS.search(sg) for sg in segments(fold(body))):
+        n_mk_ok += 1
+
+# Scripts (g): every scripts/*.sh but the helpers and the *-test.sh harnesses.
+all_sc = sorted(f for f in os.listdir(sc_dir) if f.endswith(".sh"))
+scanned = [f for f in all_sc if not f.endswith("-test.sh") and f[:-3] not in HELPERS]
+n_sc_bare = 0
+for f in scanned:
+    with open(os.path.join(sc_dir, f), encoding="utf-8") as fh:
+        text = fh.read()
+    for label, cmd in bare_net(text, WF_PATS, strict=True):
+        n_sc_bare += 1
+        bad.append(f"{os.path.join(sc_dir, f)}: '{label}' at a command position, not run by a helper: {cmd[:120]}")
+    for cmd in piped_helpers(text):
+        bad.append(f"{os.path.join(sc_dir, f)}: a pipe feeds a helper (attempt 1 consumes stdin; a retry reads EOF): {cmd[:120]}")
 
 if not wf_paths:
     print("check-net-retry: FAIL: no workflow files to check (fail closed)"); sys.exit(1)
@@ -354,12 +486,15 @@ if n_steps == 0:
     print(f"check-net-retry: FAIL: 0 run/uses steps in {len(wf_paths)} workflow file(s) (fail closed)"); sys.exit(1)
 if n_recipe == 0:
     print(f"check-net-retry: FAIL: 0 recipe lines in {mk_path} (fail closed)"); sys.exit(1)
+if not scanned:
+    print(f"check-net-retry: FAIL: 0 scripts to scan in {sc_dir} ({len(all_sc)} *.sh, all helpers or *-test.sh) (fail closed)"); sys.exit(1)
 summary = (f"steps marked {n_marked} of {n_steps} in {len(wf_paths)} file(s) "
            f"({', '.join(f'{k}={v}' for k, v in sorted(classes.items()))}); "
            f"retry-helper calls verified {n_helper_ok} of {n_helper}; "
            f"trivy-action steps with skip-setup-trivy + install {n_trivy_ok} of {n_trivy}; "
            f"backstop: {n_runs} run: scripts, {n_net_ok} helper command(s), {n_net_bare} bare network command(s); "
-           f"Makefile push commands via docker-push-retry.sh {n_push_ok}, bare {n_push} (in {n_recipe} recipe lines)")
+           f"Makefile recipe lines calling a helper {n_mk_ok}, bare push/pull {n_mk_net}, exempt run-image pull {n_mk_exempt} (in {n_recipe} recipe lines); "
+           f"scripts scanned {len(scanned)} of {len(all_sc)} (helpers and *-test.sh exempt), bare {n_sc_bare}")
 if bad:
     for b in bad:
         print("  " + b)

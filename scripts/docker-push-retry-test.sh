@@ -18,12 +18,16 @@
 #                          (INSPECT_ERR), then prints {"digest":D} or "ERROR: REF: not found";
 #                          for the .Image format of REPO@D, a config whose revision
 #                          label is D's entry in REMOTE_REVISIONS ("D=rev,D=rev"),
-#                          else REMOTE_REVISION (default REV; empty = an empty label)
+#                          else REMOTE_REVISION (default REV; empty = an empty label);
+#                          REMOTE_CONFIG=noconfig answers JSON without a config
+#                          object, =garbled answers text that is not JSON
 #   buildx imagetools create --tag REPO:TAG REPO@D   fails the first CREATE_FAILS
 #                          calls (CREATE_ERR), then writes D for TAG (CREATE_NOOP=1:
 #                          not; CREATE_LAG=N: only after N read-backs of that tag)
 # A stub `gh` answers `gh api repos/<repo>/compare/A...B --jq .status` with
-# GH_STATUS (default ahead), fails the first GH_FAILS calls (GH_ERR, exit 1).
+# GH_STATUS (default ahead), fails the first GH_FAILS compare calls (GH_ERR, exit
+# 1); `gh api repos/<repo>/commits/C --jq .sha` with GH_COMMIT_SHA (default C),
+# failing the first GH_COMMIT_FAILS commit calls (GH_COMMIT_ERR, exit 1).
 # publish-image.sh runs with PUBLISH_REVISION=REV, PUBLISH_REF=refs/heads/main and
 # PUBLISH_REPO=o/r unless a case says otherwise. Stub `sleep` and `timeout` record their arguments; `timeout` runs the
 # command, or with TIMEOUT_RC set returns that at once (a timed-out attempt). Every
@@ -77,6 +81,10 @@ case "$1 ${2:-}" in
         n=$(cnt 'buildx imagetools inspect')
         if [ "$n" -le "${INSPECT_FAILS:-0}" ]; then echo "${INSPECT_ERR:-ERROR: stub: EOF}" >&2; exit 1; fi
         if [ "$5" = '{{json .Image}}' ]; then
+          case "${REMOTE_CONFIG:-}" in
+            noconfig) echo '{"architecture":"amd64"}'; exit 0 ;;
+            garbled) echo 'Name: x MediaType: y'; exit 0 ;;
+          esac
           rv="${REMOTE_REVISION-$REV}"
           IFS=, read -r -a rvs <<<"${REMOTE_REVISIONS:-}"
           for p in "${rvs[@]}"; do [ "${p%%=*}" = "${ref##*@}" ] && rv="${p#*=}"; done
@@ -106,15 +114,21 @@ STUB
 cat >"$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf 'gh %s\n' "$*" >>"$STUB_LOG"
+if [ "$1 $3 $4" = "api --jq .sha" ] && [[ $2 == repos/*/commits/* ]]; then
+  n=$(grep -c '^gh api repos/[^ ]*/commits/' "$STUB_LOG" || true)
+  if [ "$n" -le "${GH_COMMIT_FAILS:-0}" ]; then echo "${GH_COMMIT_ERR:-Get \"https://api.github.com/repos/o/r/commits\": read: connection reset by peer}" >&2; exit 1; fi
+  echo "${GH_COMMIT_SHA:-${2##*/}}"; exit 0
+fi
 [ "$1 $3 $4" = "api --jq .status" ] && [[ $2 == repos/*/compare/*...* ]] || { echo "stub: unexpected gh $*" >&2; exit 99; }
-n=$(grep -c '^gh ' "$STUB_LOG" || true)
+n=$(grep -c '^gh api repos/[^ ]*/compare/' "$STUB_LOG" || true)
 if [ "$n" -le "${GH_FAILS:-0}" ]; then echo "${GH_ERR:-Get \"https://api.github.com/repos/o/r/compare\": read: connection reset by peer}" >&2; exit 1; fi
 echo "${GH_STATUS:-ahead}"
 STUB
 cat >"$TMP/bin/timeout" <<'STUB'
 #!/usr/bin/env bash
 printf 'timeout %s\n' "$*" >>"$STUB_LOG"
-if [ -n "${TIMEOUT_RC:-}" ]; then echo "stub: timed out" >&2; exit "$TIMEOUT_RC"; fi
+# a timed-out attempt really lasts its duration ($2), as retry.sh checks
+if [ -n "${TIMEOUT_RC:-}" ]; then command -p sleep "$2"; echo "stub: timed out" >&2; exit "$TIMEOUT_RC"; fi
 shift 2
 exec "$@"
 STUB
@@ -228,7 +242,8 @@ run_case reuse-denied-stops         1 ''       'cannot read .*sha-1234567' '^doc
   'INSPECT_ERR=ERROR: denied: requested access to the resource is denied' -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
 run_case reuse-exhausted-stops      1 ''       'failed after 3 attempt'   '^docker (pull|tag)' 0 - INSPECT_FAILS=9 \
   -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
-run_case reuse-timeout-stops        1 ''       'attempt timed out'        '^docker (pull|tag)' 0 - TIMEOUT_RC=124 -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
+run_case reuse-timeout-stops        1 ''       'attempt timed out'        '^docker (pull|tag)' 0 - TIMEOUT_RC=124 REGISTRY_READ_ATTEMPT_TIMEOUT=1 \
+  -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
 run_case reuse-pull-fails           1 ''       'docker pull .* failed after 3' '^docker pull' 3 "sha-1234567=$DIG_B" PULL_FAILS=9 \
   -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
 run_case reuse-usage                2 ''       'usage: .*--reuse-local'   '^docker' 0 - -- "$PUB" --reuse-local "$R" 26.04 sha-1234567 latest
@@ -287,11 +302,51 @@ remote_is latest "$DIG_A"
 run_case pub-same-commit-moves       0 "$DIG_A" "already this commit's build" '^(docker buildx imagetools create|gh )' 2 \
   "26.04=$DIG_B,latest=$DIG_B" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
 run_case pub-absent-floating-no-compare 0 "$DIG_A" 'does not exist yet: creating it' '^gh ' 0 - -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+# --- round 4 D2: this run's own commit must be known to GitHub before a compare
+# 404/422 may be read as "unknown" (keep): any failure of that read is an error.
+run_case pub-commit-422-fails        1 ''       "cannot confirm that GitHub knows this run's commit $REV" '^(docker buildx imagetools create|gh api [^ ]*/compare/)' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 'GH_COMMIT_ERR=gh: No commit found for SHA (HTTP 422)' \
+  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+grep -c '^gh api repos/o/r/commits/' "$TMP/log" | grep -qx 1 && { pass=$((pass + 1)); echo "ok     commit 422 is permanent: one call"; } \
+  || { failn=$((failn + 1)); echo "FAIL   commit 422 was retried"; cat "$TMP/log"; }
+run_case pub-commit-401-fails        1 ''       "cannot confirm that GitHub knows" '^(docker buildx imagetools create|gh api [^ ]*/compare/)' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 'GH_COMMIT_ERR=gh: Bad credentials (HTTP 401)' \
+  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-commit-exhausted-fails  1 ''       "cannot confirm that GitHub knows" '^gh api [^ ]*/commits/' 3 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-commit-other-sha-fails  1 ''       "GitHub answered '$OTHER' for commit $REV" '^docker buildx imagetools create' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" "GH_COMMIT_SHA=$OTHER" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-commit-transient-moves  0 "$DIG_A" 'gh api commits/.*attempts=2' '^docker buildx imagetools create' 2 \
+  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=1 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+grep -qxF "gh api repos/o/r/commits/$REV --jq .sha" "$TMP/log" && { pass=$((pass + 1)); echo "ok     commit read asks for this run's commit"; } \
+  || { failn=$((failn + 1)); echo "FAIL   commit read argv"; cat "$TMP/log"; }
+# --- round 4 D4: an image config without a config object is an error, never "no label"
+run_case pub-float-config-missing-fails 1 ''    'has no config object' '^docker buildx imagetools create' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" REMOTE_CONFIG=noconfig -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-float-config-garbled-fails 1 ''    'has no config object' '^docker buildx imagetools create' 0 \
+  "26.04=$DIG_B,latest=$DIG_B" REMOTE_CONFIG=garbled -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+remote_is latest "$DIG_B"
+run_case pub-reuse-config-garbled-fails 1 ''    'has no config object' '^docker (push|buildx imagetools create)' 0 \
+  "sha-1234567=$DIG_B" REMOTE_CONFIG=garbled -- "$PUB" "$R" 26.04 sha-1234567
+# --- round 4 D3: --tags-only moves floating tags to the published (signed) key only
+run_case tags-only-moves             0 "$DIG_B" 'moving 26.04 latest to it' '^docker (push|tag)' 0 \
+  "sha-1234567=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+remote_is 26.04 "$DIG_B"; remote_is latest "$DIG_B"
+run_case tags-only-key-absent-fails  1 ''       'is not in the registry: --tags-only moves floating tags' '^docker (push|tag|buildx imagetools create)' 0 - \
+  -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+remote_is latest '<absent>'
+run_case tags-only-revision-mismatch 1 ''       'refusing to reuse' '^docker buildx imagetools create' 0 \
+  "sha-1234567=$DIG_B" "REMOTE_REVISION=$OTHER" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+run_case tags-only-keeps-backwards   0 "$DIG_B" 'NOT moving latest' '^docker buildx imagetools create' 0 \
+  "sha-1234567=$DIG_B,26.04=$DIG_A,latest=$DIG_A" "REMOTE_REVISIONS=$DIG_A=$OTHER,$DIG_B=$REV" GH_STATUS=behind \
+  -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+run_case tags-only-usage             2 ''       'usage: .*--tags-only'   '^docker' 0 - -- "$PUB" --tags-only "$R" sha-1234567
+run_case push-call-moves-no-tag      0 "$DIG_A" 'pushing it' '^(docker buildx imagetools create|gh )' 0 - -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-compare-transient       0 "$DIG_A" 'gh api compare .*attempts=2' '^docker buildx imagetools create' 2 \
   "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=1 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
 run_case pub-compare-fails           1 ''       'cannot ask GitHub whether' '^docker buildx imagetools create' 0 \
   "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-compare-401-permanent   1 ''       'permanent error' '^gh ' 1 \
+run_case pub-compare-401-permanent   1 ''       'permanent error' '^gh api [^ ]*/compare/' 1 \
   "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 'GH_ERR=gh: Bad credentials (HTTP 401)' \
   -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
 run_case pub-compare-odd-status      1 ''       "answered 'weird', not ahead" '^docker buildx imagetools create' 0 \

@@ -5,7 +5,9 @@
 # FAIL_RC and the stderr line FAIL_ERR (default "stub: failure N"), writing
 # OUT_FAIL to stdout on a failing call and OUT_OK on the succeeding one. Stub
 # `sleep` and `timeout` record their arguments; `timeout` returns TIMEOUT_RC for
-# its first TIMEOUT_FAILS calls without running the command, then runs it. Each
+# its first TIMEOUT_FAILS calls without running the command (after really sleeping
+# its duration argument, as a timed-out attempt does; TIMEOUT_SLEEP=0: at once),
+# then runs it. Each
 # case asserts the exit code, the calls, the waits, that the helper wrote NOTHING
 # to stdout, and the messages that must (and must not) appear, so a different guard
 # firing is not a pass.
@@ -34,7 +36,10 @@ cat >"$TMP/bin/timeout" <<'STUB'
 #!/usr/bin/env bash
 printf 'timeout %s\n' "$*" >>"$STUB_LOG"
 n=$(grep -c '^timeout' "$STUB_LOG" || true)
-if [ "$n" -le "${TIMEOUT_FAILS:-0}" ]; then echo "stub: timed out" >&2; exit "${TIMEOUT_RC:-124}"; fi
+if [ "$n" -le "${TIMEOUT_FAILS:-0}" ]; then
+  if [ "${TIMEOUT_SLEEP:-1}" = 1 ]; then command -p sleep "$2"; fi
+  echo "stub: timed out" >&2; exit "${TIMEOUT_RC:-124}"
+fi
 shift 2
 exec "$@"
 STUB
@@ -113,12 +118,19 @@ else failn=$((failn + 1)); echo "FAIL stdout-file-is-last-attempt    got [$got],
 case_ stdout-to-stderr-without-flag 0 1 ''   '^payload$'                            '' 'OUT_OK=payload
 ' "${C[@]}"
 # Per-attempt timeout: timeout(1) wraps every attempt; 124 and 137 are transient.
-case_ timeout-124-retried    0 1 '10'        'attempt 1/3 failed \(exit 124\): attempt timed out after 5s' 'permanent' \
-      RETRY_ATTEMPT_TIMEOUT=5 TIMEOUT_FAILS=1 "${C[@]}"
-grep -qx 'timeout --kill-after=30 5 flaky arg' "$TMP/log" && { pass=$((pass + 1)); echo "ok   timeout-argv                   [--kill-after=30 5]"; } \
+# "timed out" only when the attempt ran its full limit (the stub really sleeps it).
+case_ timeout-124-retried    0 1 '10'        'attempt 1/3 failed \(exit 124\): attempt timed out after 1s' 'permanent' \
+      RETRY_ATTEMPT_TIMEOUT=1 TIMEOUT_FAILS=1 "${C[@]}"
+grep -qx 'timeout --kill-after=30 1 flaky arg' "$TMP/log" && { pass=$((pass + 1)); echo "ok   timeout-argv                   [--kill-after=30 1]"; } \
   || { failn=$((failn + 1)); echo "FAIL timeout-argv"; cat "$TMP/log"; }
 case_ timeout-137-retried    0 1 '10'        'failed \(exit 137\): attempt timed out' 'permanent' \
-      RETRY_ATTEMPT_TIMEOUT=5 TIMEOUT_FAILS=1 TIMEOUT_RC=137 "${C[@]}"
+      RETRY_ATTEMPT_TIMEOUT=1 TIMEOUT_FAILS=1 TIMEOUT_RC=137 "${C[@]}"
+# A 124/137 well inside the limit is not a timeout: the command's own exit 124, or
+# an early KILL (stub timeout answering at once), keep their own last line.
+case_ own-124-not-a-timeout  0 2 '10'        'attempt 1/3 failed \(exit 124\): stub: failure 1$' 'timed out' \
+      RETRY_ATTEMPT_TIMEOUT=60 FAIL_N=1 FAIL_RC=124 "${C[@]}"
+case_ early-137-not-a-timeout 0 1 '10'       'attempt 1/3 failed \(exit 137\): stub: timed out$' 'attempt timed out' \
+      RETRY_ATTEMPT_TIMEOUT=60 TIMEOUT_FAILS=1 TIMEOUT_RC=137 TIMEOUT_SLEEP=0 "${C[@]}"
 # 0 = no limit, but still under timeout(1) (`timeout 0`): it leads the attempt's
 # process group, which the signal handler kills whole.
 case_ no-timeout-when-0      0 1 ''          'attempts=1'                           '' RETRY_ATTEMPT_TIMEOUT=0 "${C[@]}"
@@ -166,12 +178,14 @@ case_ unknown-option         2 0 ''          'usage:'                           
 # a background grandchild, told apart from every other process by the tag. The suite
 # runs once per timeout(1) implementation found: the default `timeout` on PATH
 # (uutils coreutils 0.10.0 on Ubuntu 26.04) and GNU coreutils' (as `gnutimeout` on
-# Ubuntu 26.04, through a PATH shim named timeout; or the default when it is GNU).
-# uutils --kill-after KILLs only its direct child, GNU the whole group: the
-# term-ignoring-grandchild case is the one that tells them apart.
+# Ubuntu 26.04, through a PATH shim named timeout; or the default when it is GNU),
+# and prints each one's `timeout --version`. Under BOTH, a TERM-ignoring
+# grandchild survives when the direct child exits on the TERM (no KILL is sent):
+# case 6 measures that hazard on the bare timeout(1) as its positive control, then
+# requires retry.sh's sweep to end the attempt anyway.
 REALPATH="$PATH"
 # shellcheck disable=SC2009 # pgrep -f would match the probing shell itself; whole-line ps match
-alive() { ps -eo args= | grep -cE "^(sleep (30|20)\.$1|timeout --kill-after=[0-9]+ [0-9]+ bash -c .*sleep 30\.$1.*)\$" || true; }
+alive() { ps -eo args= | grep -cE "^(sleep (30|20|4)\.$1|sh -c trap '' TERM; sleep (30|4)\.$1|timeout --kill-after=[0-9]+ [0-9]+ bash -c .*sleep 30\.$1.*)\$" || true; }
 # wait_for TAG: up to 5 s for the attempt's grandchild to be running.
 wait_for() { local _k; for _k in $(seq 50); do [ "$(alive "$1")" -ge 2 ] && return 0; /bin/sleep 0.1; done; return 1; }
 # bwait PID SECS: wait at most SECS for PID (a child of this shell); brc = its exit
@@ -187,7 +201,7 @@ bwait() {
   kill -KILL "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; brc=255
 }
 # reap TAG: KILL whatever a failed case left behind (tagged processes only).
-reap() { pkill -KILL -f "^(sleep (30|20)\.$1|timeout .*\.$1)" 2>/dev/null || true; }
+reap() { pkill -KILL -f "^(sleep (30|20|4)\.$1|sh -c trap '' TERM; sleep (30|4)\.$1|timeout .*\.$1)" 2>/dev/null || true; }
 real_check() { # real_check NAME CONDITION...
   local n="$1"; shift
   if "$@"; then pass=$((pass + 1)); echo "ok   $n"; else failn=$((failn + 1)); echo "FAIL $n"; sed 's/^/     | /' "$TMP/err"; fi
@@ -200,6 +214,15 @@ sed 's|^printf "%s" "\$t" >"\$0"$|sleep 3; printf "%s" "$t" >"$0"|' "$SCRIPT" >"
 chmod +x "$TMP/slow/retry.sh"
 # shellcheck disable=SC2016 # the wrapper's literal $t/$0
 grep -qx 'sleep 3; printf "%s" "$t" >"$0"' "$TMP/slow/retry.sh" || { echo "HARNESS: the slow-pid-file copy did not change the wrapper"; exit 1; }
+# A copy whose wrapper sleeps 3 s BEFORE it forks timeout(1): a TERM that reaches
+# the wrapper then finds no `t` yet; the wrapper must remember it and forward it
+# right after the fork.
+mkdir -p "$TMP/prefork"
+# shellcheck disable=SC2016 # the wrapper's literal "$@"
+sed 's|^"\$@" <&0 &$|sleep 3; "$@" <\&0 \&|' "$SCRIPT" >"$TMP/prefork/retry.sh"
+chmod +x "$TMP/prefork/retry.sh"
+# shellcheck disable=SC2016 # the wrapper's literal "$@"
+grep -qx 'sleep 3; "$@" <&0 &' "$TMP/prefork/retry.sh" || { echo "HARNESS: the pre-fork-delay copy did not change the wrapper"; exit 1; }
 
 impls=("")
 mkdir -p "$TMP/gnu"
@@ -209,7 +232,7 @@ fi
 real_suite() { # real_suite SHIMDIR ('' = the default timeout)
   local P="${1:+$1:}$REALPATH" impl tag rc el rpid
   impl="$(PATH="$P" timeout --version 2>/dev/null | head -1)"
-  echo "---- real timeout(1): $impl"
+  echo "---- real timeout(1): $impl ($(PATH="$P" command -v timeout))"
   tag="$$$RANDOM"
   # 1) RETRY_ATTEMPT_TIMEOUT=1: the attempt's whole group is killed (the grandchild
   #    `sleep 30` too, or tee would wait 30 s for its pipe), rc 1 in well under 5 s.
@@ -283,9 +306,57 @@ real_suite() { # real_suite SHIMDIR ('' = the default timeout)
     failn=$((failn + 1)); echo "FAIL sigterm-before-pidfile: HARNESS: the attempt never started"; kill -TERM "$rpid" 2>/dev/null || true; bwait "$rpid" 5
   fi
   reap "$tag"
+  # 6) The measured hazard, exactly: the direct child (bash -c) exits on the TERM,
+  #    a grandchild (sh -c with TERM ignored) survives, and timeout(1) returns
+  #    without any KILL, so a reader of the pipe waits for the grandchild.
+  #    Positive control on the BARE timeout(1): `| cat` is held >= 3 s by a 4 s
+  #    grandchild (else this case would not discriminate under this
+  #    implementation). Then the same shape under retry.sh: rc 1 within the limit,
+  #    nothing left.
+  tag="${tag}4"
+  t0=$(date +%s)
+  PATH="$P" timeout -k 2 1 bash -c "sh -c \"trap '' TERM; sleep 4.$tag\" & sleep 4.$tag" 2>/dev/null | cat || true
+  el=$(( $(date +%s) - t0 ))
+  real_check "bare-timeout-leaves-term-ignoring-grandchild held the pipe ${el}s (want >= 3: the hazard exists here)" test "$el" -ge 3
+  reap "$tag"
+  tag="${tag}5"
+  t0=$(date +%s)
+  env -u GITHUB_ACTIONS PATH="$P" RETRY_ATTEMPTS=1 RETRY_ATTEMPT_TIMEOUT=1 RETRY_KILL_GRACE=2 \
+    "$SCRIPT" -- bash -c "sh -c \"trap '' TERM; sleep 30.$tag\" & sleep 30.$tag" 2>"$TMP/err" &
+  rpid=$!; bwait "$rpid" 15; rc=$brc; el=$(( $(date +%s) - t0 ))
+  real_check "measured-shape-under-retry rc=$rc in ${el}s (want 1, < 6 s)" test "$rc" = 1 -a "$el" -lt 6
+  real_check "measured-shape-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
+  reap "$tag"
+  # 7) An early KILL (the command KILLs timeout(1) itself, 0 s into a 5 s limit):
+  #    reported with its own exit 137 and the command's REAL last line, not as a
+  #    timeout and not as bash's "Killed" job notice.
+  t0=$(date +%s)
+  # shellcheck disable=SC2016 # $PPID expands in the child bash (timeout's pid)
+  env -u GITHUB_ACTIONS PATH="$P" RETRY_ATTEMPTS=1 RETRY_ATTEMPT_TIMEOUT=5 \
+    "$SCRIPT" -- bash -c 'echo "real last error line" >&2; kill -KILL "$PPID"; sleep 1' 2>"$TMP/err" &
+  rpid=$!; bwait "$rpid" 10; rc=$brc; el=$(( $(date +%s) - t0 ))
+  real_check "early-kill rc=$rc in ${el}s (want 1, < 5 s)" test "$rc" = 1 -a "$el" -lt 5
+  real_check "early-kill-reports-real-last-line" grep -qx '  attempt 1/1: exit 137: real last error line' "$TMP/err"
+  real_check "early-kill-no-job-notice-no-timeout" test "$(grep -cE 'Killed|timed out' "$TMP/err" || true)" = 0
+  # 8) SIGTERM before the wrapper has forked timeout(1) (the pre-fork copy sleeps
+  #    3 s first): on_signal's 1 s poll finds no pid file and TERMs the wrapper,
+  #    whose trap runs with no `t`; the remembered TERM must reach the group right
+  #    after the fork. rc 143 well before the 600 s limit, nothing left.
+  tag="${tag}6"
+  env -u GITHUB_ACTIONS PATH="$P" RETRY_ATTEMPT_TIMEOUT=600 \
+    "$TMP/prefork/retry.sh" -- bash -c "sleep 30.$tag & sleep 20.$tag" 2>"$TMP/err" &
+  rpid=$!
+  /bin/sleep 1
+  t0=$(date +%s); kill -TERM "$rpid"; bwait "$rpid" 12; rc=$brc; el=$(( $(date +%s) - t0 ))
+  real_check "sigterm-before-fork rc=$rc in ${el}s (want 143, < 8 s)" test "$rc" = 143 -a "$el" -lt 8
+  /bin/sleep 0.5
+  real_check "sigterm-before-fork-no-orphan ($(alive "$tag") left)" test "$(alive "$tag")" = 0
+  reap "$tag"
 }
 for d in "${impls[@]}"; do real_suite "$d"; done
 echo "retry-test: timeout(1) implementations exercised: ${#impls[@]}"
+[ "${#impls[@]}" -ge 2 ] || grep -q 'GNU coreutils' <<<"$(timeout --version 2>/dev/null | head -1)" \
+  || echo "retry-test: NOTE: no GNU timeout on this box (gnutimeout absent): only $(timeout --version 2>/dev/null | head -1) was exercised"
 
 echo "retry-test: $pass passed, $failn failed"
 [ "$failn" -eq 0 ] && [ "$pass" -gt 0 ]

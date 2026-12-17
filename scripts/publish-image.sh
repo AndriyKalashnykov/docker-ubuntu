@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
 # Publish one built image under its tags, idempotently, and print the published digest:
 #   scripts/publish-image.sh <repo> <local-tag> <key-tag> [<tag>...]
-#   e.g. scripts/publish-image.sh ghcr.io/o/docker-ubuntu-base 26.04 sha-3788273 26.04 latest
+#   e.g. scripts/publish-image.sh ghcr.io/o/docker-ubuntu-base 26.04 sha-3788273
+# then, AFTER the digest it printed is signed, the floating tags:
+#   scripts/publish-image.sh --tags-only <repo> <key-tag> <tag>...
+#   e.g. scripts/publish-image.sh --tags-only ghcr.io/o/docker-ubuntu-base sha-3788273 26.04 latest
+#   <key-tag> must already be published (else exit 1, nothing tagged) and carry
+#   this commit's revision label; the floating tags then move to its digest
+#   (below) and that digest is printed. build-images.yml pushes, signs, and only
+#   then runs this, and checks the printed digest is the one it signed: a
+#   floating tag never names an unsigned digest, even when a later step fails.
+#   (One script, two calls, rather than signing inside this script: cosign stays
+#   in its own retried workflow step, and a failed sign stops the job before any
+#   floating tag moves.)
 # and, BEFORE the build, the re-run half for an image others build FROM (base):
 #   scripts/publish-image.sh --reuse-local <repo> <local-tag> <key-tag>
 #   When <key-tag> is published (digest D), pull <repo>@D (scripts/docker-pull-retry.sh)
@@ -52,7 +63,10 @@
 # .status` under scripts/retry.sh: `ahead` or `identical` -> move). Absent tag ->
 # move. No label (an image published before the label existed) -> move. `behind`
 # (a re-run of an older commit), `diverged`, or a commit GitHub does not know (HTTP
-# 404/422: force-pushed away, another repository) -> keep, with a ::warning. Not
+# 404/422: force-pushed away, another repository) -> keep, with a ::warning. That
+# 404/422 is read as "unknown" only after `gh api repos/<PUBLISH_REPO>/commits/
+# <PUBLISH_REVISION>` has answered this run's own commit: any failure of that read
+# (a bad token, a wrong PUBLISH_REPO, retries exhausted) fails the run instead. Not
 # "is this run's commit the head of the ref": that moved tags BACKWARDS for an old
 # commit's re-run of a ref whose head it still was, and left `latest` stale after a
 # green run when a docs-only commit (which publishes nothing) landed during the
@@ -69,8 +83,9 @@
 # D is printed, for signing and the SBOM check.
 #
 # WHICH ARMS RUN WHEN. A first publish of a commit runs: key absent -> label check ->
-# push -> per floating tag: read its current digest and label -> compare -> point
-# it (create -> read back). These arms run on every publish from main. Only a
+# push; then (--tags-only, after signing) key present -> remote label check -> per
+# floating tag: read its current digest and label -> commit known -> compare ->
+# point it (create -> read back). These arms run on every publish from main. Only a
 # RE-RUN (or a publish of a `v*` tag of a commit main already published) runs: key
 # present -> remote label check -> reuse; a floating tag that already points at D;
 # --reuse-local's pull. Only an older commit's re-run, a diverged history or a
@@ -99,16 +114,19 @@
 #   DOCKER_PUSH_*                  the push (scripts/docker-push-retry.sh)
 # Worst case per image with the defaults, every attempt timing out:
 #   one read R = 3 x (30 + 5) + 10 + 30 = 145 s;  push P = 3 x (300 + 30) + 40 = 1030 s
-#   per floating tag T = R (current) + R (its label) + R (compare) + R (create)
-#                        + 3 R (read-back) + 2 x 5 = 7 R + 10 = 1025 s
-#   first publish: R (key) + P + 2 T = 145 + 1030 + 2050 = 3225 s
-#   re-run:        R (key) + R (label) + 2 T = 2340 s
-# (the compare is a GitHub API read, under the same REGISTRY_READ_* knobs)
+#   per floating tag T = R (current) + R (its label) + R (this commit known to
+#                        GitHub) + R (compare) + R (create) + 3 R (read-back)
+#                        + 2 x 5 = 8 R + 10 = 1170 s
+#   push call (no floating tags):  R (key) + P = 1175 s; a re-run R + R (label) = 290 s
+#   --tags-only call, 2 tags:      R (key) + R (label) + 2 T = 2630 s
+# (the commit and compare reads are GitHub API reads, under the same
+# REGISTRY_READ_* knobs)
 # The workflow sets tighter read values; its step comments carry that arithmetic.
 # Messages on stderr; only the digest on stdout.
 # Exit: 0 published (or already published; --reuse-local: reused or nothing to
 # reuse); 1 failure (any registry answer other than "not found", retries exhausted,
-# a timeout: never read as "absent"; a revision label mismatch); 2 usage or a bad
+# a timeout: never read as "absent"; a revision label mismatch; an image config
+# with no config object; --tags-only with the key tag absent); 2 usage or a bad
 # tunable.
 set -euo pipefail
 
@@ -117,8 +135,13 @@ mode=publish
 if [ "${1:-}" = --reuse-local ]; then
   mode=reuse; shift
   [ "$#" -eq 3 ] || { echo "usage: $0 --reuse-local <repo> <local-tag> <key-tag>" >&2; exit 2; }
+elif [ "${1:-}" = --tags-only ]; then
+  mode=tags; shift
+  [ "$#" -ge 3 ] || { echo "usage: $0 --tags-only <repo> <key-tag> <tag>..." >&2; exit 2; }
+  # no local image is read in this mode: the key tag stands in for <local-tag>
+  set -- "$1" "$2" "$2" "${@:3}"
 fi
-[ "$#" -ge 3 ] || { echo "usage: $0 [--reuse-local] <repo> <local-tag> <key-tag> [<tag>...]" >&2; exit 2; }
+[ "$#" -ge 3 ] || { echo "usage: $0 [--reuse-local] <repo> <local-tag> <key-tag> [<tag>...] | --tags-only <repo> <key-tag> <tag>..." >&2; exit 2; }
 repo="$1" src_tag="$2" key="$3"
 shift 3
 tags=("$key" "$@")
@@ -196,7 +219,10 @@ remote_revision() {
     --permanent 'unauthorized|denied|forbidden|: not found$|manifest unknown' \
     -- docker buildx imagetools inspect --format '{{json .Image}}' "$repo@$1" || rc=$?
   [ "$rc" -eq 0 ] || { echo "ERROR: $me: cannot read the image config of $repo@$1 (see above)" >&2; [ "$rc" -eq 2 ] && return 2; return 1; }
-  jq -r --arg l "$LABEL" '.config.Labels[$l] // empty' "$tmp/image.json" 2>/dev/null || true
+  # An answer with no config object (garbled, truncated, or a multi-platform
+  # map) is an error, never "no label": that would move a floating tag.
+  jq -er --arg l "$LABEL" 'if (.config|type)=="object" then (.config.Labels[$l] // "") else error("no image config") end' "$tmp/image.json" \
+    || { echo "ERROR: $me: the registry's image config of $repo@$1 has no config object (not read as 'no label')" >&2; return 1; }
 }
 
 # check_reuse DIGEST: the published image must be this commit's build.
@@ -224,6 +250,18 @@ may_move() {
   if [ "$crev" = "$rev" ]; then echo "$me: $repo:$t is already this commit's build ($cur)" >&2; echo yes; return 0; fi
   if ! [[ $crev =~ ^[0-9a-f]{40}$ ]]; then
     warn "$repo:$t ($cur) carries $LABEL='$crev', not a commit: NOT moving $t"; echo no; return 0
+  fi
+  # This run's own commit must be known to GitHub: then, and only then, a compare
+  # 404/422 can mean "the tag's commit is unknown" (keep). Any failure here is an
+  # error (a token or API problem must not read as "unknown").
+  rr --name "$me: gh api commits/$rev" --stdout "$tmp/commit" \
+    --permanent 'HTTP 401|HTTP 404|HTTP 422|bad credentials|gh auth login|GH_TOKEN' \
+    -- gh api "repos/$ghrepo/commits/$rev" --jq .sha || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: $me: cannot confirm that GitHub knows this run's commit $rev in $ghrepo (scripts/retry.sh exit $rc, see above)" >&2; return 1
+  fi
+  if [ "$(tr -d '[:space:]' <"$tmp/commit")" != "$rev" ]; then
+    echo "ERROR: $me: GitHub answered '$(tr -d '[:space:]' <"$tmp/commit")' for commit $rev in $ghrepo" >&2; return 1
   fi
   rr --name "$me: gh api compare $crev...$rev" --stdout "$tmp/compare" \
     --permanent 'HTTP 401|bad credentials|gh auth login|GH_TOKEN' --expect 'HTTP 404|HTTP 422' \
@@ -282,7 +320,14 @@ if [ "$mode" = reuse ]; then
   printf '%s\n' "$digest"
   exit 0
 fi
-if [ -n "$digest" ]; then
+if [ "$mode" = tags ]; then
+  if [ -z "$digest" ]; then
+    echo "ERROR: $me: $repo:$key is not in the registry: --tags-only moves floating tags to a pushed (and signed) $key only; nothing tagged" >&2
+    exit 1
+  fi
+  check_reuse "$digest"
+  echo "$me: $repo:$key is at $digest: moving ${*:-<no floating tags>} to it" >&2
+elif [ -n "$digest" ]; then
   check_reuse "$digest"
   echo "$me: $repo:$key is already published at $digest (a re-run of this commit): NOT pushing this run's build; reusing that digest" >&2
 else

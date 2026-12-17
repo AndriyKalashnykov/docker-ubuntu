@@ -35,7 +35,11 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Budget: checkout (unbounded by its own timeout, ~10 s when green) + filter
+    # attempt 1 (2 min) + the retry wait (15 s) + attempt 2 (2 min) = 4 min 15 s
+    # plus checkout, so 6 min leaves ~1 min 45 s for checkout and job setup: a hung
+    # attempt 1 is cut at 2 min and attempt 2 still runs inside the job.
+    timeout-minutes: 6
     permissions:
       pull-requests: read
     outputs:
@@ -74,11 +78,16 @@ jobs:
       # duplicated-step fallback (ci-workflow contract (c)3): attempt 1 may fail
       # (continue-on-error), a warning step waits PATHS_FILTER_RETRY_WAIT and
       # annotates the retry, attempt 2 runs only then and has no continue-on-error,
-      # so both failing fails `changes`, which ci-pass reads as a failure.
+      # so both failing fails `changes`, which ci-pass reads as a failure. Each
+      # attempt is cut at 2 min (a filter run takes seconds): without that, a hung
+      # attempt 1 would run into the job timeout and attempt 2 would never start.
+      # The `if:` reads `!= 'success'`, not `== 'failure'`, so an attempt 1 that
+      # ended any other way (a step timeout included) still gets attempt 2.
       - name: Filter paths (attempt 1 of 2)
         # net: single-shot dorny/paths-filter (GitHub API / git fetch, no retry of its own); attempt 2 below runs only when this one fails
         id: filter
         continue-on-error: true
+        timeout-minutes: 2
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
           base: ${{ github.event_name == 'push' && 'main' || '' }}
@@ -132,7 +141,7 @@ jobs:
 
       - name: Paths filter attempt 1 failed, retrying
         # net: none (an annotation and a wait)
-        if: steps.filter.outcome == 'failure'
+        if: steps.filter.outcome != 'success'
         env:
           PATHS_FILTER_RETRY_WAIT: '15'
         run: |
@@ -141,7 +150,8 @@ jobs:
       - name: Filter paths (attempt 2 of 2)
         # net: single-shot dorny/paths-filter, attempt 2 of the duplicated step (runs only when attempt 1 failed; no continue-on-error, so a second failure fails this job)
         id: filter2
-        if: steps.filter.outcome == 'failure'
+        if: steps.filter.outcome != 'success'
+        timeout-minutes: 2
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         with:
           base: ${{ github.event_name == 'push' && 'main' || '' }}
@@ -155,8 +165,8 @@ jobs:
       (needs.changes.outputs.images == 'true' || needs.changes.outputs.docs == 'true')
     runs-on: ubuntu-latest
     # Budget = the sum of the step timeouts below, so no step is cut by the job
-    # before it reports its own diagnosis: 5 + 2 + 3 + 15 + 20 + 10 = 55.
-    timeout-minutes: 55
+    # before it reports its own diagnosis: 5 + 2 + 15 + 20 + 10 = 52.
+    timeout-minutes: 52
     env:
       # make lint's hadolint pull (scripts/docker-pull-retry.sh): the slowest
       # lint-image pull measured 12.9 s (renovate, CI job 153991977804); 120 s is
@@ -192,22 +202,12 @@ jobs:
             echo "::error::retry self-test: no '::warning title=retry-selftest::' line for the retried attempt: retries are invisible"
             exit 1
           fi
-      # scripts/retry.sh must not trust timeout(1) to clean up an attempt: uutils
-      # coreutils' timeout (Ubuntu 26.04's default) KILLs only its direct child on
-      # --kill-after, GNU's the whole group. This puts the runner's implementation(s)
-      # on record and runs the helper's fixtures, whose real-timeout cases (a
-      # TERM-ignoring grandchild, signals, the pid-file race) run once per
-      # implementation found (the default timeout, and GNU's as gnutimeout).
-      - name: timeout(1) on this runner + retry.sh real-timeout cases
-        # net: none (local processes only)
-        timeout-minutes: 3
-        run: |
-          timeout --version 2>&1 | sed -n 1p
-          if command -v gnutimeout >/dev/null 2>&1; then gnutimeout --version 2>&1 | sed -n 1p; else echo "no gnutimeout on this runner"; fi
-          scripts/retry-test.sh
       # Same pinned hadolint image as local `make lint` (HADOLINT_IMAGE in the
       # Makefile, from ghcr.io). Budget: pull 490 s (job env above) + the lint
-      # itself (measured locally: see the PR) < 15 min.
+      # itself (measured locally: see the PR) < 15 min. make lint runs
+      # scripts/retry-test.sh once, real-timeout cases included: it prints the
+      # runner's `timeout --version` (and GNU's, as gnutimeout) and runs those
+      # cases once per implementation found.
       - name: Lint Dockerfiles + script exec bits
         # net: internal-retry make lint pulls its one network input, the pinned hadolint image, through scripts/docker-pull-retry.sh; every lint runs --network none
         timeout-minutes: 15

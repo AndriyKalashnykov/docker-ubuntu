@@ -6,7 +6,7 @@
 # job's token, and a called job that asks for more than its caller grants is a
 # startup failure. So a PR run builds, smokes and scans with a token that cannot
 # push or sign (the GHCR probe step below checks that against GHCR itself).
-# Every publish step (login, push, cosign, SBOM check) gates on `inputs.publish`, never
+# Every publish step (login, push, cosign, SBOM check, floating-tag move) gates on `inputs.publish`, never
 # on the event name, so the caller's permission split and the publish gate are one
 # decision.
 #
@@ -57,8 +57,8 @@ jobs:
     #      22 min  longest measured green job (21m48s, 2026-12-16)
     #    + 14 min  4 apt-retry RUNs x 210 s of sleep (30 + 60 + 120)
     #    + 48 min  ONE wrapped step at its full budget: the largest is go's
-    #              `mise install` loop (go/Dockerfile: 3 x 930 + 60 = 2850 s); a
-    #              publish step is 2475 s (below)
+    #              `mise install` loop (go/Dockerfile: 3 x 930 + 60 = 2850 s); the
+    #              largest publish step (a floating-tag move) is 1730 s (below)
     #    + 31 min  the Trivy install step at its full budget (1825 s, below)
     #    + 11 min  the waits of the other wrapped steps (login, sign, SBOM reads,
     #              cosign install), which take seconds when green
@@ -94,7 +94,8 @@ jobs:
       # renovate: datasource=github-releases depName=sigstore/cosign
       COSIGN_VERSION: v3.1.5
       # Registry reads in scripts/publish-image.sh (manifest/config reads, tag
-      # copies, the GitHub compare of a floating tag's commit): a read takes ~1-2 s. One read, every attempt timing
+      # copies, and the GitHub reads of a floating-tag move: this run's commit, the
+      # compare of the tag's commit): a read takes ~1-2 s. One read, every attempt timing
       # out: 3 x (20 + 5 kill grace) + 5 + 15 = 95 s.
       REGISTRY_READ_ATTEMPT_TIMEOUT: '20'
       REGISTRY_READ_KILL_GRACE: '5'
@@ -484,44 +485,48 @@ jobs:
             --permanent 'unauthorized|denied|incorrect username or password' \
             -- bash -c 'printf "%s" "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin'
 
-      # scripts/publish-image.sh, per image: if sha-<7> (this commit's tag, uploaded
-      # once per commit) is already in GHCR, this is a re-run: nothing is pushed, and
-      # that published digest is reused, but only if its
-      # org.opencontainers.image.revision label is this GITHUB_SHA (a 7-character
-      # collision is refused); else the local image is pushed once as sha-<7>
-      # through scripts/docker-push-retry.sh (retried; the digest is the registry's
-      # own answer, never a local inspect; the local image must carry its OWN
-      # revision and title labels). Then, only on refs/heads/main, 26.04 and latest
-      # are pointed at that digest registry-side (no upload) and read back, but only
-      # FORWARD: when the commit each one points at now (its revision label) is an
-      # ancestor of, or equal to, GITHUB_SHA (GitHub's compare API through gh, the
-      # job token in GH_TOKEN). A re-run of an older commit, a diverged history or an
-      # unknown commit keeps them and warns; a commit that a docs-only push
-      # overtook still moves them. *_DIGEST is what the registry holds.
-      # Budget per image (read R = 95 s with the job env above, the compare
-      # included; push P = 3 x (300 + 30) + 40 = 1030 s; per floating tag
-      # T = R (current) + R (label) + R (compare) + R (create) + 3 R + 10 = 675 s):
-      # R (key) + P + 2 T = 95 + 1030 + 1350 = 2475 s < 45 min.
-      - name: Publish base (sha-<7>, then 26.04, then latest)
+      # scripts/publish-image.sh, per image, in two calls with the signature
+      # between them, so a floating tag never names an unsigned digest:
+      # 1. Publish (this step): if sha-<7> (this commit's tag, uploaded once per
+      #    commit) is already in GHCR, this is a re-run: nothing is pushed, and that
+      #    published digest is reused, but only if its
+      #    org.opencontainers.image.revision label is this GITHUB_SHA (a
+      #    7-character collision is refused); else the local image is pushed once as
+      #    sha-<7> through scripts/docker-push-retry.sh (retried; the digest is the
+      #    registry's own answer, never a local inspect; the local image must carry
+      #    its OWN revision and title labels). *_DIGEST is what the registry holds.
+      # 2. Sign that digest (cosign, below), and check its SBOM.
+      # 3. Move the floating tags (`--tags-only`, after the SBOM check): only on
+      #    refs/heads/main, 26.04 and latest are pointed at the sha-<7> digest
+      #    registry-side (no upload) and read back, but only FORWARD: when the
+      #    commit each one points at now (its revision label) is an ancestor of, or
+      #    equal to, GITHUB_SHA (GitHub's compare API through gh, the job token in
+      #    GH_TOKEN, asked only after GitHub has confirmed this run's own commit). A
+      #    re-run of an older commit, a diverged history or an unknown commit keeps
+      #    them and warns; a commit that a docs-only push overtook still moves
+      #    them. The step requires the digest it moved them to to equal the signed
+      #    *_DIGEST. A failed sign, SBOM check or move stops the job before (or
+      #    while) the floating tags move: they stay on the previous signed digest.
+      #    Why a separate call and not cosign inside publish-image.sh: signing stays
+      #    one retried step of its own, and step order alone guarantees the order.
+      # Budget of this step (read R = 95 s with the job env above; push P = 3 x
+      # (300 + 30) + 40 = 1030 s): R (key) + P = 1125 s < 20 min.
+      - name: Publish base (sha-<7>)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 45
-        env:
-          GH_TOKEN: ${{ github.token }}
+        timeout-minutes: 20
         run: |
           set -euo pipefail
-          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}")"
           echo "BASE_DIGEST=${d}" >> "$GITHUB_ENV"
 
-      - name: Publish java (sha-<7>, then 26.04, then latest)
+      - name: Publish java (sha-<7>)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 45
-        env:
-          GH_TOKEN: ${{ github.token }}
+        timeout-minutes: 20
         run: |
           set -euo pipefail
-          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}")"
           echo "JAVA_DIGEST=${d}" >> "$GITHUB_ENV"
 
       # Signs the published digest on every run, the re-run of an already published
@@ -548,11 +553,12 @@ jobs:
       # generator: 3965 for base). The SBOM's own `name` is BuildKit's scan source
       # ("sbom"), not the image, so it is not checked. Written to a file, never
       # piped into an early-exit reader: it is tens of MB.
-      # A digest that fails this check is ALREADY published (pushed and signed
-      # above), and a re-run cannot fix it: the re-run reuses that same sha-<7>
-      # digest (scripts/publish-image.sh). It needs a new commit (a new sha-<7>).
-      # Budget: 2 x (3 x (60 + 30 kill grace) + 10 + 30) = 620 s < 12 min (a green
-      # read takes ~3 s).
+      # A digest that fails this check is ALREADY published as sha-<7> (pushed and
+      # signed above), but 26.04/latest have not moved to it (that step comes
+      # after this one). A re-run cannot fix it: the re-run reuses that same
+      # sha-<7> digest (scripts/publish-image.sh). It needs a new commit (a new
+      # sha-<7>). Budget: 2 x (3 x (60 + 30 kill grace) + 10 + 30) = 620 s < 12 min
+      # (a green read takes ~3 s).
       - name: Check SBOMs in the published indexes (base, java)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
@@ -575,6 +581,33 @@ jobs:
             echo "SBOM ${img}: ${ref}, ${n} packages"
             rm -f "$f"
           done
+
+      # Step 3 above: the floating tags, only after the digest is signed and its
+      # SBOM checked. Budget per image (R = 95 s; per floating tag T = R (current)
+      # + R (label) + R (this commit known) + R (compare) + R (create) + 3 R
+      # (read-back) + 2 x 5 = 8 R + 10 = 770 s): R (key) + R (label) + 2 T =
+      # 1730 s < 30 min.
+      - name: Move base 26.04 + latest to the signed digest (forward only)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          [ "$d" = "${BASE_DIGEST:?}" ] || { echo "::error::base floating tags went to '${d}', not the signed ${BASE_DIGEST}"; exit 1; }
+
+      - name: Move java 26.04 + latest to the signed digest (forward only)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          [ "$d" = "${JAVA_DIGEST:?}" ] || { echo "::error::java floating tags went to '${d}', not the signed ${JAVA_DIGEST}"; exit 1; }
 
       # dotnet: built, smoke-tested, scanned, pushed, signed and SBOM'd exactly like
       # java, but only after the base/java publish, so a dotnet-only failure turns
@@ -648,18 +681,17 @@ jobs:
           scanners: secret
           exit-code: '1'
 
-      # Same publish, sign and gate as base/java (budgets as there: publish 2475 s
-      # < 45 min; sign 3 x (60 + 30) + 10 + 30 = 310 s < 6 min). GHCR login and
-      # cosign are already set up by the earlier steps.
-      - name: Publish dotnet (sha-<7>, then 26.04, then latest)
+      # Same publish -> sign -> SBOM -> floating tags as base/java (budgets as
+      # there: publish 1125 s < 20 min; sign 3 x (60 + 30) + 10 + 30 = 310 s
+      # < 6 min; floating tags 1730 s < 30 min). GHCR login and cosign are already
+      # set up by the earlier steps.
+      - name: Publish dotnet (sha-<7>)
         # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 45
-        env:
-          GH_TOKEN: ${{ github.token }}
+        timeout-minutes: 20
         run: |
           set -euo pipefail
-          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}")"
           echo "DOTNET_DIGEST=${d}" >> "$GITHUB_ENV"
 
       - name: Sign dotnet by digest (keyless)
@@ -694,6 +726,17 @@ jobs:
           [ "$n" -gt 100 ] || { echo "::error::SBOM of ${ref} lists only ${n} packages (want > 100)"; exit 1; }
           echo "SBOM dotnet: ${ref}, ${n} packages"
           rm -f "$f"
+
+      - name: Move dotnet 26.04 + latest to the signed digest (forward only)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          [ "$d" = "${DOTNET_DIGEST:?}" ] || { echo "::error::dotnet floating tags went to '${d}', not the signed ${DOTNET_DIGEST}"; exit 1; }
 
       # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java
       # (~5.8 GB) and dotnet (~6.1 GB) are done by now. Removes every java and dotnet

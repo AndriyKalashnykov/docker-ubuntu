@@ -23,7 +23,11 @@
 #         # net: single-shot <reason>         accepted single-shot, with the reason
 #       An unmarked step, a marker that is not the first line, a second marker, a
 #       malformed `# net:` line, or an internal-retry/single-shot without its text
-#       fails.
+#       fails. The run: script is read from a block scalar (run: |), a one-line
+#       plain or quoted scalar, or a plain scalar continued on deeper-indented
+#       lines (folded with spaces, as YAML does); `run :` (a space before the colon)
+#       is the same key. A QUOTED scalar continued over several lines is refused:
+#       its escapes and folding are not modelled, so it could hide a command.
 #   (b) a `retry-helper` step must call one of HELPERS (scripts/retry.sh,
 #       docker-push-retry.sh, docker-pull-retry.sh, install-tool.sh,
 #       publish-image.sh) at a command position of its run: script (HELPER
@@ -36,7 +40,8 @@
 #       trivy-action step that scans for vulnerabilities (a `scanners` list with
 #       vuln, or NO `scanners` input: the action's default is vuln,secret) sets
 #       TRIVY_SKIP_DB_UPDATE: 'true' and an earlier step of the job prefetches the
-#       DB (`--download-db-only`) through scripts/retry.sh.
+#       DB through scripts/retry.sh: a helper at a command position (HELPER
+#       POSITION) whose own command carries `--download-db-only`.
 #   (d) BACKSTOP over every `run:` script line (comments dropped, `\` continuations
 #       folded): a network command at a command position fails unless a helper runs
 #       it, i.e. a HELPER at a command position appears earlier in the same shell
@@ -57,25 +62,32 @@
 #   fails unless a helper runs it. EXEMPT BY NAME: the `docker pull` in
 #   `define run-image` (MK_PULL_EXEMPT_DEFINES): an interactive, local-only pull of
 #   an absent image whose failure the operator sees at once (single-shot).
-# Scripts: (g) every scripts/*.sh (--scripts DIR) except the HELPERS themselves
-#   (they wrap the tool by design: exempt by name) and the *-test.sh fixture
+# Scripts: (g) every scripts/*.sh (--scripts DIR) except the helpers that run the
+#   tool themselves by design (retry.sh, docker-push-retry.sh, docker-pull-retry.sh:
+#   SCRIPT_EXEMPT, by name; install-tool.sh and publish-image.sh call it only
+#   through those, so they are scanned) and the *-test.sh fixture
 #   harnesses (their stub bodies and quoted expectations hold the tool words; the
 #   only real network call in one, apt-retry-test.sh's image pull, goes through
 #   scripts/docker-pull-retry.sh and is local-only): the backstop list at a STRICT
 #   command position (segment start after assignments, if/then/!/sudo/command/
-#   exec/env/timeout/xargs/nice/time, or right after `$(`, a backtick, `(`, `{`),
+#   exec/env/timeout/xargs/nice/time, or right after `$(`, a backtick, `(`, `{`, or
+#   a case arm's `) `; never inside a quoted string, except a `$(...)` or backtick
+#   within double quotes),
 #   not merely after a non-word character, since scripts quote the tool words in
 #   messages and patterns. It prints scripts scanned N of M.
 # COMMAND POSITION (d, e): the tool word may follow anything that is not a word
 #   character, `.` or `-`, as in scripts/check-apt-retry.sh: so FOO=1 docker, sudo
 #   docker, if docker, then docker, ! docker, timeout 60 docker, command/exec/env/
-#   xargs docker, /usr/bin/docker, "docker", and a variable named after the tool
+#   xargs docker, /usr/bin/docker, "docker", 'docker', \docker, and a variable named after the tool
 #   ($DOCKER, ${DOCKER}, $(DOCKER), any case) are all seen; global options with or
 #   without a value may sit between the tool and its verb (docker --context x push).
 # HELPER POSITION (b, d, e, g): a helper counts only at a command position: the
 #   start of its command (after assignments and the prefixes above) or right after
-#   `$(`, a backtick or `(`. `H=scripts/retry.sh docker push x` (an assignment) and
-#   `docker push x scripts/retry.sh` (an argument) are bare.
+#   `$(`, a backtick or `(`, and only where that is shell code: unquoted, or
+#   inside a `$(...)`/backtick within double quotes (code_mask). So
+#   `H=scripts/retry.sh docker push x` (an assignment), `docker push x
+#   scripts/retry.sh` (an argument) and `echo "failed (scripts/retry.sh exit $?)"`
+#   (a string) are bare.
 #
 # NOT seen (stated, not solved): whether a `none`/`internal-retry`/`single-shot`
 # declaration is TRUE (the gate checks it exists, not what it claims; review does);
@@ -135,14 +147,21 @@ mk_path, sc_dir, wf_paths = sys.argv[1], sys.argv[2], sys.argv[3:]
 D, P = "dock" + "er", "pu" + "sh"
 NET = "#" + r"\s*net:"
 HELPERS = ["retry", "docker-push-retry", "docker-pull-retry", "install-tool", "publish-image"]
-HELPER_PATH = r"(?:\./)?scripts/(?:" + "|".join(map(re.escape, HELPERS)) + r")\.sh(?![A-Za-z0-9_.-])"
+# The helpers that run the network tool THEMSELVES, at a command position, by
+# design: exempt from the scripts scan (g). install-tool.sh and publish-image.sh run
+# every network call through retry.sh / the docker-*-retry.sh wrappers, so they are
+# scanned like any other script.
+SCRIPT_EXEMPT = {"retry", "docker-push-retry", "docker-pull-retry"}
+HELPER_PATH = r"(?P<hp>(?:\./)?scripts/(?:" + "|".join(map(re.escape, HELPERS)) + r")\.sh(?![A-Za-z0-9_.-]))"
 # Words that may precede a command word: assignments, keywords, wrappers.
 WRAP = (r"\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s\"';&|]*)|!|if|then|else|elif|do|while|until"
         r"|sudo(?:\s+-\S+)*|exec|nice|time|command(?!\s+-[vV])|env(?:\s+-\S+)*|timeout(?:\s+-\S+)*\s+\S+|xargs(?:\s+-\S+)*)\s+)*")
 # A helper at a command position: the start of its command, or right after $( ` (
+# -- and only where that is shell code (helper_at): never inside a quoted string.
 HELPER_POS = re.compile(r"(?:^|\$\(|`|\()" + WRAP + HELPER_PATH)
-# A command position inside a segment, for the STRICT script model (g).
-CMD_START = re.compile(r"\$\(|`|(?<![$\w])\(|\{\s")
+# A command position inside a segment, for the STRICT script model (g): after $(
+# ` ( {, or a case arm's `) ` -- again only where that is shell code.
+CMD_START = re.compile(r"\$\(|`|(?<![$\w])\(|\{\s|\)\s")
 MARK_ANY = re.compile(r"^\s*" + NET)
 MARK_OK = re.compile(r"^\s*" + NET + r"[ \t]*(none(?:[ \t]+\S.*)?|retry-helper|internal-retry[ \t]+\S.*|single-shot[ \t]+\S.*)[ \t]*$")
 TRIVY = re.compile(r"^\s*(-\s+)?uses:\s*['\"]?aquasecurity/trivy-" + "action@")
@@ -150,18 +169,19 @@ INSTALL_TRIVY = re.compile(r"(^|[^A-Za-z0-9_./-])(\./)?scripts/install-tool\.sh(
 
 # --- the command-position model ---------------------------------------------------
 def tool(t):
-    """The tool word t at a command position, or a variable named after it."""
-    return (r"(?<![A-Za-z0-9_.\-])(?:\$[({]?(?i:" + t + r")[)}]?|(?:[^\s;&|()'\"]*/)?" + t + r")['\"]?")
+    """The tool word t at a command position, or a variable named after it; a
+    leading backslash (alias bypass) or quote ("docker", 'docker') included."""
+    return (r"(?<![A-Za-z0-9_.\-])(?:\\|[\"'])?(?:\$[({]?(?i:" + t + r")[)}]?|(?:[^\s;&|()'\"]*/)?" + t + r")['\"]?")
 OPTS = r"(?:\s+--?[A-Za-z][^\s;&|]*(?:\s+[^-\s;&|][^\s;&|]*)?)*"
 END = r"(?![A-Za-z0-9_-])"
 NETCMDS = [
     (D + " push/pull/login", re.compile(tool(D) + OPTS + r"\s+(?:image\s+)?(?:" + P + "|pull|login)" + END)),
     (D + " buildx imagetools", re.compile(tool(D) + OPTS + r"\s+buildx" + OPTS + r"\s+imagetools" + END)),
-    ("cosign sign/verify", re.compile(tool("cos" + "ign") + OPTS + r"\s+(?:sign|verify)[a-z-]*" + END)),
+    ("cos" + "ign sign/verify", re.compile(tool("cos" + "ign") + OPTS + r"\s+(?:sign|verify)[a-z-]*" + END)),
     ("crane", re.compile(tool("cra" + "ne") + r"(?=\s|$)")),
     ("oras", re.compile(tool("or" + "as") + r"(?=\s|$)")),
     ("skopeo", re.compile(tool("sko" + "peo") + r"(?=\s|$)")),
-    ("helm push/pull", re.compile(tool("he" + "lm") + OPTS + r"\s+(?:" + P + "|pull)" + END)),
+    ("he" + "lm push/pull", re.compile(tool("he" + "lm") + OPTS + r"\s+(?:" + P + "|pull)" + END)),
     ("wget", re.compile(tool("wg" + "et") + r"(?=\s|$)")),
 ]
 CURL = re.compile(tool("cu" + "rl") + r"(?=\s|$)")
@@ -217,10 +237,80 @@ def segments(text, seps=False):
     pairs = [(sp, s) for sp, s in zip(sepl, out) if s.strip()]
     return pairs if seps else [s for _, s in pairs]
 
+def code_mask(seg):
+    """[bool] per character of SEG: True where it is shell code, i.e. unquoted, or
+    inside a $(...) or `...` (also one nested in double quotes); False inside
+    single quotes and in the literal part of double quotes. The same quote states
+    as segments(), plus the command substitutions a double-quoted string can hold."""
+    st, mask, i = [["top", 0]], [], 0
+    while i < len(seg):
+        k, c = st[-1][0], seg[i]
+        if k == "sq":
+            mask.append(False)
+            if c == "'":
+                st.pop()
+            i += 1
+            continue
+        if k == "dq":
+            if c == "\\" and i + 1 < len(seg):
+                mask += [False, False]; i += 2; continue
+            if c == '"':
+                st.pop(); mask.append(False)
+            elif seg.startswith("$(", i):
+                st.append(["cs", 0]); mask += [True, True]; i += 2; continue
+            elif c == "`":
+                st.append(["bt", 0]); mask.append(True)
+            else:
+                mask.append(False)
+            i += 1
+            continue
+        # code: top level, $(...) or `...`
+        if c == "\\" and i + 1 < len(seg):
+            mask += [True, True]; i += 2; continue
+        if c == "'":
+            st.append(["sq", 0]); mask.append(False)
+        elif c == '"':
+            st.append(["dq", 0]); mask.append(False)
+        elif seg.startswith("$(", i):
+            st.append(["cs", 0]); mask += [True, True]; i += 2; continue
+        elif c == "`":
+            if k == "bt":
+                st.pop()
+            else:
+                st.append(["bt", 0])
+            mask.append(True)
+        else:
+            if k == "cs" and c == "(":
+                st[-1][1] += 1
+            elif k == "cs" and c == ")":
+                if st[-1][1] == 0:
+                    st.pop()
+                else:
+                    st[-1][1] -= 1
+            mask.append(True)
+        i += 1
+    return mask
+
+def helper_at(seg):
+    """The first helper at a command position of SEG that is shell code, or None:
+    `echo "... (scripts/retry.sh exit $?)"` names a helper inside a string, which
+    runs nothing."""
+    mask = code_mask(seg)
+    for m in HELPER_POS.finditer(seg):
+        if mask[m.start("hp")]:
+            return m
+    return None
+
+def cmd_starts(seg):
+    """Command positions of SEG for the STRICT model (g): its start, and each
+    CMD_START match that is shell code."""
+    mask = code_mask(seg)
+    return [0] + [m.end() for m in CMD_START.finditer(seg) if mask[m.start()]]
+
 def piped_helpers(text):
     """Commands of TEXT that start with a helper and are fed by a pipe."""
     return [s.strip() for sp, s in segments(fold(text), seps=True)
-            if sp in ("|", "|&") and (lambda m: m and m.start() == 0)(HELPER_POS.search(s))]
+            if sp in ("|", "|&") and (lambda m: m and m.start() == 0)(helper_at(s))]
 
 def fold(text):
     return re.sub(r"\\[ \t]*\n", " ", text)
@@ -237,9 +327,9 @@ def bare_net(text, pats, strict=False):
         rest = seg[LEAD.match(seg).end():]
         if is_message(rest):
             continue
-        h = HELPER_POS.search(seg)
+        h = helper_at(seg)
         if strict:
-            starts = [0] + [m.end() for m in CMD_START.finditer(seg)]
+            starts = cmd_starts(seg)
             hits = []
             for p0 in starts:
                 p = re.compile(WRAP).match(seg, p0).end()
@@ -330,28 +420,37 @@ def step_keys(body):
     return keys
 
 def run_script(body):
-    """The `run:` script of a step body (block or inline), or None."""
+    """(script, problem) of a step body's `run:` key (block, plain or quoted
+    scalar; `run :` too): script None when there is no run: key. A plain scalar
+    continued on deeper-indented lines is folded as YAML does (lines joined by a
+    space); a QUOTED scalar continued over several lines is refused (problem set):
+    its escapes and folding are not modelled here, so it could hide a command."""
     key_ind = key_indent(body[0])
     for k, l in enumerate(body):
-        m = re.match(r"^(\s*)(-\s+)?run:\s*(.*)$", l)
+        m = re.match(r"^(\s*)(-\s+)?run\s*:(?:\s+(.*))?$", l)
         if not m:
             continue
         ind = len(m.group(1)) + (len(m.group(2)) if m.group(2) else 0)
         if ind != key_ind:
             continue
-        val = m.group(3)
+        val = m.group(3) or ""
+        more = []
+        for l2 in body[k + 1:]:
+            if l2.strip() and indent(l2) <= ind:
+                break
+            more.append(l2)
         if re.match(r"^[|>][-+0-9]*\s*(#.*)?$", val):
-            block = []
-            for l2 in body[k + 1:]:
-                if l2.strip() and indent(l2) <= ind:
-                    break
-                block.append(l2)
-            return "\n".join(block)
+            return "\n".join(more), None
         v = val.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
-            v = v[1:-1]
-        return v
-    return None
+        cont = [x.strip() for x in more if x.strip()]
+        if v[:1] in ("'", '"'):
+            if cont or len(v) < 2 or v[-1] != v[0]:
+                return v, "a quoted run: scalar continued over several lines, which this gate does not read: use a block scalar (run: |)"
+            return v[1:-1], None
+        if re.match(r"^#", v):
+            v = ""
+        return " ".join([v] + cont).strip(), None
+    return None, None
 
 for path in wf_paths:
     with open(path, encoding="utf-8") as fh:
@@ -390,15 +489,17 @@ for path in wf_paths:
                     classes[cls] = classes.get(cls, 0) + 1
                     if cls == "retry-helper":
                         n_helper += 1
-                        rs = run_script(body)
-                        if rs is not None and any(HELPER_POS.search(sg) for sg in segments(fold(rs))):
+                        rs, _ = run_script(body)
+                        if rs is not None and any(helper_at(sg) for sg in segments(fold(rs))):
                             n_helper_ok += 1
                         else:
                             bad.append(f"{where}: marked retry-helper but calls none of scripts/{{{','.join(HELPERS)}}}.sh")
-            script = run_script(body)
+            script, problem = run_script(body)
+            if problem:
+                bad.append(f"{where}: {problem}")
             if script is not None:
                 n_runs += 1
-                n_net_ok += sum(1 for s in segments(fold(script)) if HELPER_POS.search(s))
+                n_net_ok += sum(1 for s in segments(fold(script)) if helper_at(s))
                 for cmd in piped_helpers(script):
                     bad.append(f"{where}: a pipe feeds a helper (attempt 1 consumes stdin; a retry reads EOF): {cmd[:120]}")
                 for label, cmd in bare_net(script, WF_PATS):
@@ -423,7 +524,10 @@ for path in wf_paths:
                     n_trivy_ok += 1
             if any(INSTALL_TRIVY.search(l) for l in code):
                 installed = True
-            if script is not None and any(HELPER_POS.search(sg) for sg in segments(fold(script))) and "--download-db-only" in text:
+            # The prefetch: a helper (shell code, not a string) whose own command
+            # carries --download-db-only.
+            if script is not None and any((lambda h: h and "--download-db-only" in sg[h.end():])(helper_at(sg))
+                                          for sg in segments(fold(script))):
                 prefetched = True
     for n, l in enumerate(lines, 1):
         if STEPS_ANY.match(l) and n not in parsed_keys:
@@ -464,12 +568,12 @@ for start, l, define in logical:
         bad.append(f"{mk_path}:{start}: '{D} push/pull' at a command position; run it through scripts/docker-push-retry.sh or docker-pull-retry.sh: {cmd[:120]}")
     for cmd in piped_helpers(body):
         bad.append(f"{mk_path}:{start}: a pipe feeds a helper (attempt 1 consumes stdin; a retry reads EOF): {cmd[:120]}")
-    if any(HELPER_POS.search(sg) for sg in segments(fold(body))):
+    if any(helper_at(sg) for sg in segments(fold(body))):
         n_mk_ok += 1
 
 # Scripts (g): every scripts/*.sh but the helpers and the *-test.sh harnesses.
 all_sc = sorted(f for f in os.listdir(sc_dir) if f.endswith(".sh"))
-scanned = [f for f in all_sc if not f.endswith("-test.sh") and f[:-3] not in HELPERS]
+scanned = [f for f in all_sc if not f.endswith("-test.sh") and f[:-3] not in SCRIPT_EXEMPT]
 n_sc_bare = 0
 for f in scanned:
     with open(os.path.join(sc_dir, f), encoding="utf-8") as fh:
@@ -494,7 +598,7 @@ summary = (f"steps marked {n_marked} of {n_steps} in {len(wf_paths)} file(s) "
            f"trivy-action steps with skip-setup-trivy + install {n_trivy_ok} of {n_trivy}; "
            f"backstop: {n_runs} run: scripts, {n_net_ok} helper command(s), {n_net_bare} bare network command(s); "
            f"Makefile recipe lines calling a helper {n_mk_ok}, bare push/pull {n_mk_net}, exempt run-image pull {n_mk_exempt} (in {n_recipe} recipe lines); "
-           f"scripts scanned {len(scanned)} of {len(all_sc)} (helpers and *-test.sh exempt), bare {n_sc_bare}")
+           f"scripts scanned {len(scanned)} of {len(all_sc)} ({', '.join(sorted(x + '.sh' for x in SCRIPT_EXEMPT))} and *-test.sh exempt), bare {n_sc_bare}")
 if bad:
     for b in bad:
         print("  " + b)

@@ -418,7 +418,7 @@ fail \"$CU not found\"
 command -v $CU >/dev/null
 grep -q '$DK pull --' f
 $CU --retry \"\$N\" -fsSL https://x/y"
-expect sc-words-not-commands 0 'scripts scanned 1 of 1 (helpers and *-test.sh exempt), bare 0' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-words"
+expect sc-words-not-commands 0 'scripts scanned 1 of 1 (docker-pull-retry.sh, docker-push-retry.sh, retry.sh and *-test.sh exempt), bare 0' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-words"
 sc curl0 a.sh "$CU --retry 0 -fsSL https://x/y"
 expect sc-curl-retry-0 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-curl0"
 sc pipe a.sh "printf x | scripts/retry.sh -- cat"
@@ -431,6 +431,75 @@ expect sc-starved 1 '0 scripts to scan' --workflows "$TMP/good" --makefile "$GOO
 cp -r "$ROOT/scripts" "$TMP/sc-real"
 printf '%s\n' "$DK pull mirror.gcr.io/x:1" >>"$TMP/sc-real/smoke-image.sh"
 expect sc-real-injected-pull 1 "smoke-image.sh: '$DK push/pull/login' at a command position" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-real"
+
+# --- round 4 S1: a helper named inside a quoted string runs nothing ---------------
+TV="tri""vy"
+net1 helper-in-string retry-helper "$TV image --download-db-only || echo \"::error::download failed (scripts/retry.sh exit \$?)\""
+expect helper-in-dq-string-is-not-a-call 1 'marked retry-helper but calls none' --workflows "$TMP/helper-in-string" --makefile "$GOODMK"
+wf prefetch-in-string "$(head_)
+      - name: Install trivy
+        $NM retry-helper
+        run: |
+          scripts/install-tool.sh trivy v0.77.0
+          $TV image --download-db-only || echo \"::error::download failed (scripts/retry.sh exit \$?)\"
+$TRIVY_VULN"
+expect prefetch-helper-in-string-is-not-a-prefetch 1 'no earlier DB prefetch' --workflows "$TMP/prefetch-in-string" --makefile "$GOODMK"
+net1 helper-sq-string retry-helper "echo '(scripts/retry.sh)'"
+expect helper-in-sq-string-is-not-a-call 1 'marked retry-helper but calls none' --workflows "$TMP/helper-sq-string" --makefile "$GOODMK"
+net1 push-after-string none "FOO=\"(scripts/retry.sh\" $DK $PS x"
+expect backstop-push-after-helper-string 1 "$BS" --workflows "$TMP/push-after-string" --makefile "$GOODMK"
+net1 helper-subst-in-dq retry-helper "echo \"digest: \$(scripts/retry.sh -- $DK $PS img:t)\""
+expect helper-in-substitution-in-dq-counts 0 '0 bare network command(s)' --workflows "$TMP/helper-subst-in-dq" --makefile "$GOODMK"
+# The scripts scan: install-tool.sh and publish-image.sh are scanned now.
+sc pubscan publish-image.sh "$DK $PS x"
+expect sc-publish-image-scanned 1 "publish-image.sh: '$DK push/pull/login' at a command position" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-pubscan"
+sc itscan install-tool.sh "echo \"ERROR: download failed (scripts/retry.sh exit \$rc)\" >&2
+die \"cannot ($DK $PS y)\""
+expect sc-install-tool-scanned-message-ok 0 'scripts scanned 1 of 1' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-itscan"
+
+# --- round 4 S2: run : (space before the colon) and multi-line scalars ----------
+wf run-space "$(head_)
+      - name: s
+        $NM none
+        run : $DK $PS x"
+expect run-space-before-colon-scanned 1 "$BS" --workflows "$TMP/run-space" --makefile "$GOODMK"
+wf run-plain-ml "$(head_)
+      - name: s
+        $NM none
+        run: true &&
+          $DK $PS x"
+expect run-plain-multiline-scanned 1 "$BS" --workflows "$TMP/run-plain-ml" --makefile "$GOODMK"
+wf run-dq-ml "$(head_)
+      - name: s
+        $NM none
+        run: \"true &&
+          $DK $PS x\""
+expect run-quoted-multiline-refused 1 'a quoted run: scalar continued over several lines' --workflows "$TMP/run-dq-ml" --makefile "$GOODMK"
+wf run-sq-ml "$(head_)
+      - name: s
+        $NM none
+        run: 'true &&
+          $DK $PS x'"
+expect run-sq-multiline-refused 1 'a quoted run: scalar continued over several lines' --workflows "$TMP/run-sq-ml" --makefile "$GOODMK"
+wf run-plain-ml-ok "$(head_)
+      - name: s
+        $NM retry-helper
+        run: scripts/retry.sh --
+          $DK $PS x"
+expect run-plain-multiline-helper-ok 0 '0 bare network command(s)' --workflows "$TMP/run-plain-ml-ok" --makefile "$GOODMK"
+
+# --- round 4 S3: strict scripts scan: case arms, quoted and backslashed tool words
+i=0
+while IFS='|' read -r label cmd; do
+  i=$((i + 1))
+  sc "strict$i" a.sh "$cmd"
+  expect "sc-strict-$label" 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-strict$i"
+done <<STRICT
+case-arm|case \$x in p) $DK $PS y ;; esac
+dq-tool|"$DK" $PS y
+sq-tool|'$DK' $PS y
+backslash-tool|\\$DK $PS y
+STRICT
 
 # --- S9: relative arguments are the CALLER's paths ---------------------------------
 mkdir -p "$TMP/rel/wf"; cp "$TMP/good/ci.yml" "$TMP/rel/wf/ci.yml"; cp "$GOODMK" "$TMP/rel/g.mk"; cp -r "$TMP/sc-helper" "$TMP/rel/sc"

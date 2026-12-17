@@ -64,10 +64,16 @@
 # (then `timeout 0`: no limit). timeout makes itself a process-group leader
 # (measured on GNU coreutils and on uutils coreutils 0.10.0, Ubuntu 26.04's default
 # `timeout`, a duration of 0 included), so the attempt, its children and
-# grandchildren are one group. The two implementations differ on --kill-after:
-# GNU KILLs the whole group, uutils 0.10.0 only its direct child (measured: a
-# TERM-ignoring grandchild kept tee's pipe open and the attempt hung past its
-# timeout under uutils, not under GNU). So timeout(1) is not trusted to clean up:
+# grandchildren are one group. Neither implementation reliably cleans that group
+# up: on expiry both TERM the group, and when the direct child exits on that TERM
+# they return without sending any KILL, so a grandchild that ignores TERM
+# survives, keeps tee's pipe open, and the attempt hangs past its timeout. Measured
+# on this repo's dev box with uutils coreutils 0.10.0 AND GNU coreutils 9.7:
+# `timeout -k 2 1 bash -c 'sh -c "trap \"\" TERM; sleep 15" & sleep 15' | cat` held
+# the pipe 15 s under both (scripts/retry-test.sh repeats that shape under every
+# implementation it finds). When --kill-after does fire (the direct child ignores
+# TERM too), GNU KILLs the whole group and uutils 0.10.0 only its direct child.
+# So timeout(1) is not trusted to clean up, whichever implementation runs:
 # a small bash wrapper starts it in the background, writes its pid (= the group id)
 # to a pid file, waits for it, and then KILLs whatever is left of that group,
 # whichever implementation ran. Nothing the command started survives its attempt
@@ -77,7 +83,14 @@
 # group (or to the sleep between attempts), this script waits for the wrapper,
 # whose sweep KILLs what is left, then exits 130 (INT) or 143 (TERM). A signal that
 # lands before the wrapper has written the pid file: the handler polls it for 1 s,
-# then TERMs the wrapper itself, which forwards TERM to the group once it knows it.
+# then TERMs the wrapper itself, which forwards TERM to the group once it knows it:
+# a TERM that reaches the wrapper before it has forked timeout(1), or before it
+# has recorded its pid, is remembered and forwarded right after the fork.
+#
+# A failed attempt is reported as "attempt timed out after Ns" only when it exited
+# 124 or 137 AND ran for at least RETRY_ATTEMPT_TIMEOUT seconds (bash SECONDS); a
+# command that exits 124 itself, or is KILLed early, is reported with its own exit
+# status and last line.
 #
 # STDIN. The command reads this script's stdin (a background job would otherwise get
 # /dev/null), and attempt 1 consumes it: a retried attempt reads EOF. A command
@@ -185,16 +198,20 @@ trap 'on_signal TERM 143' TERM
 # id) to the pid file for on_signal, waits for it, then KILLs what is left of that
 # group (uutils timeout leaves grandchildren behind), so tee sees EOF and the log is
 # complete when read. A TERM to the wrapper (on_signal's fallback) is forwarded to
-# the group. Exits with timeout's status.
+# the group; a TERM that arrives before `t` is set is remembered (sig) and
+# forwarded right after the fork. `wait` runs with stderr discarded: bash's own
+# "Killed" job notice would otherwise become the last line of the attempt's log,
+# hiding the command's real last error. Exits with timeout's status.
 # shellcheck disable=SC2016 # the wrapper's $t/$0/$@ expand in the child bash
-WRAPPER='t=""
-trap '"'"'if [ -n "$t" ]; then kill -TERM -- "-$t" 2>/dev/null || kill -TERM "$t" 2>/dev/null; fi'"'"' TERM
+WRAPPER='t="" sig=""
+trap '"'"'sig=1; if [ -n "$t" ]; then kill -TERM -- "-$t" 2>/dev/null || kill -TERM "$t" 2>/dev/null; fi'"'"' TERM
 "$@" <&0 &
 t=$!
 printf "%s" "$t" >"$0"
+if [ -n "$sig" ]; then kill -TERM -- "-$t" 2>/dev/null || kill -TERM "$t" 2>/dev/null; fi
 rc=0
 while :; do
-  if wait "$t"; then rc=0; else rc=$?; fi
+  if wait "$t" 2>/dev/null; then rc=0; else rc=$?; fi
   kill -0 "$t" 2>/dev/null || break
 done
 kill -KILL -- "-$t" 2>/dev/null
@@ -210,6 +227,7 @@ while :; do
   i=$((i + 1))
   echo "$name: attempt $i/$attempts" >&2
   export RETRY_ATTEMPT="$i"
+  t_start=$SECONDS
   : >"$pidf"
   # Never `3>/dev/stderr`: when stderr is a file, that reopens it truncated.
   if [ -n "$out_file" ]; then attempt "$@" 3>"$out_file" <&4 &
@@ -224,7 +242,8 @@ while :; do
     exit 0
   fi
   last="$(awk 'NF { l = $0 } END { print l }' "$log")"
-  if [ "$tmo" -gt 0 ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; }; then
+  # 124/137 is a timeout only when the attempt really ran its full limit.
+  if [ "$tmo" -gt 0 ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ $((SECONDS - t_start)) -ge "$tmo" ]; then
     last="attempt timed out after ${tmo}s${last:+ (last output: $last)}"
   fi
   if [ -n "$expect" ] && ! { [ -n "$permanent" ] && grep -qiE -- "$permanent" "$log"; } \

@@ -428,9 +428,16 @@ printf '%s\n' "true" >"$TMP/sc-exempt/a.sh"
 expect sc-helpers-and-tests-exempt 0 'scripts scanned 1 of 3' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-exempt"
 rm "$TMP/sc-exempt/a.sh"
 expect sc-starved 1 '0 scripts to scan' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-exempt"
+# The denominator is non-comment LINES: emptied scripts fail closed, not "1 of 1".
+expect sc-line-count-printed 0 'bare 0, in 2 non-comment line(s)' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-helper"
+mkdir -p "$TMP/sc-empty"; : >"$TMP/sc-empty/a.sh"; printf '#!/bin/sh\n# only a comment\n\n' >"$TMP/sc-empty/b.sh"
+expect sc-emptied-scripts-fail-closed 1 '0 non-comment lines in the 2 script(s) to scan' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-empty"
 cp -r "$ROOT/scripts" "$TMP/sc-real"
 printf '%s\n' "$DK pull mirror.gcr.io/x:1" >>"$TMP/sc-real/smoke-image.sh"
 expect sc-real-injected-pull 1 "smoke-image.sh: '$DK push/pull/login' at a command position" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-real"
+cp -r "$ROOT/scripts" "$TMP/sc-real-empty"
+for f in "$TMP/sc-real-empty"/*.sh; do : >"$f"; done
+expect sc-real-emptied-fail-closed 1 '0 non-comment lines in the 12 script(s)' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-real-empty"
 
 # --- round 4 S1: a helper named inside a quoted string runs nothing ---------------
 TV="tri""vy"
@@ -563,7 +570,9 @@ expect sc-heredoc-apostrophe-then-push 1 "$SCBAD" --workflows "$TMP/good" --make
 sc q5data a.sh "cat <<'EOF'
 $DK $PS img:t
 EOF"
-expect sc-heredoc-data-body-not-scanned 0 'bare 0' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q5data"
+# Round 6 H1: a data body is scanned too, line by line (round 5 dropped it, which
+# hid every body fed to a program out of the gate's sight).
+expect sc-heredoc-data-body-scanned 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-q5data"
 sc q5shell a.sh "bash -s <<'EOS'
 $DK $PS img:t
 EOS"
@@ -575,6 +584,102 @@ expect sc-heredoc-unterminated-scanned 1 "$SCBAD" --workflows "$TMP/good" --make
 mkdir -p "$TMP/sc-self"; cp "$ROOT/scripts/check-net-retry.sh" "$TMP/sc-self/"
 printf '%s\n' "$DK pull x" >>"$TMP/sc-self/check-net-retry.sh"
 expect sc-after-own-heredoc-scanned 1 "check-net-retry.sh: '$DK push/pull/login' at a command position" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-self"
+
+# --- round 6 H1: heredoc bodies are scanned line by line; each probe hid a push --
+# h6 LABEL BODY: the same lines as a script (strict scan) and as a workflow run:.
+h6() {
+  i=$((i + 1))
+  sc "h6-$i" a.sh "$2"
+  expect "sc-h6-$1" 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-h6-$i"
+  net1 "h6-$i" none "$2"
+  expect "wf-h6-$1" 1 "$BS" --workflows "$TMP/h6-$i" --makefile "$GOODMK"
+}
+i=0
+h6 quoted-body-ends-in-backslash "cat <<'EOF'
+it's data \\
+EOF
+$DK $PS img:t"
+h6 dashed-delimiter "cat <<END-OF-FILE
+it's data
+END-OF-FILE
+$DK $PS img:t"
+h6 shift-in-arith-then-fi "if true; then
+x=\$((1<<fi))
+$DK $PS img:t
+fi"
+h6 spaced-shift-in-arith-then-done "for n in 1; do
+y=\$(( 1 << done ))
+$DK $PS img:t
+done"
+h6 arith-command-shift "if true; then
+((z = 1<<fi))
+$DK $PS img:t
+fi"
+h6 pipe-to-sh-after-terminator "cat <<EOF |
+$DK $PS img:t
+EOF
+sh"
+h6 brace-group-to-bash "{ cat <<EOF
+$DK $PS img:t
+EOF
+} | bash"
+h6 dot-dev-stdin ". /dev/stdin <<EOF
+$DK $PS img:t
+EOF"
+h6 source-dev-stdin "source /dev/stdin <<EOF
+$DK $PS img:t
+EOF"
+h6 dollar-shell "\"\$SHELL\" -s <<EOF
+$DK $PS img:t
+EOF"
+h6 subst-then-eval "x=\$(cat <<EOF
+$DK $PS img:t
+EOF
+)
+eval \"\$x\""
+h6 file-then-bash "cat > s <<'EOF'
+$DK $PS img:t
+EOF
+bash s"
+# bash joins `data \` with the next line in an UNQUOTED body, so the first EOF is
+# body text; read as the terminator, the apostrophe after it would swallow the push.
+h6 unquoted-continued-body-then-push "cat <<EOF
+data \\
+EOF
+it's
+EOF
+$DK $PS img:t"
+# A shift read as a heredoc ends its "body" at the fi inside the string, and the
+# closing quote then opens one that swallows the push.
+h6 shift-then-multiline-string "x=\$((1<<fi))
+echo \"
+fi
+\"; $DK $PS img:t"
+# Green controls: a data body with quotes, and a shift, leave the code after them
+# in sync.
+sc h6ok a.sh "cat <<'EOF' >f
+it's data; the push runs \"later\"
+EOF
+x=\$((1<<2))
+scripts/$DK-$PS-retry.sh img:t"
+expect sc-h6-data-body-quotes-ok 0 'bare 0' --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-h6ok"
+net1 h6pipe retry-helper "cat <<'EOF' >f
+it's data
+EOF
+printf x | scripts/retry.sh -- cat"
+expect wf-h6-data-body-then-pipe 1 'a pipe feeds a helper' --workflows "$TMP/h6pipe" --makefile "$GOODMK"
+
+# --- round 6 L3/L4: a ) after an escaped backslash closes; nested quotes in values
+net1 l3 none "T=\$(scripts/retry.sh -- echo \\\\) $DK $PS img:t"
+expect wf-escaped-backslash-closes-subst 1 "$BS" --workflows "$TMP/l3" --makefile "$GOODMK"
+sc l3 a.sh "T=\$(scripts/retry.sh -- echo \\\\) $DK $PS img:t"
+expect sc-escaped-backslash-closes-subst 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-l3"
+net1 l3ok retry-helper "T=\$(scripts/retry.sh -- echo \\) $DK $PS img:t)"
+expect wf-escaped-paren-does-not-close 0 '0 bare network command(s)' --workflows "$TMP/l3ok" --makefile "$GOODMK"
+sc l4 a.sh "T=\"\$(scripts/retry.sh -- echo \")\")\" $DK $PS img:t"
+expect sc-nested-quote-in-assignment 1 "$SCBAD" --workflows "$TMP/good" --makefile "$GOODMK" --scripts "$TMP/sc-l4"
+net1 l4 none "T=\"\$(scripts/retry.sh -- echo \")\")\" $DK $PS img:t"
+expect wf-nested-quote-in-assignment 1 "$BS" --workflows "$TMP/l4" --makefile "$GOODMK"
 
 # --- round 5 Q7: nohup and stdbuf are command prefixes in the strict model --------
 i=0

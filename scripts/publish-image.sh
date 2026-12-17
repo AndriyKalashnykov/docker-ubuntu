@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Publish one built image under its tags, idempotently, and print the published digest:
-#   scripts/publish-image.sh <repo> <local-tag> <key-tag> [<tag>...]
+#   scripts/publish-image.sh <repo> <local-tag> <key-tag>
+#   Nothing may follow <key-tag> (exit 2, nothing run): floating tags move only
+#   with --tags-only, after signing, so this call can never point one at an
+#   unsigned digest.
 #   e.g. scripts/publish-image.sh ghcr.io/o/docker-ubuntu-base 26.04 sha-3788273
 # then, AFTER the digest it printed is signed, the floating tags:
 #   scripts/publish-image.sh --tags-only <repo> <key-tag> <tag>...
@@ -28,8 +31,8 @@
 #                     $GITHUB_SHA). Required. Every image is built with the label
 #                     org.opencontainers.image.revision=<it> (build-images.yml).
 #   PUBLISH_REF       the ref this run publishes for (default $GITHUB_REF, e.g.
-#                     refs/heads/main, refs/tags/v1.2.3). Required when <tag>s
-#                     beyond <key-tag> are given (the floating tags, below).
+#                     refs/heads/main, refs/tags/v1.2.3). Required by
+#                     --tags-only (the floating tags, below).
 #   PUBLISH_EXPECT_DIGEST  --tags-only only, and required there (exit 2 when
 #                     unset or not sha256:<64 hex>): the digest the caller signed.
 #                     An environment input like the others, not an argument: the
@@ -62,7 +65,8 @@
 #     pushed it (every run scans before it pushes); this run's build is not published.
 #   anything else (an auth error, retries exhausted) -> fail, nothing pushed.
 #
-# Then the floating tags (each <tag> after <key-tag>, in order: 26.04, then latest)
+# Then, in --tags-only only, the floating tags (each <tag> after <key-tag>, in
+# order: 26.04, then latest)
 # move only FORWARD in history, and only from refs/heads/main (a `v*` tag run
 # publishes its sha-<7> and leaves them alone). Per floating tag: the commit it
 # points at now is the revision label of its current digest; the tag moves when
@@ -125,7 +129,7 @@
 #   per floating tag T = R (current) + R (its label) + R (this commit known to
 #                        GitHub) + R (compare) + R (create) + 3 R (read-back)
 #                        + 2 x 5 = 8 R + 10 = 1170 s
-#   push call (no floating tags):  R (key) + P = 1175 s; a re-run R + R (label) = 290 s
+#   push call (never a floating tag): R (key) + P = 1175 s; a re-run R + R (label) = 290 s
 #   --tags-only call, 2 tags:      R (key) + R (label) + 2 T = 2630 s
 # (the commit and compare reads are GitHub API reads, under the same
 # REGISTRY_READ_* knobs)
@@ -135,14 +139,15 @@
 # reuse); 1 failure (any registry answer other than "not found", retries exhausted,
 # a timeout: never read as "absent"; a revision label mismatch; an image config
 # with no config object; --tags-only with the key tag absent or at a digest other
-# than PUBLISH_EXPECT_DIGEST); 2 usage or a bad tunable.
+# than PUBLISH_EXPECT_DIGEST); 2 usage (a tag after <key-tag> outside --tags-only
+# included) or a bad tunable.
 set -euo pipefail
 
 me="publish-image"
 mode=publish
 if [ "${1:-}" = --reuse-local ]; then
   mode=reuse; shift
-  [ "$#" -eq 3 ] || { echo "usage: $0 --reuse-local <repo> <local-tag> <key-tag>" >&2; exit 2; }
+  [ "$#" -ge 3 ] || { echo "usage: $0 --reuse-local <repo> <local-tag> <key-tag>" >&2; exit 2; }
 elif [ "${1:-}" = --tags-only ]; then
   mode=tags; shift
   [ "$#" -ge 3 ] || { echo "usage: $0 --tags-only <repo> <key-tag> <tag>..." >&2; exit 2; }
@@ -151,7 +156,14 @@ elif [ "${1:-}" = --tags-only ]; then
   expect="${PUBLISH_EXPECT_DIGEST:-}"
   [[ $expect =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "$me: --tags-only needs PUBLISH_EXPECT_DIGEST=sha256:<64 hex> (the digest the caller signed), got '$expect'" >&2; exit 2; }
 fi
-[ "$#" -ge 3 ] || { echo "usage: $0 [--reuse-local] <repo> <local-tag> <key-tag> [<tag>...] | --tags-only <repo> <key-tag> <tag>..." >&2; exit 2; }
+[ "$#" -ge 3 ] || { echo "usage: $0 [--reuse-local] <repo> <local-tag> <key-tag> | --tags-only <repo> <key-tag> <tag>..." >&2; exit 2; }
+# The push and --reuse-local calls take nothing after <key-tag>: a floating tag
+# moved here would name a digest nobody has signed yet.
+if [ "$mode" != tags ] && [ "$#" -gt 3 ]; then
+  echo "$me: floating tags move only with --tags-only, after signing: got $(($# - 3)) tag(s) after <key-tag>; nothing run" >&2
+  echo "usage: $0 [--reuse-local] <repo> <local-tag> <key-tag> | --tags-only <repo> <key-tag> <tag>..." >&2
+  exit 2
+fi
 repo="$1" src_tag="$2" key="$3"
 shift 3
 tags=("$key" "$@")

@@ -20,7 +20,8 @@
 #                          label is D's entry in REMOTE_REVISIONS ("D=rev,D=rev"),
 #                          else REMOTE_REVISION (default REV; empty = an empty label);
 #                          REMOTE_CONFIG=noconfig answers JSON without a config
-#                          object, =garbled answers text that is not JSON
+#                          object, =garbled answers text that is not JSON (for
+#                          every digest, or only REMOTE_CONFIG_FOR when set)
 #   buildx imagetools create --tag REPO:TAG REPO@D   fails the first CREATE_FAILS
 #                          calls (CREATE_ERR), then writes D for TAG (CREATE_NOOP=1:
 #                          not; CREATE_LAG=N: only after N read-backs of that tag)
@@ -81,10 +82,12 @@ case "$1 ${2:-}" in
         n=$(cnt 'buildx imagetools inspect')
         if [ "$n" -le "${INSPECT_FAILS:-0}" ]; then echo "${INSPECT_ERR:-ERROR: stub: EOF}" >&2; exit 1; fi
         if [ "$5" = '{{json .Image}}' ]; then
-          case "${REMOTE_CONFIG:-}" in
-            noconfig) echo '{"architecture":"amd64"}'; exit 0 ;;
-            garbled) echo 'Name: x MediaType: y'; exit 0 ;;
-          esac
+          if [ -z "${REMOTE_CONFIG_FOR:-}" ] || [ "${ref##*@}" = "$REMOTE_CONFIG_FOR" ]; then
+            case "${REMOTE_CONFIG:-}" in
+              noconfig) echo '{"architecture":"amd64"}'; exit 0 ;;
+              garbled) echo 'Name: x MediaType: y'; exit 0 ;;
+            esac
+          fi
           rv="${REMOTE_REVISION-$REV}"
           IFS=, read -r -a rvs <<<"${REMOTE_REVISIONS:-}"
           for p in "${rvs[@]}"; do [ "${p%%=*}" = "${ref##*@}" ] && rv="${p#*=}"; done
@@ -205,32 +208,45 @@ run_case push-no-arg             2 ''       'usage:'                    '^docker
 run_case push-port-no-tag        2 ''       'a tag is required'         '^docker' 0 - -- "$PUSH" "localhost:5001/x"
 
 # --- publish-image.sh: the idempotent-publish decision ------------------------------
-run_case pub-absent-pushes-key-once 0 "$DIG_A" 'is not in the registry: pushing it' '^docker push' 1 - \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-absent-pushes-key-once 0 "$DIG_A" 'is not in the registry: pushing it' '^docker (push|buildx imagetools create)' 1 - \
+  -- "$PUB" "$R" 26.04 sha-1234567
+remote_is sha-1234567 "$DIG_A"; remote_is 26.04 '<absent>'; remote_is latest '<absent>'
+# then, after signing, the floating tags in --tags-only, in order
+run_case tags-only-order            0 "$DIG_A" 'read back as' '^docker (push|tag)' 0 \
+  "sha-1234567=$DIG_A" "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 order="$(sed -n -e 's/^docker push -- //p' -e 's/^docker buildx imagetools create --tag \([^ ]*\) .*/\1/p' "$TMP/log" | paste -sd' ' -)"
-[ "$order" = "$R:sha-1234567 $R:26.04 $R:latest" ] && { pass=$((pass + 1)); echo "ok     order: push sha, then tag 26.04, then latest"; } \
+[ "$order" = "$R:26.04 $R:latest" ] && { pass=$((pass + 1)); echo "ok     order: tag 26.04, then latest"; } \
   || { failn=$((failn + 1)); echo "FAIL   order: $order"; }
 remote_is sha-1234567 "$DIG_A"; remote_is 26.04 "$DIG_A"; remote_is latest "$DIG_A"
 run_case pub-present-reuses         0 "$DIG_B" 'already published at .* NOT pushing' '^docker (push|tag|buildx imagetools create)' 0 \
-  "sha-1234567=$DIG_B,26.04=$DIG_B,latest=$DIG_B" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_B" -- "$PUB" "$R" 26.04 sha-1234567
+run_case tags-only-already-points   0 "$DIG_B" '26.04 already points at' '^docker (push|tag|buildx imagetools create)' 0 \
+  "sha-1234567=$DIG_B,26.04=$DIG_B,latest=$DIG_B" "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+# F2: the push and --reuse-local calls refuse a tag after <key-tag> (exit 2, nothing
+# run): floating tags move only with --tags-only, after the digest is signed.
+run_case pub-floating-refused       2 ''       'floating tags move only with --tags-only, after signing: got 2 tag' '^(docker|gh)' 0 \
+  "sha-1234567=$DIG_B" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+remote_is 26.04 '<absent>'; remote_is latest '<absent>'
+run_case pub-one-floating-refused   2 ''       'floating tags move only with --tags-only, after signing: got 1 tag' '^(docker|gh)' 0 - \
+  -- "$PUB" "$R" 26.04 sha-1234567 latest
 run_case pub-present-repoints-stale 0 "$DIG_B" 'pointing it at' '^docker buildx imagetools create --tag' 2 \
-  "sha-1234567=$DIG_B,26.04=$DIG_A" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_B,26.04=$DIG_A" "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is 26.04 "$DIG_B"; remote_is latest "$DIG_B"
 grep -q '^docker push' "$TMP/log" && { failn=$((failn + 1)); echo "FAIL   re-point case pushed"; } || { pass=$((pass + 1)); echo "ok     re-point case pushed nothing"; }
 run_case pub-repoint-not-landed     1 ''       'after tagging and 3 reads, want' '^docker push' 0 \
-  "sha-1234567=$DIG_B" CREATE_NOOP=1 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_B" CREATE_NOOP=1 "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-inspect-unauthorized   1 ''       'cannot read .*sha-1234567' '^docker push' 0 - INSPECT_FAILS=9 \
-  'INSPECT_ERR=ERROR: unauthorized: authentication required' -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  'INSPECT_ERR=ERROR: unauthorized: authentication required' -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-inspect-notfound-and-denied 1 ''  'cannot read'              '^docker push' 0 - INSPECT_FAILS=9 \
-  'INSPECT_ERR=ERROR: denied: not found or no access' -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  'INSPECT_ERR=ERROR: denied: not found or no access' -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-inspect-transient-then-absent 0 "$DIG_A" 'attempt 1/3 failed .*EOF' '^docker push' 1 - INSPECT_FAILS=1 \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-inspect-exhausted      1 ''       'failed after 3 attempt'   '^docker push' 0 - INSPECT_FAILS=9 \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-absent-tag-copy-fails 1 ''       'after tagging and 3 reads, want'      '^docker push' 1 - CREATE_NOOP=1 \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  -- "$PUB" "$R" 26.04 sha-1234567
+run_case pub-absent-tag-copy-fails 1 ''       'after tagging and 3 reads, want'      '^docker buildx imagetools create' 1 \
+  "sha-1234567=$DIG_A" CREATE_NOOP=1 "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-push-denied-stops      1 ''       'permanent error'          '^docker push' 1 - PUSH_FAILS=9 'PUSH_ERR=denied' \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  -- "$PUB" "$R" 26.04 sha-1234567
 # --- publish-image.sh --reuse-local: a re-run builds the variants FROM the published base
 run_case reuse-published-pulls-and-tags 0 "$DIG_B" 'pulling it as .*:26.04 instead of rebuilding' '^docker pull -- ghcr.io/o/img@'"$DIG_B"'$' 1 \
   "sha-1234567=$DIG_B" -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
@@ -246,28 +262,32 @@ run_case reuse-timeout-stops        1 ''       'attempt timed out'        '^dock
   -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
 run_case reuse-pull-fails           1 ''       'docker pull .* failed after 3' '^docker pull' 3 "sha-1234567=$DIG_B" PULL_FAILS=9 \
   -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
-run_case reuse-usage                2 ''       'usage: .*--reuse-local'   '^docker' 0 - -- "$PUB" --reuse-local "$R" 26.04 sha-1234567 latest
+run_case reuse-floating-refused     2 ''       'floating tags move only with --tags-only, after signing' '^(docker|gh)' 0 \
+  "sha-1234567=$DIG_B" -- "$PUB" --reuse-local "$R" 26.04 sha-1234567 latest
+run_case reuse-usage                2 ''       'usage: .*--reuse-local'   '^docker' 0 - -- "$PUB" --reuse-local "$R" 26.04
 run_case pub-usage                  2 ''       'usage:'                   '^docker' 0 - -- "$PUB" "$R" 26.04
-run_case pub-bad-tag                2 ''       'is not a valid tag'       '^docker' 0 - -- "$PUB" "$R" 26.04 'sha 1' latest
+run_case pub-bad-tag                2 ''       'is not a valid tag'       '^docker' 0 - -- "$PUB" "$R" 26.04 'sha 1'
+run_case tags-only-bad-tag          2 ''       "'la test' is not a valid tag" '^docker' 0 - "PUBLISH_EXPECT_DIGEST=$DIG_A" \
+  -- "$PUB" --tags-only "$R" sha-1234567 'la test'
 
 # --- "absent" is only buildx's own answer (`ERROR: <ref>: not found`) ---------------
 # A proxy/CDN "404 page not found" is NOT "absent": it is retried, and on exhaustion
 # the run fails without pushing (reading it as absent would push a second sha-<7>).
 run_case pub-404-page-not-found-not-absent 1 '' 'failed after 3 attempt' '^docker push' 0 - INSPECT_FAILS=9 \
   'INSPECT_ERR=ERROR: unexpected status from HEAD request to https://ghcr.io/v2/o/img/manifests/sha-1234567: 404 page not found' \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-manifest-unknown-is-absent 0 "$DIG_A" 'is not in the registry: pushing it' '^docker push' 1 - INSPECT_FAILS=1 \
   'INSPECT_ERR=ERROR: manifest unknown: manifest unknown' -- "$PUB" "$R" 26.04 sha-1234567
 
 # --- the revision label: a reused sha-<7> must be this commit's build -------------
 run_case pub-reuse-revision-mismatch 1 ''      'built from revision .fedcba98.*refusing to reuse' '^docker (push|buildx imagetools create)' 0 \
-  "sha-1234567=$DIG_B" "REMOTE_REVISION=$OTHER" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_B" "REMOTE_REVISION=$OTHER" -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-reuse-no-label         1 ''       'no org.opencontainers.image.revision label' '^docker (push|buildx imagetools create)' 0 \
-  "sha-1234567=$DIG_B" REMOTE_REVISION= -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_B" REMOTE_REVISION= -- "$PUB" "$R" 26.04 sha-1234567
 run_case reuse-local-revision-mismatch 1 ''    'refusing to reuse'        '^docker (pull|tag)' 0 \
   "sha-1234567=$DIG_B" "REMOTE_REVISION=$OTHER" -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
 run_case pub-local-label-missing    1 ''       "has org.opencontainers.image.revision='', want $REV" '^docker (push|tag)' 0 - \
-  LOCAL_REVISION= -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  LOCAL_REVISION= -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-no-revision            2 ''       'PUBLISH_REVISION .* must be a full 40-hex' '^docker' 0 - PUBLISH_REVISION= \
   -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-revision-from-github-sha 0 "$DIG_A" 'pushing it' '^docker push' 1 - PUBLISH_REVISION= "GITHUB_SHA=$REV" \
@@ -277,54 +297,56 @@ run_case pub-revision-from-github-sha 0 "$DIG_A" 'pushing it' '^docker push' 1 -
 # A re-run of an OLDER commit: latest is at OTHER's image, REV is behind it -> kept.
 run_case pub-backwards-rerun-keeps   0 "$DIG_B" "NOT moving 26.04" '^docker (push|buildx imagetools create)' 0 \
   "sha-1234567=$DIG_B,26.04=$DIG_A,latest=$DIG_A" "REMOTE_REVISIONS=$DIG_A=$OTHER,$DIG_B=$REV" GH_STATUS=behind \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is 26.04 "$DIG_A"; remote_is latest "$DIG_A"
 grep -qxF "gh api repos/o/r/compare/$OTHER...$REV --jq .status" "$TMP/log" && { pass=$((pass + 1)); echo "ok     compare asks <current>...<this run>"; } \
   || { failn=$((failn + 1)); echo "FAIL   compare argv"; cat "$TMP/log"; }
 run_case pub-backwards-gha-warning   0 "$DIG_B" '^::warning title=publish::.*is .behind. relative to it.*NOT moving latest' '^docker buildx imagetools create' 0 \
   "sha-1234567=$DIG_B,26.04=$DIG_A,latest=$DIG_A" "REMOTE_REVISIONS=$DIG_A=$OTHER,$DIG_B=$REV" GH_STATUS=behind GITHUB_ACTIONS=true \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "PUBLISH_EXPECT_DIGEST=$DIG_B" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 # A docs-only commit landed during this publish (this commit is no longer main's
 # head, and the docs commit publishes nothing): the tags were at an OLDER image
 # commit (OTHER), REV is ahead of it -> they still move.
 run_case pub-overtaken-by-docs-moves 0 "$DIG_A" 'an ancestor of .* \(ahead\): moving it forward' '^docker buildx imagetools create' 2 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=ahead -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=ahead "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is 26.04 "$DIG_A"; remote_is latest "$DIG_A"
 run_case pub-diverged-keeps          0 "$DIG_A" "is 'diverged' relative to it.*NOT moving 26.04" '^docker buildx imagetools create' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=diverged -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=diverged "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is latest "$DIG_B"
 run_case pub-unknown-commit-keeps    0 "$DIG_A" "is 'unknown' relative to it" '^docker buildx imagetools create' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 'GH_ERR=gh: Not Found (HTTP 404)' \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 'GH_ERR=gh: Not Found (HTTP 404)' \
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-missing-label-moves     0 "$DIG_A" 'has no org.opencontainers.image.revision label .*: moving it' '^(docker buildx imagetools create|gh )' 2 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=" "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is latest "$DIG_A"
 run_case pub-same-commit-moves       0 "$DIG_A" "already this commit's build" '^(docker buildx imagetools create|gh )' 2 \
-  "26.04=$DIG_B,latest=$DIG_B" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-absent-floating-no-compare 0 "$DIG_A" 'does not exist yet: creating it' '^gh ' 0 - -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+run_case pub-absent-floating-no-compare 0 "$DIG_A" 'does not exist yet: creating it' '^gh ' 0 "sha-1234567=$DIG_A" "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 # --- round 4 D2: this run's own commit must be known to GitHub before a compare
 # 404/422 may be read as "unknown" (keep): any failure of that read is an error.
 run_case pub-commit-422-fails        1 ''       "cannot confirm that GitHub knows this run's commit $REV" '^(docker buildx imagetools create|gh api [^ ]*/compare/)' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 'GH_COMMIT_ERR=gh: No commit found for SHA (HTTP 422)' \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 'GH_COMMIT_ERR=gh: No commit found for SHA (HTTP 422)' \
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 grep -c '^gh api repos/o/r/commits/' "$TMP/log" | grep -qx 1 && { pass=$((pass + 1)); echo "ok     commit 422 is permanent: one call"; } \
   || { failn=$((failn + 1)); echo "FAIL   commit 422 was retried"; cat "$TMP/log"; }
 run_case pub-commit-401-fails        1 ''       "cannot confirm that GitHub knows" '^(docker buildx imagetools create|gh api [^ ]*/compare/)' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 'GH_COMMIT_ERR=gh: Bad credentials (HTTP 401)' \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 'GH_COMMIT_ERR=gh: Bad credentials (HTTP 401)' \
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-commit-exhausted-fails  1 ''       "cannot confirm that GitHub knows" '^gh api [^ ]*/commits/' 3 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=9 "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-commit-other-sha-fails  1 ''       "GitHub answered '$OTHER' for commit $REV" '^docker buildx imagetools create' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" "GH_COMMIT_SHA=$OTHER" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" "GH_COMMIT_SHA=$OTHER" "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-commit-transient-moves  0 "$DIG_A" 'gh api commits/.*attempts=2' '^docker buildx imagetools create' 2 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=1 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_COMMIT_FAILS=1 "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 grep -qxF "gh api repos/o/r/commits/$REV --jq .sha" "$TMP/log" && { pass=$((pass + 1)); echo "ok     commit read asks for this run's commit"; } \
   || { failn=$((failn + 1)); echo "FAIL   commit read argv"; cat "$TMP/log"; }
 # --- round 4 D4: an image config without a config object is an error, never "no label"
-run_case pub-float-config-missing-fails 1 ''    'has no config object' '^docker buildx imagetools create' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" REMOTE_CONFIG=noconfig -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-float-config-garbled-fails 1 ''    'has no config object' '^docker buildx imagetools create' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" REMOTE_CONFIG=garbled -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-float-config-missing-fails 1 ''    "config of $R@$DIG_B has no config object" '^docker buildx imagetools create' 0 \
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" REMOTE_CONFIG=noconfig "REMOTE_CONFIG_FOR=$DIG_B" \
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+run_case pub-float-config-garbled-fails 1 ''    "config of $R@$DIG_B has no config object" '^docker buildx imagetools create' 0 \
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" REMOTE_CONFIG=garbled "REMOTE_CONFIG_FOR=$DIG_B" \
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is latest "$DIG_B"
 run_case pub-reuse-config-garbled-fails 1 ''    'has no config object' '^docker (push|buildx imagetools create)' 0 \
   "sha-1234567=$DIG_B" REMOTE_CONFIG=garbled -- "$PUB" "$R" 26.04 sha-1234567
@@ -351,34 +373,34 @@ run_case tags-only-expect-malformed  2 ''       'needs PUBLISH_EXPECT_DIGEST' '^
 run_case tags-only-usage             2 ''       'usage: .*--tags-only'   '^docker' 0 - -- "$PUB" --tags-only "$R" sha-1234567
 run_case push-call-moves-no-tag      0 "$DIG_A" 'pushing it' '^(docker buildx imagetools create|gh )' 0 - -- "$PUB" "$R" 26.04 sha-1234567
 run_case pub-compare-transient       0 "$DIG_A" 'gh api compare .*attempts=2' '^docker buildx imagetools create' 2 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=1 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=1 "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-compare-fails           1 ''       'cannot ask GitHub whether' '^docker buildx imagetools create' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-compare-401-permanent   1 ''       'permanent error' '^gh api [^ ]*/compare/' 1 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 'GH_ERR=gh: Bad credentials (HTTP 401)' \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_FAILS=9 'GH_ERR=gh: Bad credentials (HTTP 401)' \
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-compare-odd-status      1 ''       "answered 'weird', not ahead" '^docker buildx imagetools create' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=weird -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=$OTHER" GH_STATUS=weird "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-label-not-a-commit-keeps 0 "$DIG_A" "carries org.opencontainers.image.revision='v1', not a commit" '^(docker buildx imagetools create|gh )' 0 \
-  "26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=v1" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "sha-1234567=$DIG_A,26.04=$DIG_B,latest=$DIG_B" "REMOTE_REVISIONS=$DIG_B=v1" "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 # Floating tags move only from refs/heads/main: a v* tag run publishes sha-<7> only.
-run_case pub-tag-ref-no-floating     0 "$DIG_A" 'move only from refs/heads/main, not from refs/tags/v1.2.3' '^(docker buildx imagetools create|gh )' 0 - \
-  PUBLISH_REF=refs/tags/v1.2.3 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-tag-ref-no-floating     0 "$DIG_A" 'move only from refs/heads/main, not from refs/tags/v1.2.3' '^(docker buildx imagetools create|gh )' 0 "sha-1234567=$DIG_A" \
+  PUBLISH_REF=refs/tags/v1.2.3 "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 remote_is sha-1234567 "$DIG_A"; remote_is latest '<absent>'
-run_case pub-other-branch-no-floating 0 "$DIG_A" 'move only from refs/heads/main' '^docker buildx imagetools create' 0 - \
-  PUBLISH_REF=refs/heads/dev -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-other-branch-no-floating 0 "$DIG_A" 'move only from refs/heads/main' '^docker buildx imagetools create' 0 "sha-1234567=$DIG_A" \
+  PUBLISH_REF=refs/heads/dev "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-no-ref                 2 ''       'PUBLISH_REF .* must be refs/heads' '^docker' 0 - PUBLISH_REF= \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-no-repo                2 ''       'PUBLISH_REPO .* must be <owner>/<name>' '^docker' 0 - PUBLISH_REPO= \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 run_case pub-key-only-needs-no-ref  0 "$DIG_A" 'pushing it' '^gh' 0 - PUBLISH_REF= PUBLISH_REPO= -- "$PUB" "$R" 26.04 sha-1234567
 
 # --- the tag copy: only buildx's own ": not found" is permanent ---------------------
-run_case pub-create-404-page-retried 0 "$DIG_A" 'attempt 1/3 failed .*404 page not found' '^docker buildx imagetools create' 3 - CREATE_FAILS=1 \
+run_case pub-create-404-page-retried 0 "$DIG_A" 'attempt 1/3 failed .*404 page not found' '^docker buildx imagetools create' 3 "sha-1234567=$DIG_A" CREATE_FAILS=1 \
   'CREATE_ERR=ERROR: unexpected status from POST request to https://ghcr.io/v2/o/img/blobs/uploads/: 404 page not found' \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-create-not-found-stops 1 ''        'permanent error' '^docker buildx imagetools create' 1 - CREATE_FAILS=9 \
-  "CREATE_ERR=ERROR: $R@$DIG_A: not found" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+run_case pub-create-not-found-stops 1 ''        'permanent error' '^docker buildx imagetools create' 1 "sha-1234567=$DIG_A" CREATE_FAILS=9 \
+  "CREATE_ERR=ERROR: $R@$DIG_A: not found" "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 
 # --- the title label: the local check is per image (a variant built without its
 # own --label flags inherits base's, whose revision is the same commit) -----------
@@ -391,18 +413,18 @@ run_case reuse-pull-429-retried     0 "$DIG_B" 'pulled .*attempt 2/3' '^docker p
   'PULL_ERR=toomanyrequests: retry later' -- "$PUB" --reuse-local "$R" 26.04 sha-1234567
 
 # --- read-back of a floating tag: a stale answer is read again, then fails --------
-run_case pub-readback-lag-recovers  0 "$DIG_A" 'read back as .* \(read 3/3\)' '^sleep 5$' 4 - CREATE_LAG=2 \
-  -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
-run_case pub-readback-knobs         1 ''       'after tagging and 2 reads' '^sleep 7$' 1 - CREATE_NOOP=1 \
-  REGISTRY_READBACK_ATTEMPTS=2 REGISTRY_READBACK_WAIT=7 -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+run_case pub-readback-lag-recovers  0 "$DIG_A" 'read back as .* \(read 3/3\)' '^sleep 5$' 4 "sha-1234567=$DIG_A" CREATE_LAG=2 \
+  "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
+run_case pub-readback-knobs         1 ''       'after tagging and 2 reads' '^sleep 7$' 1 "sha-1234567=$DIG_A" CREATE_NOOP=1 \
+  REGISTRY_READBACK_ATTEMPTS=2 REGISTRY_READBACK_WAIT=7 "PUBLISH_EXPECT_DIGEST=$DIG_A" -- "$PUB" --tags-only "$R" sha-1234567 26.04 latest
 
 # --- knobs: checked under their own names, exit 2, nothing run ---------------------
 for kv in REGISTRY_READ_ATTEMPTS=0 'REGISTRY_READ_WAITS=10 x' REGISTRY_READ_ATTEMPT_TIMEOUT=-1 REGISTRY_READ_KILL_GRACE=0 \
           REGISTRY_READBACK_ATTEMPTS=0 REGISTRY_READBACK_WAIT=x; do
-  run_case "pub-knob-${kv%%=*}" 2 '' "${kv%%=*} must be" '^(docker|git)' 0 - "$kv" -- "$PUB" "$R" 26.04 sha-1234567 26.04 latest
+  run_case "pub-knob-${kv%%=*}" 2 '' "${kv%%=*} must be" '^(docker|git)' 0 - "$kv" -- "$PUB" "$R" 26.04 sha-1234567
 done
-run_case pub-read-knob-applied      0 "$DIG_A" 'pushing it' '^timeout --kill-after=2 11 docker buildx imagetools inspect' 3 - \
-  REGISTRY_READ_ATTEMPT_TIMEOUT=11 REGISTRY_READ_KILL_GRACE=2 -- "$PUB" "$R" 26.04 sha-1234567 26.04
+run_case pub-read-knob-applied      0 "$DIG_A" 'pushing it' '^timeout --kill-after=2 11 docker buildx imagetools inspect' 1 - \
+  REGISTRY_READ_ATTEMPT_TIMEOUT=11 REGISTRY_READ_KILL_GRACE=2 -- "$PUB" "$R" 26.04 sha-1234567
 for kv in DOCKER_PUSH_ATTEMPTS=0 'DOCKER_PUSH_WAITS=10 x' DOCKER_PUSH_ATTEMPT_TIMEOUT=x; do
   run_case "push-knob-${kv%%=*}" 2 '' "docker-push-retry: ${kv%%=*} must be" '^docker' 0 - "$kv" -- "$PUSH" "$R:26.04"
 done

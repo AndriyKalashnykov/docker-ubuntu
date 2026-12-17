@@ -511,8 +511,11 @@ jobs:
       #    is at another digest, and points the tags at <repo>@*_DIGEST; the step
       #    still checks the printed digest. A failed sign, SBOM check or move stops
       #    the job before (or while) the floating tags move: they stay on the
-      #    previous signed digest. A failed base move skips every later step but
-      #    the `if: always()` ones (java's move, dotnet, go); a rerun completes them.
+      #    previous signed digest. A failed base move skips every later step
+      #    except the `if: always()` cleanups (Disk usage, Log out of GHCR): java's
+      #    move, dotnet and go are skipped, and a rerun completes them. The step-1
+      #    call takes nothing after sha-<7> (publish-image.sh exits 2): floating
+      #    tags move only through --tags-only, after signing.
       #    Why a separate call and not cosign inside publish-image.sh: signing stays
       #    one retried step of its own, and step order alone guarantees the order.
       # Budget of this step (read R = 95 s with the job env above; push P = 3 x

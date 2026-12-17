@@ -47,8 +47,8 @@
 #       TRIVY_SKIP_DB_UPDATE: 'true' and an earlier step of the job prefetches the
 #       DB through scripts/retry.sh: a helper at a command position (HELPER
 #       POSITION) whose own command carries `--download-db-only`.
-#   (d) BACKSTOP over every `run:` script line (comments dropped, `\` continuations
-#       folded): a network command at a command position fails unless a helper runs
+#   (d) BACKSTOP over every `run:` script line (comments dropped, `\`-newline
+#       continuations read as a blank outside single quotes): a network command at a command position fails unless a helper runs
 #       it, i.e. a HELPER at a command position appears earlier in the same shell
 #       command (split at
 #       unquoted ; & | and newlines, not at parens; a quoted `bash -c '...'` stays one command,
@@ -65,7 +65,7 @@
 #       anchor (steps: &s), an alias or flow style (steps: [...]) fails, and so does
 #       a file with a `runs-on:` job but zero parsed steps.
 # Makefile: (e) the same command-position model over every recipe line (comment
-#   lines dropped, `\` continuations folded), for `docker [image] push|pull`: it
+#   lines dropped, `\` continuations joined), for `docker [image] push|pull`: it
 #   fails unless a helper runs it. EXEMPT BY NAME: the `docker pull` in
 #   `define run-image` (MK_PULL_EXEMPT_DEFINES): an interactive, local-only pull of
 #   an absent image whose failure the operator sees at once (single-shot).
@@ -82,7 +82,9 @@
 #   a case arm's `) `; never inside a quoted string, except a `$(...)` or backtick
 #   within double quotes),
 #   not merely after a non-word character, since scripts quote the tool words in
-#   messages and patterns. It prints scripts scanned N of M.
+#   messages and patterns. It prints scripts scanned N of M and the non-comment
+#   lines they hold, and fails closed when that is 0 (an emptied script is not a
+#   scanned one).
 # COMMAND POSITION (d, e): the tool word may follow anything that is not a word
 #   character, `.` or `-`, as in scripts/check-apt-retry.sh: so FOO=1 docker, sudo
 #   docker, if docker, then docker, ! docker, timeout 60 docker, command/exec/env/
@@ -90,10 +92,17 @@
 #   ($DOCKER, ${DOCKER}, $(DOCKER), any case) are all seen; global options with or
 #   without a value may sit between the tool and its verb (docker --context x push).
 # QUOTING (every scan): '...', "...", $'...' (a backslash escapes the next
-#   character) and heredoc bodies: a body (<<WORD, <<-WORD) is data, dropped up to
-#   its terminator line, unless a shell word (sh, bash, ...) is in its command or
-#   the rest of its line (`bash -s <<EOF`, `cat <<EOF | sh`: scanned as code) or
-#   no line terminates it (scanned as code).
+#   character) and heredoc bodies. A body (<<WORD, <<-WORD; an unquoted WORD is a
+#   whole shell word, `<<END-OF-FILE` included) with a terminator line is scanned
+#   LINE BY LINE, each line on its own, so its quotes cannot desync the code after
+#   it and every line is still seen, data or not (whether a program runs the body
+#   is not decidable here: `cat <<EOF |` + `sh` on a later line, `. /dev/stdin`,
+#   `eval "$x"`, `bash file`). Terminators are found on the raw text, before any
+#   continuation is joined; in an UNQUOTED body a line ending in `\` joins the
+#   next, as bash does, so that next line is never the terminator. A body with a
+#   shell word (sh, bash, ...) in its command or the rest of its line, or with no
+#   terminator line, is scanned as code. `<<` inside $(( )) or (( )) is a shift,
+#   not a heredoc.
 # HELPER POSITION (b, d, e, g): a helper counts only at a command position: the
 #   start of its command (after assignments and the prefixes above) or right after
 #   `$(`, a backtick, `(` or `{ `, and only where that is shell code: unquoted, or
@@ -109,10 +118,13 @@
 # --push, ...); one behind a variable not named after the tool, an alias, a
 # function, `eval`, or a word split by quotes (do'ck'er); one that a helper call
 # earlier in the same quoted `bash -c` string "covers"; network calls inside an
-# action's own code; in scripts, a tool inside a quoted `bash -c '...'` string, a
-# heredoc body fed to a program that runs it as code without a shell word in
-# sight (`python3 - <<EOF` holding os.system, `docker run IMG <<EOF`), or a tool
-# not on the backstop list (git, gh, ...); the
+# action's own code; in scripts, a tool inside a quoted `bash -c '...'` string
+# (also on a heredoc body line: `python3 - <<EOF` holding os.system("...") is a
+# quoted string there), or a tool not on the backstop list (git, gh, ...); a
+# heredoc body read line by line splits any construct that spans its lines (a
+# helper on one body line covers nothing on the next: that errs toward
+# flagging); an unquoted delimiter that runs into a quote (E"O"F) is not
+# recognised, so its body is scanned as code; the
 # *-test.sh harnesses (g); scripts outside scripts/ (base/scripts runs in the
 # image, not in CI); the make targets a step runs beyond the Makefile scan (e)
 # (the step's marker carries that claim, e.g. the lint steps' `internal-retry`); Dockerfiles
@@ -218,34 +230,45 @@ def curl_retries(seg):
     return not v.isdigit() or int(v) >= 1
 LEAD = re.compile(r"^\s*(?:(?:!|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)|if|then|else|elif|do|while|until|time|[@+-])\s+)*")
 
-HEREDOC_OP = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
+# An unquoted delimiter is a whole shell word (`<<END-OF-FILE` is END-OF-FILE, never
+# END): it must end at a blank, an operator or the end of the line; a word that runs
+# into a quote (E"O"F) is not recognised, so its body is scanned as code.
+HEREDOC_OP = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|(\\?)([^\s;&|<>()'\"`$\\]+))(?=[\s;&|<>()]|$)")
 SHELL_WORD = re.compile(r"(?<![A-Za-z0-9_.-])(?:[^\s;&|()'\"]*/)?(?:ba|z|da|k)?sh(?![A-Za-z0-9_.-])")
 
-def heredoc_body_end(text, start, word, dash):
-    """Index just past the terminator line of a heredoc body starting at START, or
-    None when no line is the terminator (then the body is NOT stripped)."""
-    pos = start
+def heredoc_body_end(text, start, word, dash, quoted):
+    """Index of the newline ending the terminator line of a heredoc body starting at
+    START (or len(TEXT) when that line is the last), or None when no line is the
+    terminator (then the body is NOT a data body). An UNQUOTED delimiter's body
+    joins a line ending in an odd number of backslashes with the next, as bash
+    does before it compares the terminator (measured, bash 5.3: `a \\` then `EOF`
+    is the body line `a EOF`); a quoted one's body is literal."""
+    pos, joined = start, False
     while pos <= len(text):
         nl = text.find("\n", pos)
         line = text[pos:] if nl < 0 else text[pos:nl]
-        if (line.lstrip("\t") if dash else line) == word:
+        if not joined and (line.lstrip("\t") if dash else line) == word:
             return len(text) if nl < 0 else nl
         if nl < 0:
             return None
+        joined = not quoted and (len(line) - len(line.rstrip("\\"))) % 2 == 1
         pos = nl + 1
     return None
 
 def segments(text, seps=False):
     """Shell commands of TEXT: split at unquoted ; & | and newlines, unquoted
     comments dropped; quoted text ('...', "...", $'...' with its backslash
-    escapes) stays inside its command. A heredoc body (<<WORD, <<-WORD, quoted
-    or not) is dropped up to its terminator line (`WORD`, or tab-indented WORD
-    for <<-): it is data, and its quotes must not desync the scan. Not dropped
-    (scanned as code) when a shell word (sh, bash, ...) appears in its command or
-    in the rest of its line (`bash -s <<EOF`, `cat <<EOF | sh`), or when no line
-    terminates it. With seps, a list of (separator before it, command): '|' and
-    '|&' mark a pipe INTO the command."""
-    out, cur, q, i, sep, sepl, pend = [], [], None, 0, "", [], []
+    escapes) stays inside its command, and a backslash-newline outside single
+    quotes is a line continuation (read as a blank). A heredoc body (<<WORD,
+    <<-WORD, quoted or not) with a terminator line is scanned LINE BY LINE, each
+    line its own segments() call: its quotes cannot desync the code after it, and
+    every line is still seen, data or not (a body fed to a program that runs it
+    is not always recognisable: `cat <<EOF |` with `sh` after the terminator,
+    `. /dev/stdin`, `eval "$x"`). A body whose command or rest of line holds a
+    shell word (sh, bash, ...) is scanned as code, as is one no line terminates.
+    `<<` inside $(( )) or (( )) is a shift, not a heredoc. With seps, a list of
+    (separator before it, command): '|' and '|&' mark a pipe INTO the command."""
+    out, cur, q, i, sep, sepl, pend, ar = [], [], None, 0, "", [], [], 0
     while i < len(text):
         c = text[i]
         if q == "'":
@@ -257,11 +280,16 @@ def segments(text, seps=False):
             elif c == "'":
                 q = None
         elif q == '"':
-            cur.append(c)
-            if c == "\\" and i + 1 < len(text):
-                cur.append(text[i + 1]); i += 1
-            elif c == '"':
-                q = None
+            if c == "\\" and text.startswith("\n", i + 1):
+                cur.append(" "); i += 1
+            elif c == "\\" and i + 1 < len(text):
+                cur.append(c); cur.append(text[i + 1]); i += 1
+            else:
+                cur.append(c)
+                if c == '"':
+                    q = None
+        elif c == "\\" and text.startswith("\n", i + 1):
+            cur.append(" "); i += 1
         elif c == "\\" and i + 1 < len(text):
             cur.append(c); cur.append(text[i + 1]); i += 1
         elif c == "$" and text.startswith("$'", i):
@@ -273,30 +301,40 @@ def segments(text, seps=False):
             while i < len(text) and text[i] != "\n":
                 i += 1
             continue
-        elif c == "<" and text.startswith("<<", i) and not text.startswith("<<<", i) and not (cur and cur[-1] == "<"):
+        elif text.startswith("((", i) or (ar and c == "("):
+            # Arithmetic: $(( )) or (( )); `((` with no blank is arithmetic in bash.
+            n = 2 if text.startswith("((", i) and not ar else 1
+            cur.append(text[i:i + n]); ar += n; i += n
+            continue
+        elif ar and c == ")":
+            cur.append(c); ar -= 1
+        elif c == "<" and text.startswith("<<", i) and not text.startswith("<<<", i) and not (cur and cur[-1] == "<") and not ar:
             m = HEREDOC_OP.match(text, i)
             if m:
                 nl = text.find("\n", m.end())
                 rest = text[m.end():] if nl < 0 else text[m.end():nl]
                 shell_fed = SHELL_WORD.search("".join(cur)) or SHELL_WORD.search(rest)
-                pend.append((m.group(2) or m.group(3) or m.group(4), m.group(1) == "-", bool(shell_fed)))
+                word = m.group(2) or m.group(3) or m.group(5)
+                quoted = bool(m.group(2) or m.group(3) or m.group(4))
+                pend.append((word, m.group(1) == "-", quoted, bool(shell_fed)))
                 cur.append(m.group(0)); i = m.end()
                 continue
             cur.append(c)
         elif c in ";&|\n":
-            skip_to = None
+            body = None
             if c == "\n" and pend:
-                # Drop the pending heredoc bodies when every one is data and has a
-                # terminator; otherwise drop none (they are scanned as code).
-                j, ok = i + 1, True
-                for word, dash, shell_fed in pend:
-                    e = heredoc_body_end(text, j, word, dash)
+                # Every pending body with a terminator and no shell word is scanned
+                # line by line; otherwise none is skipped (all scanned as code).
+                j, spans = i + 1, []
+                for word, dash, quoted, shell_fed in pend:
+                    e = heredoc_body_end(text, j, word, dash, quoted)
                     if e is None or shell_fed:
-                        ok = False
+                        spans = None
                         break
+                    spans.append((j, e))
                     j = e + 1
-                if ok:
-                    skip_to = j - 1
+                if spans is not None:
+                    body = (spans, j - 1)
                 pend = []
             out.append("".join(cur)); sepl.append(sep); cur = []
             nxt = text[i + 1] if i + 1 < len(text) else ""
@@ -306,8 +344,16 @@ def segments(text, seps=False):
                 sep = "&&"; i += 1
             else:
                 sep = c
-            if skip_to is not None:
+            if body is not None:
+                spans, skip_to = body
+                for b0, b1 in spans:
+                    # The body lines (the terminator line excluded), one call each.
+                    lines = text[b0:b1].split("\n")[:-1] if b1 > b0 else []
+                    for bl in lines:
+                        sub = segments(bl)
+                        out.extend(sub); sepl.extend(["\n"] * len(sub))
                 i = skip_to  # the terminator line's newline (or the end): a separator
+                sep = "\n"
                 continue
         else:
             cur.append(c)
@@ -391,21 +437,29 @@ def helper_at(seg):
 def group_close(seg, mask, a, at):
     """The index of the character that closes the $( ` or ( opened at AT (anchor
     A of HELPER_POS), or len(SEG): the end of what a helper started there runs.
-    Parentheses are counted only where they are shell code (MASK)."""
-    if a == "`":
-        return next((j for j in range(at + 1, len(seg)) if seg[j] == "`" and mask[j]), len(seg))
-    if a not in ("$(", "("):
+    Only shell code (MASK) counts, and the character after every backslash in
+    code is skipped: a `)` after an escaped backslash still closes, an escaped
+    `)` does not."""
+    if a not in ("$(", "(", "`"):
         return len(seg)  # the start of the command, or `{ `: the rest of it
-    depth = 0
-    for j in range(at + len(a) - 1, len(seg)):
-        if not mask[j] or (j > 0 and seg[j - 1] == "\\"):
+    depth, j = 0, at + (1 if a == "`" else len(a) - 1)
+    while j < len(seg):
+        if not mask[j]:
+            j += 1
             continue
-        if seg[j] == "(":
+        if seg[j] == "\\":
+            j += 2
+            continue
+        if a == "`":
+            if seg[j] == "`":
+                return j
+        elif seg[j] == "(":
             depth += 1
         elif seg[j] == ")":
             depth -= 1
             if depth == 0:
                 return j
+        j += 1
     return len(seg)
 
 def helpers_at(seg):
@@ -415,6 +469,81 @@ def helpers_at(seg):
     return [(m, group_close(seg, mask, m.group("a"), m.start("a")))
             for m in HELPER_POS.finditer(seg) if mask[m.start("hp")]]
 
+ASSIGN = re.compile(r"\s*[A-Za-z_][A-Za-z0-9_]*=")
+# One wrapper word (WRAP without its assignment alternative).
+WRAP_ITEM = re.compile(r"\s*(?:!|if|then|else|elif|do|while|until"
+        r"|sudo(?:\s+-\S+)*|exec|nice|nohup|time|command(?!\s+-[vV])|env(?:\s+-\S+)*|timeout(?:\s+-\S+)*\s+\S+|xargs(?:\s+-\S+)*"
+        r"|stdbuf(?:\s+(?:-[ioe]\s*[^\s;&|]+|--(?:input|output|error)=[^\s;&|]+))*)\s+")
+
+def word_end(s, i):
+    """The index just past the shell word starting at I: quotes ('...', "...",
+    $'...'), $( ), ${ }, backticks and the parentheses inside $( ) are followed to
+    their close, so `T="$(x ")")"` is one word."""
+    st = []
+    while i < len(s):
+        c, k = s[i], (st[-1] if st else None)
+        if k == "sq":
+            if c == "'":
+                st.pop()
+        elif k == "aq":
+            if c == "\\":
+                i += 1
+            elif c == "'":
+                st.pop()
+        elif k == "dq":
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                st.pop()
+            elif s.startswith("$(", i) or s.startswith("${", i):
+                st.append("cs" if s[i + 1] == "(" else "br"); i += 1
+            elif c == "`":
+                st.append("bt")
+        else:
+            if c == "\\":
+                i += 1
+            elif k is None and (c.isspace() or c in ";&|<>()"):
+                return i
+            elif s.startswith("$'", i):
+                st.append("aq"); i += 1
+            elif c == "'":
+                st.append("sq")
+            elif c == '"':
+                st.append("dq")
+            elif s.startswith("$(", i) or s.startswith("${", i):
+                st.append("cs" if s[i + 1] == "(" else "br"); i += 1
+            elif c == "`":
+                if k == "bt":
+                    st.pop()
+                else:
+                    st.append("bt")
+            elif c == "(" and k == "cs":
+                st.append("cs")
+            elif c == ")" and k == "cs":
+                st.pop()
+            elif c == "}" and k == "br":
+                st.pop()
+        i += 1
+    return len(s)
+
+def wrap_end(seg, p):
+    """The strict model's command word position at or after P: past assignments
+    (each value read by word_end, not by a regex that stops at a nested quote)
+    and the wrapper words of WRAP."""
+    while True:
+        m = ASSIGN.match(seg, p)
+        if m:
+            e = word_end(seg, m.end())
+            if e < len(seg) and seg[e].isspace():
+                p = e
+                continue
+            return e
+        m = WRAP_ITEM.match(seg, p)
+        if m:
+            p = m.end()
+            continue
+        return re.compile(r"\s*").match(seg, p).end()
+
 def cmd_starts(seg):
     """Command positions of SEG for the STRICT model (g): its start, and each
     CMD_START match that is shell code."""
@@ -423,11 +552,8 @@ def cmd_starts(seg):
 
 def piped_helpers(text):
     """Commands of TEXT that start with a helper and are fed by a pipe."""
-    return [s.strip() for sp, s in segments(fold(text), seps=True)
+    return [s.strip() for sp, s in segments(text, seps=True)
             if sp in ("|", "|&") and (lambda m: m and m.start() == 0)(helper_at(s))]
-
-def fold(text):
-    return re.sub(r"\\[ \t]*\n", " ", text)
 
 def is_message(rest):
     return re.match(r"(echo|printf)(\s|$)", rest) and "$(" not in rest and "`" not in rest
@@ -437,7 +563,7 @@ def bare_net(text, pats, strict=False):
     strict: the tool must sit at a command position (scripts, g); else anywhere
     after a non-word character (workflows d, Makefile e)."""
     found = []
-    for seg in segments(fold(text)):
+    for seg in segments(text):
         rest = seg[LEAD.match(seg).end():]
         if is_message(rest):
             continue
@@ -446,7 +572,7 @@ def bare_net(text, pats, strict=False):
             starts = cmd_starts(seg)
             hits = []
             for p0 in starts:
-                p = re.compile(WRAP).match(seg, p0).end()
+                p = wrap_end(seg, p0)
                 for label, rx in pats:
                     m = rx.match(seg, p)
                     if m:
@@ -642,7 +768,7 @@ for path in wf_paths:
                     if cls == "retry-helper":
                         n_helper += 1
                         rs, _ = run_script(body)
-                        if rs is not None and any(helper_at(sg) for sg in segments(fold(rs))):
+                        if rs is not None and any(helper_at(sg) for sg in segments(rs)):
                             n_helper_ok += 1
                         else:
                             bad.append(f"{where}: marked retry-helper but calls none of scripts/{{{','.join(HELPERS)}}}.sh")
@@ -651,7 +777,7 @@ for path in wf_paths:
                 bad.append(f"{where}: {problem}")
             if script is not None:
                 n_runs += 1
-                n_net_ok += sum(1 for s in segments(fold(script)) if helper_at(s))
+                n_net_ok += sum(1 for s in segments(script) if helper_at(s))
                 for cmd in piped_helpers(script):
                     bad.append(f"{where}: a pipe feeds a helper (attempt 1 consumes stdin; a retry reads EOF): {cmd[:120]}")
                 for label, cmd in bare_net(script, WF_PATS):
@@ -679,7 +805,7 @@ for path in wf_paths:
             # The prefetch: a helper (shell code, not a string) whose own command
             # carries --download-db-only.
             if script is not None and any((lambda h: h and "--download-db-only" in sg[h.end():])(helper_at(sg))
-                                          for sg in segments(fold(script))):
+                                          for sg in segments(script)):
                 prefetched = True
     for n, l in enumerate(lines, 1):
         if STEPS_ANY.match(l) and n not in parsed_keys:
@@ -720,16 +846,18 @@ for start, l, define in logical:
         bad.append(f"{mk_path}:{start}: '{D} push/pull' at a command position; run it through scripts/docker-push-retry.sh or docker-pull-retry.sh: {cmd[:120]}")
     for cmd in piped_helpers(body):
         bad.append(f"{mk_path}:{start}: a pipe feeds a helper (attempt 1 consumes stdin; a retry reads EOF): {cmd[:120]}")
-    if any(helper_at(sg) for sg in segments(fold(body))):
+    if any(helper_at(sg) for sg in segments(body)):
         n_mk_ok += 1
 
 # Scripts (g): every scripts/*.sh but the helpers and the *-test.sh harnesses.
 all_sc = sorted(f for f in os.listdir(sc_dir) if f.endswith(".sh"))
 scanned = [f for f in all_sc if not f.endswith("-test.sh") and f[:-3] not in SCRIPT_EXEMPT]
-n_sc_bare = 0
+n_sc_bare, n_sc_lines = 0, 0
 for f in scanned:
     with open(os.path.join(sc_dir, f), encoding="utf-8") as fh:
         text = fh.read()
+    # The denominator is LINES, not files: an emptied script must not count.
+    n_sc_lines += sum(1 for l in text.split("\n") if is_code(l))
     for label, cmd in bare_net(text, WF_PATS, strict=True):
         n_sc_bare += 1
         bad.append(f"{os.path.join(sc_dir, f)}: '{label}' at a command position, not run by a helper: {cmd[:120]}")
@@ -744,13 +872,15 @@ if n_recipe == 0:
     print(f"check-net-retry: FAIL: 0 recipe lines in {mk_path} (fail closed)"); sys.exit(1)
 if not scanned:
     print(f"check-net-retry: FAIL: 0 scripts to scan in {sc_dir} ({len(all_sc)} *.sh, all helpers or *-test.sh) (fail closed)"); sys.exit(1)
+if n_sc_lines == 0:
+    print(f"check-net-retry: FAIL: 0 non-comment lines in the {len(scanned)} script(s) to scan in {sc_dir} (fail closed)"); sys.exit(1)
 summary = (f"steps marked {n_marked} of {n_steps} in {len(wf_paths)} file(s) "
            f"({', '.join(f'{k}={v}' for k, v in sorted(classes.items()))}); "
            f"retry-helper calls verified {n_helper_ok} of {n_helper}; "
            f"trivy-action steps with skip-setup-trivy + install {n_trivy_ok} of {n_trivy}; "
            f"backstop: {n_runs} run: scripts, {n_net_ok} helper command(s), {n_net_bare} bare network command(s); "
            f"Makefile recipe lines calling a helper {n_mk_ok}, bare push/pull {n_mk_net}, exempt run-image pull {n_mk_exempt} (in {n_recipe} recipe lines); "
-           f"scripts scanned {len(scanned)} of {len(all_sc)} ({', '.join(sorted(x + '.sh' for x in SCRIPT_EXEMPT))} and *-test.sh exempt), bare {n_sc_bare}")
+           f"scripts scanned {len(scanned)} of {len(all_sc)} ({', '.join(sorted(x + '.sh' for x in SCRIPT_EXEMPT))} and *-test.sh exempt), bare {n_sc_bare}, in {n_sc_lines} non-comment line(s)")
 if bad:
     for b in bad:
         print("  " + b)

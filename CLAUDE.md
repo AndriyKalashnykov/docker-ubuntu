@@ -660,8 +660,10 @@ with the signed digest as `PUBLISH_EXPECT_DIGEST` (required there; it refuses an
 absent `sha-<7>`, and exits 1 before writing any tag when `sha-<7>` is at another
 digest), then checks it printed the signed digest, so in CI `26.04`/`latest` never
 name an unsigned digest. A local `make push-*` with `ALLOW_LOCAL_PUSH=1` writes an
-unsigned `26.04` directly. A failed base move skips the later steps; a rerun
-completes them. The old rule ("only
+unsigned `26.04` directly. The push call refuses any tag after `sha-<7>` (exit 2),
+so floating tags move only through `--tags-only`, after signing. A failed base move
+skips every later step except the `if: always()` cleanups (Disk usage, Log out of
+GHCR): java's move, dotnet and go are skipped; a rerun completes them. The old rule ("only
 while this commit is the remote head of the ref") moved tags backwards for an older
 commit's re-run and left `latest` stale when a docs-only commit landed mid-publish. Only a registry answer ending in `: not found` or
 holding `manifest unknown` is "absent"; any other failure stops. Registry reads use
@@ -691,8 +693,9 @@ unless in a `$(…)` within double quotes; the run: script read from a block, a
 plain scalar folded over its continuation lines, or `run :`; a multi-line quoted
 scalar, a one-line double-quoted one holding a backslash, and text after a closing
 quote other than ` # comment` are refused; a helper inside `$(…)`, backticks or
-`( )` covers only what is inside them; `$'…'` and data heredoc bodies are modelled
-as quoting), no pipe into a helper, the Trivy install (`install-tool.sh … trivy`) before every
+`( )` covers only what is inside them; `$'…'` is modelled as quoting, and a
+terminated heredoc body is scanned line by line, data or not, so its quotes cannot
+desync the code after it; `<<` inside `$(( ))` is a shift), no pipe into a helper, the Trivy install (`install-tool.sh … trivy`) before every
 trivy-action (a trivy-action with no `scanners:` counts as a vuln scan), and refuses
 a `steps` key it cannot parse (quoted, anchored, flow) or a `runs-on:` file with zero
 parsed steps. Its BACKSTOP (the marker is the control): over every `run:` script and
@@ -707,7 +710,8 @@ absent image is exempt by name: interactive, local-only); in every `scripts/*.sh
 except `retry.sh`, `docker-push-retry.sh`, `docker-pull-retry.sh` (they run the
 tool themselves) and the `*-test.sh` harnesses, the same list at a strict command
 position (also a case arm's `) `, `nohup`/`stdbuf`, `"docker"`, `'docker'`, `\docker`; never inside a
-quoted string) (it prints scripts scanned N of M). Relative `--workflows`/`--makefile`/
+quoted string) (it prints scripts scanned N of M and their non-comment lines, and
+fails closed on 0 lines). Relative `--workflows`/`--makefile`/
 `--scripts` are the caller's paths. Its header lists what it cannot see (whether a
 declaration is true, a tool not on the list, `run: make X` beyond the Makefile
 scan, a tool inside a quoted `bash -c` in a script, the test harnesses).

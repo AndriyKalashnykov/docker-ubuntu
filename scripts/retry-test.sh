@@ -362,6 +362,26 @@ real_suite() { # real_suite SHIMDIR ('' = the default timeout)
   reap "$tag"
 }
 for d in "${impls[@]}"; do real_suite "$d"; done
+
+# now_ms parses EPOCHREALTIME whatever the locale's decimal separator: `.`, `,` and
+# ps_AF's U+066B (no such locale on most boxes, so the function itself is run on
+# the three spellings: an unset EPOCHREALTIME loses its special meaning, and a
+# plain variable of that name stands in for it). A separator now_ms does not drop
+# is a syntax error in its $(( )), which retry.sh would report as a failed attempt.
+nowms_src="$(sed -n '/^now_ms() {$/,/^}$/p' "$SCRIPT")"
+if [ -z "$nowms_src" ]; then
+  failn=$((failn + 1)); echo "FAIL now_ms-extract: no now_ms() { ... } block in $SCRIPT"
+else
+  for sep in . ',' $'\u066b'; do
+    got="$(bash -c "$nowms_src"'
+      unset EPOCHREALTIME; EPOCHREALTIME="1700000000${1}123456"; now_ms; echo "$NOW_MS"' _ "$sep" 2>&1 || true)"
+    if [ "$got" = 1700000000123 ]; then
+      pass=$((pass + 1)); printf 'ok   %-30s NOW_MS=%s\n' "now_ms-separator-[$sep]" "$got"
+    else
+      failn=$((failn + 1)); printf 'FAIL %-30s got [%s], want 1700000000123\n' "now_ms-separator-[$sep]" "$got"
+    fi
+  done
+fi
 echo "retry-test: timeout(1) implementations exercised: ${#impls[@]}"
 [ "${#impls[@]}" -ge 2 ] || grep -q 'GNU coreutils' <<<"$(timeout --version 2>/dev/null | head -1)" \
   || echo "retry-test: NOTE: no GNU timeout on this box (gnutimeout absent): only $(timeout --version 2>/dev/null | head -1) was exercised"

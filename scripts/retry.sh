@@ -161,10 +161,11 @@ exec 4<&0
 
 gha() { [ "${GITHUB_ACTIONS:-}" = true ]; }
 # now_ms: set NOW_MS to the wall clock in milliseconds (EPOCHREALTIME, bash >= 5.0;
-# its separator follows the locale, `.` or `,`), else SECONDS x 1000. No subshell.
+# its separator follows the locale: `.`, `,`, `٫` or any other, so every non-digit is
+# dropped; the fraction always has 6 digits), else SECONDS x 1000. No subshell.
 now_ms() {
   if [ -n "${EPOCHREALTIME:-}" ]; then
-    local t="${EPOCHREALTIME//[.,]/}"
+    local t="${EPOCHREALTIME//[!0-9]/}"
     NOW_MS=$((10#$t / 1000))
   else
     NOW_MS=$((SECONDS * 1000))

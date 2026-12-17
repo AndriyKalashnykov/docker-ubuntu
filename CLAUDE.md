@@ -649,7 +649,8 @@ uploaded once per commit; a re-run never re-uploads it. The floating tags (`26.0
 digest's revision label must be an ancestor of, or equal to, `PUBLISH_REVISION`
 (`gh api repos/<PUBLISH_REPO>/compare/<cur>...<this> --jq .status` under retry,
 `ahead`/`identical`; GH_TOKEN = the job token; not `git merge-base`, the checkout
-is depth 1); an absent tag or one without the label moves; `behind`, `diverged` or
+is depth 1); an absent tag, one without the label, or one already at this commit
+moves; a label that is not a 40-hex commit, `behind`, `diverged` or
 an unknown commit (HTTP 404/422) keeps it with `::warning title=publish::`, but a
 404/422 reads as "unknown" only after `gh api repos/<PUBLISH_REPO>/commits/<this>`
 returned this run's own commit (any failure there fails the run), and an image
@@ -664,16 +665,31 @@ name an unsigned digest. A local `make push-*` with `ALLOW_LOCAL_PUSH=1` writes 
 unsigned `26.04` directly. The push call refuses any tag after `sha-<7>` (exit 2),
 so floating tags move only through `--tags-only`, after signing. A failed base move
 skips every later step except the `if: always()` cleanups (Disk usage, Log out of
-GHCR): java's move, dotnet and go are skipped; a rerun completes them. The old rule ("only
-while this commit is the remote head of the ref") moved tags backwards for an older
-commit's re-run and left `latest` stale when a docs-only commit landed mid-publish. Only a registry answer ending in `: not found` or
+GHCR): java's move, dotnet and go are skipped; a rerun completes them. The rule
+before #371 ("only while this commit is the remote head of the ref", an
+ls-remote) moved tags backwards for an older commit's re-run and left `latest`
+stale when a docs-only commit landed mid-publish: do not bring it back. Only a registry answer ending in `: not found` or
 holding `manifest unknown` is "absent"; any other failure stops. Registry reads use
 `REGISTRY_READ_ATTEMPTS`/`_WAITS`/`_ATTEMPT_TIMEOUT`/`_KILL_GRACE` (validated, exit
 2). `--reuse-local` pulls a published base by digest and tags it as the variants'
-FROM before the build, so a re-run builds on the base users have. The arms that run
-only on a re-run or a race (reuse, label refusal, not-head) are proven by fixtures
-(`docker-push-retry-test`, with stub docker and gh) and one local registry:2 run
-(before the compare rule), not by CI. A published
+FROM before the build, so a re-run builds on the base users have. A first publish
+of a commit from main runs: `--reuse-local` first (`sha-<7>` of base absent: "is
+not published: nothing to reuse"), then `sha-<7>` absent, local label check,
+push; then
+`--tags-only`: `sha-<7>` present at the signed digest, its remote label, and per
+floating tag its current digest and label, then `imagetools create` and read-back.
+The commits-API check and the compare run only when the tag's current image carries
+another commit's 40-hex label: 7a6c064's own publish (the first whose images carry
+the label) takes the "no label" arm, so the next publish from main is the first CI run
+of the compare (log line `an ancestor of … (ahead): moving it forward`). Proven by
+fixtures only (`docker-push-retry-test`: stub docker and gh, no registry, no
+GitHub), never yet by CI: the compare arm until then; reuse of a present `sha-<7>`
+and its label refusal (another revision, or none), both also exercised by one local
+registry:2 run before the compare rule existed; a floating tag already at the
+digest; `--reuse-local`'s pull; every keep arm (`behind`, `diverged`, unknown
+commit, a label that is not a commit); a failing commits-API read; `--tags-only`'s
+refusals (`sha-<7>` absent, or at a digest other than the signed one). What a real
+run must confirm, and how: BACKLOG.md "Publish paths proven only by fixtures". A published
 digest whose SBOM check fails is already pushed and signed; a re-run reuses it, so
 the fix needs a new commit. The publishing job (`build-publish`) is in the fixed
 concurrency group `publish-ghcr` (cancel-in-progress false; PR runs are not in it):

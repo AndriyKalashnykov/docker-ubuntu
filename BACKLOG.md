@@ -20,6 +20,50 @@ a change must follow. Remove an item in the change that completes it.
   repository is retried against the same one. Unmeasured whether a 429 from
   mirror.gcr.io counts as temporary there.
 
+- **Publish paths proven only by fixtures** — #371 (7a6c064) made publishing
+  idempotent and forward-only; these paths have run only in
+  `scripts/docker-push-retry-test.sh` (stub docker and gh) or not at all. Each
+  needs one real run; drop the sub-item when its run is read.
+  (a) The compare arm. 7a6c064's own publish is the first whose images carry the
+  `org.opencontainers.image.revision` label, so it moves `26.04`/`latest` through
+  the "no label" arm without asking GitHub; the next publish from main is the
+  first to run the commits-API check and the compare. Verify: in that run's
+  "Move … 26.04 + latest to the signed digest (forward only)" steps, each
+  floating tag prints `an ancestor of … (ahead): moving it forward`, and
+  `cosign verify` of `:latest` answers that run's `sha-<7>` digest.
+  Done when both hold for base, java and dotnet. Measured so far: 7a6c064's
+  publish (run 49999230942, 2026-12-17) took the "no label" arm for all six
+  floating tags (`26.04` and `latest` of base, java, dotnet), each read back on
+  read 1/3, with every retry helper at `attempts=1`.
+  (b) A rerun of a fully published commit. Verify: `gh run rerun <id>` of the
+  NEWEST publish run from main (the one whose `sha-<7>` `:latest` names now; a
+  rerun of an older run reaches `may_move`, where the compare answers `behind` and
+  keeps each tag with a `::warning`, not `already points at`); its log shows
+  "Reuse the base an earlier attempt of this commit published" pulling the base,
+  `already published at … NOT pushing` (reuse of `sha-<7>`), a cosign sign of
+  the same digest, and `already points at` for every floating tag. Done when
+  the rerun is green and the `sha-<7>`, `26.04` and `latest` digests equal the
+  first run's.
+  (c) The paths-filter second attempt (main.yml `changes`), which runs only when
+  attempt 1 fails. A throwaway branch runs as `pull_request` (`push` triggers only
+  main and `v*`), and there paths-filter ignores `base:` whenever a token is set
+  (its `token` defaults to `github.token`; src/main.ts:101-107 at the pinned
+  ceb8a2b), so an invalid `base:` would NOT fail attempt 1. Verify: on a
+  throwaway branch's PR, add `list-files: bogus` to attempt 1's `with:` only,
+  which main.ts:35-41 rejects with `setFailed` before any API call (source-read,
+  until the run proves it), and read the run. Done when the retry warning
+  prints, attempt 2 succeeds, and `changes` outputs come from `filter2`.
+  (d) Whether a TIMED-OUT `continue-on-error` step reads `outcome != 'success'`.
+  The runner source records a step timeout as Failed (so attempt 2 runs);
+  unmeasured. Verify: the same throwaway branch with attempt 1 made to hang past
+  its `timeout-minutes: 2`. Attempt 1's `with:` holds the YAML anchor
+  `&paths-filters` that attempt 2's `*paths-filters` aliases, so replacing
+  attempt 1 (e.g. by a `sleep` step id'd `filter`) breaks the workflow's parse:
+  either move the anchor to attempt 2 first, or keep the step and make it hang
+  another way. Done when attempt 2 runs after the timeout; if it does not, the
+  `if:` must key on something a timed-out attempt 1 leaves behind (e.g. its
+  empty `images` output), proven by the same branch run.
+
 - **apt-retry fallback to snapshot.ubuntu.com** — when the loop exhausts, a
   fallback to `snapshot.ubuntu.com` (a consistent, dated archive) would build
   instead of failing. Blocked by a CA bootstrap problem: the bare `ubuntu` image

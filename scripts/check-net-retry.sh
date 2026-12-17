@@ -131,7 +131,10 @@
 # heredoc body read line by line splits any construct that spans its lines (a
 # helper on one body line covers nothing on the next: that errs toward
 # flagging); a delimiter holding a newline, or an escape inside $'...' (not
-# decoded), is not recognised (its body is then scanned as code); the
+# decoded), is not recognised (its body is then scanned as code); a heredoc
+# started inside a double-quoted $(...) (x="$(cat <<EOF) is not recognised
+# either, so a `"` in its body flips the quote state and can hide the code
+# after its terminator (the gate passes while bash runs it); the
 # *-test.sh harnesses (g); scripts outside scripts/ (base/scripts runs in the
 # image, not in CI); the make targets a step runs beyond the Makefile scan (e)
 # (the step's marker carries that claim, e.g. the lint steps' `internal-retry`); Dockerfiles

@@ -680,10 +680,12 @@ push; then
 floating tag its current digest and label, then `imagetools create` and read-back.
 The commits-API check and the compare run only when the tag's current image carries
 another commit's 40-hex label: 7a6c064's own publish (the first whose images carry
-the label) takes the "no label" arm, so the next publish from main is the first CI run
-of the compare (log line `an ancestor of … (ahead): moving it forward`). Proven by
+the label) took the "no label" arm. The compare is proven in CI: main's publish run
+50005520076 (e1ad846, 2026-12-17) logged `an ancestor of … (ahead): moving it
+forward` for all six floating tags (`26.04` and `latest` of base, java, dotnet) and
+moved each. Proven by
 fixtures only (`docker-push-retry-test`: stub docker and gh, no registry, no
-GitHub), never yet by CI: the compare arm until then; reuse of a present `sha-<7>`
+GitHub), never yet by CI: reuse of a present `sha-<7>`
 and its label refusal (another revision, or none), both also exercised by one local
 registry:2 run before the compare rule existed; a floating tag already at the
 digest; `--reuse-local`'s pull; every keep arm (`behind`, `diverged`, unknown

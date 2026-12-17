@@ -30,15 +30,24 @@
 #      git credentials, kube/aws config, a Maven/NuGet/Gradle password, a non-empty
 #      GOPRIVATE in go env), nothing in .ssh except config, known_hosts and *.pub,
 #      and no /etc/ssh/ssh_host_*_key; in the CONTENTS of small config files (every
-#      home to depth 4 minus the toolchain/cache trees named in the find below,
-#      /etc/skel, /etc/profile.d, /etc/environment, /etc/gitconfig): no email but
-#      the placeholder, no token-shaped string, no credential/identity assignment
-#      (the name rule of 1); no PEM private key in any small text file under /etc
-#      or the homes (toolchain/cache trees pruned; no exceptions); the Go caches the
-#      scans above prune hold nothing: in /root and every /home/*, go/pkg/mod is
-#      absent or an empty real directory and .cache/go-build is absent or holds
-#      only the two small marker files `go clean -cache` itself re-creates (README,
-#      trim.txt; measured, go 1.27) (a Go module cache ships third-party test keys);
+#      home to depth 4 minus mise installs, Maven/NuGet package caches, the .NET
+#      tool dir, known_hosts and the shipped scripts/; /etc/skel, /etc/profile.d,
+#      /etc/environment, /etc/gitconfig): no email but the placeholder, no
+#      token-shaped string, no credential/identity assignment (the name rule of 1);
+#      no PEM private key in any small text file under /etc or the homes (no
+#      exceptions; pruned: mise installs, Maven/NuGet package caches, the .NET tool
+#      dir, which only the --secrets / CI Trivy layer scan reads; ~/.cache and
+#      ~/go/pkg are scanned); the Go caches hold nothing (a module cache ships
+#      third-party test keys, and the scans above skip files >= 64k and binaries):
+#      in /root and every /home/*, go/pkg/mod is absent or an empty real directory
+#      and .cache/go-build is absent or holds only the two markers `go clean -cache`
+#      re-creates (README: <= 4096 B, no key/token header; trim.txt: one line of
+#      digits; measured, go 1.27), and the same for the image user's own `go env
+#      GOMODCACHE GOCACHE` (asked offline through the entrypoint and bypassing it)
+#      when they name other paths; root's go env is not asked (root's defaults are
+#      the /root paths above, and an image ENV override reaches the image user's go
+#      env too), so a cache location set only for root (/root/.config/go/env) is
+#      covered only by the --secrets / CI Trivy layer scan;
 #      every account in /etc/shadow is locked (! or *), so no runtime password hash
 #      was committed into the image;
 #   4. a BARE run through the entrypoint (no env, no mounts): placeholder identity,
@@ -166,9 +175,45 @@ done
 cfg="$(grep -h '^CFG=' <<< "$inside"$'\n'"$inside_root" | sort -u || true)"
 [ -z "$cfg" ] || bad "image git config sets identity/signing/insteadOf/credentials/headers: ${cfg//$'\n'/; }"
 
+# 3a. where the image user's go puts its caches (GOMODCACHE, GOCACHE), offline, through
+# the entrypoint (what run-* sees) and bypassing it (docker exec / CI container steps).
+# Paths that differ from the defaults section 3 checks are checked there too.
+# shellcheck disable=SC2016  # expanded inside the container, on purpose
+GOENVPROBE='command -v go >/dev/null 2>&1 || { echo GOENV=absent; exit 0; }
+  o="$(go env GOMODCACHE GOCACHE 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ]; then echo "GOENV=failed rc=$rc: $(head -c 200 <<< "$o" | tr "\n" " ")"; exit 0; fi
+  { IFS= read -r m; IFS= read -r b; } <<< "$o"
+  printf "GOENV_MOD=%s\nGOENV_BUILD=%s\nGOENV=ok\n" "$m" "$b"'
+go_mod=""; go_build=""; goenv_runs=""; goenv_seen=""
+for gmode in entrypoint bypass; do
+  if [ "$gmode" = entrypoint ]; then
+    gout="$(docker run --rm --network none -w /tmp "$img" bash -c "$GOENVPROBE" 2>/dev/null)"
+  else
+    gout="$(docker run --rm --network none -w /tmp --entrypoint bash "$img" -c "$GOENVPROBE" 2>/dev/null)"
+  fi
+  gst="$(sed -n 's/^GOENV=//p' <<< "$gout" | head -1)"
+  goenv_runs="$goenv_runs${goenv_runs:+,}$gmode:${gst%% *}"
+  case "$gst" in
+    absent) ;;
+    ok)
+      gm="$(sed -n 's/^GOENV_MOD=//p' <<< "$gout")"; gb="$(sed -n 's/^GOENV_BUILD=//p' <<< "$gout")"
+      for v in gm gb; do
+        if [ -n "${!v}" ] && [ "${!v}" != off ] && [ "${!v:0:1}" != / ]; then
+          bad "go env ($gmode) names a cache path that is not absolute: ${!v}"
+        fi
+      done
+      if [ -n "$goenv_seen" ] && { [ "$gm" != "$go_mod" ] || [ "$gb" != "$go_build" ]; }; then
+        bad "go env answers differently through the entrypoint and without it (GOMODCACHE $go_mod/$gm, GOCACHE $go_build/$gb)"
+      fi
+      go_mod="$gm"; go_build="$gb"; goenv_seen=1 ;;
+    *) bad "the go env probe ($gmode) failed: ${gst:-no verdict}" ;;
+  esac
+done
+echo "go env probe ($img): ${goenv_runs}; GOMODCACHE=${go_mod:-?} GOCACHE=${go_build:-?}"
+
 # 3. credential files in every home, and locked accounts (as root, entrypoint bypassed)
 # shellcheck disable=SC2016  # expanded inside the container, on purpose
-files="$(docker run --rm --network none -u 0 --entrypoint bash -e TOKEN_RE="$TOKEN_RE" -e NAME_RE="$NAME_RE" "$img" -c '
+files="$(docker run --rm --network none -u 0 --entrypoint bash -e TOKEN_RE="$TOKEN_RE" -e NAME_RE="$NAME_RE" -e GO_MODCACHE="$go_mod" -e GO_BUILDCACHE="$go_build" "$img" -c '
   n=0
   for h in /root /home/*; do
     [ -d "$h" ] || continue
@@ -194,8 +239,9 @@ files="$(docker run --rm --network none -u 0 --entrypoint bash -e TOKEN_RE="$TOK
     if [ -e "$f" ]; then echo "FILE=$f"; fi
   done
   # Contents of small config files: emails, token shapes, credential assignments.
-  # Excluded: toolchain and cache trees only (mise installs, the Go module cache,
-  # Maven/NuGet caches, the .NET tool dir), known_hosts, and the shipped scripts/.
+  # Skipped: mise installs, Maven/NuGet package caches and the .NET tool dir (third-
+  # party payloads; only the --secrets / CI Trivy layer scan reads them), known_hosts
+  # and the shipped scripts/. ~/.cache and ~/go/pkg ARE scanned (depth 4 from a root).
   # ~/.config/go and ~/go/bin stay scanned (go/bin binaries exceed -size).
   c=0; ch=0
   while IFS= read -r -d "" f; do
@@ -206,48 +252,83 @@ files="$(docker run --rm --network none -u 0 --entrypoint bash -e TOKEN_RE="$TOK
     grep -HoiE -- "$NAME_RE" "$f" 2>/dev/null \
       | sed -E "s/^([^:]*):[[:space:]\";]*(export[[:space:]]+)?([^=]+)=.*/CONTENT=credential-assignment \\1:\\3/"
   done < <(find /root /home /etc/skel /etc/profile.d -maxdepth 4 -type f -size -64k \
-             -not -path "*/.local/share/mise/*" -not -path "*/.cache/*" -not -path "*/go/pkg/*" -not -path "*/.m2/repository/*" \
+             -not -path "*/.local/share/mise/*" -not -path "*/.m2/repository/*" \
              -not -path "*/.nuget/packages/*" -not -path "*/.dotnet/*" -not -path "*/.ssh/known_hosts*" -not -path "/home/*/scripts/*" -print0 2>/dev/null
            for f in /etc/environment /etc/gitconfig; do [ -f "$f" ] && printf "%s\0" "$f"; done)
   echo "CONTENT_FILES=$c CONTENT_HOME_FILES=$ch"
-  # PEM private keys: every small TEXT file under /etc and the homes (toolchain/cache
-  # trees pruned; -I skips binaries such as mise, which embeds the header string).
+  # PEM private keys: every small TEXT file under /etc and the homes (-I skips binaries
+  # such as mise, which embeds the header string). Pruned, so covered only by the
+  # --secrets / CI Trivy layer scan: mise installs, Maven/NuGet package caches, the
+  # .NET tool dir. ~/.cache and ~/go/pkg (Go caches included) ARE scanned.
   p=0
   while IFS= read -r -d "" f; do
     p=$((p+1))
     grep -lIE -e "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----" "$f" 2>/dev/null | sed "s/^/PEM=/"
-  done < <(find /etc /root /home \( -path "*/.local/share/mise" -o -path "*/.cache" -o -path "*/go/pkg" -o -path "*/.m2/repository" \
+  done < <(find /etc /root /home \( -path "*/.local/share/mise" -o -path "*/.m2/repository" \
              -o -path "*/.nuget/packages" -o -path "*/.dotnet" \) -prune -o -type f -size -64k -print0 2>/dev/null)
   echo "PEM_FILES=$p"
-  # The Go caches both scans above prune (*/go/pkg, */.cache): they must hold nothing,
-  # so the prune hides no file. A symlink or a non-directory is reported too (a link
-  # to a populated tree would read as empty). go-build may keep the two markers that
-  # `go clean -cache` writes back (README, trim.txt), only as small regular files.
-  g=0; gp=0
+  # The Go caches must hold nothing: the scans above skip files >= 64k, binaries and
+  # (content scan) anything below depth 4, and a module cache ships third-party test
+  # keys. Checked: go/pkg/mod and .cache/go-build in /root and every /home/*, plus the
+  # image user GOMODCACHE/GOCACHE (GO_MODCACHE/GO_BUILDCACHE, from section 3a) when
+  # they differ. A symlink or a non-directory is reported (a link to a populated tree
+  # would read as empty). A build cache may keep the two markers `go clean -cache`
+  # writes back: README (a regular file <= 4096 B with no key or token header) and
+  # trim.txt (one line of digits, <= 21 B). Names are compared as exact strings, never
+  # as patterns; a failed find or mktemp is reported, never read as empty.
+  g=0; gp=0; gx=0
+  gt="$(mktemp)" && ge="$(mktemp)" || echo "GOCACHE_ERR=mktemp failed"
+  gcheck() {  # gcheck mod|build DIR
+    local role="$1" d="$2" m e k=0 first="" grc
+    if [ -L "$d" ]; then gp=$((gp+1)); echo "GOCACHE=$d (a symlink)"; return 0; fi
+    [ -e "$d" ] || return 0
+    gp=$((gp+1))
+    if [ ! -d "$d" ]; then echo "GOCACHE=$d (not a directory)"; return 0; fi
+    if [ "$role" = build ]; then
+      for m in README trim.txt; do
+        [ -e "$d/$m" ] || [ -L "$d/$m" ] || continue
+        if [ -L "$d/$m" ] || [ ! -f "$d/$m" ] || [ "$(stat -c %s "$d/$m")" -gt 4096 ]; then
+          echo "GOCACHE=$d/$m (a go marker that is not a small regular file)"; continue
+        fi
+        if [ "$m" = trim.txt ]; then
+          if [ "$(stat -c %s "$d/$m")" -gt 21 ] || [ "$(wc -l < "$d/$m")" -gt 1 ] || ! [[ "$(cat "$d/$m")" =~ ^[0-9]+$ ]]; then
+            echo "GOCACHE=$d/$m (a go marker that is not one line of digits)"
+          fi
+        else
+          grc=0; grep -qE -- "$TOKEN_RE" "$d/$m" || grc=$?
+          case "$grc" in
+            0) echo "GOCACHE=$d/$m (a go marker holding a private-key or token header)" ;;
+            1) ;;
+            *) echo "GOCACHE_ERR=$d/$m (grep rc=$grc)" ;;
+          esac
+        fi
+      done
+    fi
+    if ! find "$d" -mindepth 1 -print0 > "$gt" 2> "$ge"; then
+      echo "GOCACHE_ERR=$d (find failed: $(head -c 200 "$ge" | tr "\n" " "))"; return 0
+    fi
+    while IFS= read -r -d "" e; do
+      if [ "$role" = build ] && { [ "$e" = "$d/README" ] || [ "$e" = "$d/trim.txt" ]; }; then continue; fi
+      k=$((k+1)); [ -n "$first" ] || first="$e"
+    done < "$gt"
+    if [ "$k" -ne 0 ]; then echo "GOCACHE=$d ($k entries, e.g. $first)"; fi
+  }
+  gseen=""
   for h in /root /home/*; do
     [ -d "$h" ] || continue
-    for d in "$h/go/pkg/mod" "$h/.cache/go-build"; do
-      g=$((g+1))
-      if [ -L "$d" ]; then gp=$((gp+1)); echo "GOCACHE=$d (a symlink)"; continue; fi
-      [ -e "$d" ] || continue
-      gp=$((gp+1))
-      if [ ! -d "$d" ]; then echo "GOCACHE=$d (not a directory)"; continue; fi
-      mk=""
-      if [ "${d##*/}" = go-build ]; then
-        for m in README trim.txt; do
-          [ -e "$d/$m" ] || [ -L "$d/$m" ] || continue
-          if [ -L "$d/$m" ] || [ ! -f "$d/$m" ] || [ "$(stat -c %s "$d/$m")" -gt 4096 ]; then
-            echo "GOCACHE=$d/$m (a go marker that is not a small regular file)"
-          fi
-          mk="$mk -e $d/$m"
-        done
-      fi
-      # $mk (unquoted) is a list of "-e PATH" words, split on purpose
-      k="$(find "$d" -mindepth 1 2>/dev/null | grep -vxF -e /nonexistent $mk | wc -l)"
-      [ "$k" -eq 0 ] || echo "GOCACHE=$d ($k entries, e.g. $(find "$d" -mindepth 1 2>/dev/null | grep -vxF -e /nonexistent $mk | head -1))"
-    done
+    g=$((g+2))
+    gcheck mod "$h/go/pkg/mod"; gcheck build "$h/.cache/go-build"
+    gseen="$gseen|$h/go/pkg/mod|$h/.cache/go-build|"
   done
-  echo "GOCACHE_PATHS=$g GOCACHE_PRESENT=$gp"
+  for x in "mod:${GO_MODCACHE:-}" "build:${GO_BUILDCACHE:-}"; do
+    r="${x%%:*}"; d="${x#*:}"
+    case "$d" in ""|off) continue ;; /*) ;; *) echo "GOCACHE=$d (go env path is not absolute)"; continue ;; esac
+    case "$gseen" in *"|$d|"*) continue ;; esac
+    gx=$((gx+1)); gseen="$gseen|$d|"
+    gcheck "$r" "$d"
+  done
+  rm -f "$gt" "$ge"
+  echo "GOCACHE_PATHS=$g GOCACHE_PRESENT=$gp GOENV_EXTRA=$gx"
   awk -F: "\$2 !~ /^[!*]/ {print \"SHADOW=\" \$1}" /etc/shadow
   echo "HOMES=$n SHADOW_LINES=$(grep -c . /etc/shadow)"' 2>&1)"
 homes="$(sed -n 's/^HOMES=\([0-9]*\) .*/\1/p' <<< "$files")"
@@ -274,11 +355,14 @@ pf="$(sed -n 's/^PEM_FILES=//p' <<< "$files")"
 pem="$(sed -n 's/^PEM=//p' <<< "$files")"
 [ -z "$pem" ] || bad "PEM private key(s) in the image: ${pem//$'\n'/ }"
 gpaths="$(sed -n 's/^GOCACHE_PATHS=\([0-9]*\) .*/\1/p' <<< "$files")"
-gpres="$(sed -n 's/^GOCACHE_PATHS=[0-9]* GOCACHE_PRESENT=\([0-9]*\)$/\1/p' <<< "$files")"
-echo "go cache check ($img): ${gpaths:-?} path(s) checked (go/pkg/mod and .cache/go-build in /root and every /home/*), ${gpres:-?} present"
+gpres="$(sed -n 's/^GOCACHE_PATHS=[0-9]* GOCACHE_PRESENT=\([0-9]*\) .*/\1/p' <<< "$files")"
+gpx="$(sed -n 's/^GOCACHE_PATHS=.* GOENV_EXTRA=\([0-9]*\)$/\1/p' <<< "$files")"
+echo "go cache check ($img): ${gpaths:-?} default path(s) checked (go/pkg/mod and .cache/go-build in /root and every /home/*) + ${gpx:-?} from go env, ${gpres:-?} present"
 [ "${gpaths:-0}" -ge 4 ] || bad "the Go cache check examined too few paths (${gpaths:-?} < 4: two per home, at least /root and one /home/*)"
+gerr="$(sed -n 's/^GOCACHE_ERR=//p' <<< "$files")"
+[ -z "$gerr" ] || bad "the Go cache check could not read a cache (an unreadable cache is not an empty one): ${gerr//$'\n'/; }"
 gc="$(sed -n 's/^GOCACHE=//p' <<< "$files")"
-[ -z "$gc" ] || bad "Go module/build cache content in the image (the PEM and content scans skip these trees): ${gc//$'\n'/; }"
+[ -z "$gc" ] || bad "Go module/build cache content in the image (the PEM and content scans skip large and deep files there): ${gc//$'\n'/; }"
 
 # 4. bare run through the real entrypoint
 bare="$(docker run --rm --network none -w /tmp "$img" bash -c '
@@ -290,7 +374,7 @@ grep -qxF "IDENT=$PLACEHOLDER_IDENT" <<< "$bare" || bad "bare-run commit identit
 grep -qx 'GPGSIGN=unset' <<< "$bare" || bad "commit signing is on in a bare run: $(grep '^GPGSIGN=' <<< "$bare")"
 
 # --secrets: Trivy (the version CI pins) over every layer's file contents + the config
-scanned="history=$nhist env/labels=$nenv homes=${homes:-?} config-files=${cf:-?}(homes ${cfh:-?}) pem-files=${pf:-?} go-cache-paths=${gpaths:-?} shadow=${shl:-?}"
+scanned="history=$nhist env/labels=$nenv homes=${homes:-?} config-files=${cf:-?}(homes ${cfh:-?}) pem-files=${pf:-?} go-cache-paths=${gpaths:-?}+${gpx:-?} shadow=${shl:-?}"
 if [ "$secrets" -eq 1 ]; then
   cfgdir="$(cd "$(dirname "$0")/.." && pwd)"
   wf="$cfgdir/.github/workflows/main.yml"

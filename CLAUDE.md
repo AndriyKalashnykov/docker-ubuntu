@@ -166,23 +166,30 @@ containers `auth.json`, helm registry `config.json`, terraform
 private keys, anything in `.ssh` but config/known_hosts/*.pub) and `/etc/ssh` host
 keys; an email, token shape or credential assignment in the CONTENTS of small config
 files (`find -maxdepth 4` from `/root`, `/home`, `/etc/skel`, `/etc/profile.d` — at
-most three levels below a home, e.g. `~/.config/go/env` — minus toolchain/cache trees
-and the shipped `scripts/`; plus `/etc/environment`, `/etc/gitconfig`; it prints how
+most three levels below a home, e.g. `~/.config/go/env` — minus mise installs,
+Maven/NuGet package caches, the .NET tool dir and the shipped `scripts/`; `~/.cache`
+and `~/go/pkg` are scanned; plus `/etc/environment`, `/etc/gitconfig`; it prints how
 many files it scanned in all, in `/root` + `/home` and in `/etc`, and fails when the
 homes contribute fewer than `CONTENT_HOME_MIN=8`); a PEM or PGP private key in a
 small text file under `/etc`, `/root` or `/home` (no exceptions, so an image that
-pulls in `ssl-cert` fails on its snakeoil key); content in a Go cache those scans
-prune (`go/pkg/mod` and `.cache/go-build` in `/root` and every `/home/*` must be
-absent or empty real directories; go-build may keep only the README and trim.txt
-that `go clean -cache` writes back, as regular files ≤ 4096 B; fails when fewer
-than 4 such paths were checked); an unlocked
+pulls in `ssl-cert` fails on its snakeoil key; pruned, so left to the Trivy
+`--secrets`/CI scan: the same mise/Maven/NuGet/.NET trees); content in a Go cache
+(`go/pkg/mod` and `.cache/go-build` in `/root` and every `/home/*`, plus the image
+user's `go env GOMODCACHE GOCACHE` when they differ, asked offline through the
+entrypoint and without it, must be absent or empty real directories; go-build may
+keep only the README (≤ 4096 B, no key/token header) and trim.txt (one line of
+digits) that `go clean -cache` writes back; a failed find is a failure, not an
+empty cache; fails when fewer than 4 default paths were checked); an unlocked
 `/etc/shadow` account; or a bare run whose commit is not unsigned-placeholder.
-`make smoke-red` has a failing `pi-*` case (39, plus the `pi-healthy`,
-`pi-env-pwd-ok` and `pi-gomod-empty-ok` pass controls) for 12 of
-check-public-image.sh's 25 `bad` sites — every content check (the Go cache one by
-`pi-gomod-pem` and `pi-gobuild-cache`); the real Trivy `--secrets` case runs only
-with the CI-pinned trivy on PATH (else it is a SKIP); the probe-did-not-run guards
-(including the homes floor and the Go cache path floor), the bare-run commit checks (COMMIT/IDENT/GPGSIGN), the
+`make smoke-red` has a failing `pi-*` case (43, plus the `pi-healthy`,
+`pi-env-pwd-ok` and `pi-gomod-empty-ok` pass controls) for 13 of
+check-public-image.sh's 29 `bad` sites — every content check (the Go cache one by
+`pi-gomod-pem`, `pi-gobuild-cache`, `pi-gobuild-marker` and `pi-goenv-cache`; a key
+under `~/.cache`/`~/go/pkg` by `pi-cache-pem`) and the Go cache path floor
+(`pi-no-home`); the real Trivy `--secrets` case runs only
+with the CI-pinned trivy on PATH (else it is a SKIP); the other probe-did-not-run guards
+(including the homes floor and the go env probe), the Go cache read-error and go env
+path checks, the bare-run commit checks (COMMIT/IDENT/GPGSIGN), the
 trivy-missing/unreadable-pin preconditions and the `SECRET_VARS` parse (exit 2) have
 no case.
 

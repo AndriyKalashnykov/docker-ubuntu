@@ -88,6 +88,10 @@ RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
 # (measured: exit 6, DNS) leaves the log empty, and only curl's own error names it.
 # --retry 3 --retry-all-errors: curl retries the script download itself (any
 # failure, 1/2/4 s back-off) before the loop sees it; base's curl 8.18.0 has the flag.
+# --max-time 120 bounds one hung transfer. Downloaded to a file (-o), then run: a
+# curl retry into a PIPE splices the failed attempt's partial body in front of the
+# full one (measured, curl 8.18.0: "echo FULL-BOecho FULL-BODY-LINE-1"), and sh
+# would run that; with -o curl truncates the file before each retry (measured).
 # A retry re-runs the whole script (read at get.docker.com commit 8ad27bd): it
 # rewrites docker.list and the key and re-runs apt-get install, so a re-run is
 # idempotent; it warns and sleeps 20 s only when `docker` already exists
@@ -95,8 +99,9 @@ RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
 # command (simulated: 410 packages, no docker* or podman-docker), and apt fetches
 # every .deb before dpkg runs, so an attempt that failed on a fetch leaves none.
 RUN . /usr/local/lib/docker-ubuntu/apt-retry.sh \
-    && until { curl -fsSL --show-error --retry 3 --retry-all-errors https://get.docker.com/ | sudo sh; } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
+    && until { curl -fsSL --show-error --retry 3 --retry-all-errors --max-time 120 -o /tmp/get-docker.sh https://get.docker.com/ && sudo sh /tmp/get-docker.sh; } >"$APT_RETRY_LOG" 2>&1; do apt_retry_wait "$?"; done \
     && apt_retry_done \
+    && rm -f /tmp/get-docker.sh \
     && sudo usermod -aG docker $USER_NAME \
     && rm -rf /var/lib/apt/lists/*
 
@@ -145,7 +150,14 @@ WORKDIR /home/$USER_NAME
 # images (which ADD tools via ~/.config/mise/conf.d/<img>.toml; this config wins on a conflict).
 ENV MISE_DATA_DIR="/home/$USER_NAME/.local/share/mise"
 ENV PATH="/home/$USER_NAME/.local/bin:/home/$USER_NAME/.local/share/mise/shims:$PATH"
-RUN curl -fsSL https://mise.run | MISE_VERSION=$MISE_VERSION sh
+# curl retries the installer download itself (--retry-all-errors: a reset, a 5xx,
+# a timeout; --max-time bounds one hung transfer); the installer's own GitHub
+# download of the pinned mise release is its business (not retried here). To a
+# file, then run, never `| sh`: a retry into a pipe splices the failed attempt's
+# partial body in front of the full one (see the get.docker.com RUN above).
+RUN curl -fsSL --show-error --retry 3 --retry-all-errors --max-time 60 -o /tmp/mise-install.sh https://mise.run \
+    && MISE_VERSION=$MISE_VERSION sh /tmp/mise-install.sh \
+    && rm -f /tmp/mise-install.sh
 COPY --chown=$USER_UID:$USER_GID .mise.toml /home/$USER_NAME/.config/mise/config.toml
 # downloads-cas holds mise's download archives (~456 MB measured); nothing installed
 # links to them, so they go in this same RUN (a later RUN would not shrink the image).
@@ -171,7 +183,14 @@ COPY --chown=$USER_UID:$USER_GID ./profile/ /home/$USER_NAME/
 # Scanned keys are compared with GitHub's published fingerprints (documented
 # constants, https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints);
 # a mismatch fails the build instead of baking an attacker's key into a published image.
-RUN ssh-keyscan -t ed25519,rsa,ecdsa github.com > /home/$USER_NAME/.ssh/known_hosts 2>/dev/null \
+# The scan is retried (3 attempts, 10 then 20 s apart, -T 10 per attempt) until it
+# returns all three key types; the fingerprint check below still decides.
+RUN for i in 1 2 3; do \
+      if ssh-keyscan -T 10 -t ed25519,rsa,ecdsa github.com > /home/$USER_NAME/.ssh/known_hosts 2>/dev/null \
+         && [ "$(grep -c . /home/$USER_NAME/.ssh/known_hosts)" -ge 3 ]; then break; fi; \
+      if [ "$i" -eq 3 ]; then echo "ssh-keyscan github.com: no complete answer after 3 attempts" >&2; exit 1; fi; \
+      echo "ssh-keyscan github.com: attempt $i/3 incomplete; retrying in $((i * 10))s" >&2; sleep $((i * 10)); \
+    done \
     && test "$(ssh-keygen -lf /home/$USER_NAME/.ssh/known_hosts | awk '{print $2}' | sort | tr '\n' ' ')" \
          = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s " \
     && chmod -R go-w /home/$USER_NAME \

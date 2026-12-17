@@ -29,8 +29,10 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
+        # net: internal-retry actions/checkout src/git-command-manager.ts runs git fetch through retry-helper.ts (3 attempts, 10-20 s apart)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Check .NET SDK support lines
+        # net: internal-retry scripts/check-dotnet-support.sh fetches releases-index.json with curl --retry --retry-connrefused --retry-all-errors
         run: make check-dotnet-support

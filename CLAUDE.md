@@ -14,7 +14,7 @@ All workflows go through the Makefile (`make help` lists every target):
 ```bash
 make check-env        # Verify docker is installed; .env/.env.example must parse as .env data and set no secret
 make check-host-paths # (prerequisite of every run-*) refuse whitespace or * ? [ in a host path run-* mounts (WORKSPACE included)
-make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see) + docker-pull-retry-test (stub-docker fixtures of the lint-image pull retry) + check-apt-retry (every apt or get.docker.com RUN runs inside the apt-retry loop; its rules and the forms it cannot see: "apt-retry" under Cross-cutting build mechanics) + check-apt-retry-test (fixture tests incl. the real tree reverted)
+make lint             # pinned hadolint image over base/java/go/dotnet Dockerfiles (.hadolint.yaml) + script +x check + check-env-test (RED-proves the .env loader and make's own guards) + check-dotnet-support fixture tests + check-image-wiring (every `*/.mise.toml` dir has its `smoke-DIR` target in `ci`, a smoke-image step in build-images.yml, an `images` paths-filter entry in main.yml, and, when a FROM uses an ARG without a non-empty default, `# check=skip=InvalidDefaultArgInFrom` in its Dockerfile's leading parser-directive block; a directive BuildKit would refuse fails too) + check-image-wiring-test (fixture corpus of the BuildKit directive grammar measured on v0.35.2, required-ness, file states and end-to-end cases; `scripts/check-image-wiring-test.sh --measure`, local only, re-derives the grammar table and the required-ness verdicts against the daemon after a BuildKit bump) + check-smoke-dr (every container smoke-image.sh starts or creates goes through its labelled `dr` wrapper; its header lists the forms it cannot see) + docker-pull-retry-test (stub-docker fixtures of the lint-image pull retry) + retry-test / docker-push-retry-test / install-tool-test (fixtures of scripts/retry.sh, the push and idempotent-publish wrappers, the Trivy/cosign installer) + check-net-retry (+ check-net-retry-test: every workflow step declares its network handling; see "Network retries" under CI) + check-apt-retry (every apt or get.docker.com RUN runs inside the apt-retry loop; its rules and the forms it cannot see: "apt-retry" under Cross-cutting build mechanics) + check-apt-retry-test (fixture tests incl. the real tree reverted)
 make actionlint       # pinned actionlint image over .github/workflows
 make renovate-validate# pinned renovate image: validate renovate.json
 make smoke-base|smoke-java|smoke-go|smoke-dotnet  # build the image, run every mise tool in it, assert its pinned version
@@ -64,10 +64,13 @@ in the Makefile, tag@digest, `--network none`, `--pull never`), so local and CI 
 They are not pulled from Docker Hub (anonymous CI pulls there were refused on 2026-12-16):
 `*_IMAGE` = `ghcr.io/hadolint/hadolint`, `mirror.gcr.io/rhysd/actionlint`,
 `ghcr.io/renovatebot/renovate` at the same tag@digest, made local first by
-`scripts/docker-pull-retry.sh` (3 attempts, waits 10/30 s, `DOCKER_PULL_ATTEMPTS`/
-`DOCKER_PULL_WAITS`; an error containing `not found`/`manifest unknown` is permanent
-and stops at once; no pull when present; fixtures `make docker-pull-retry-test`, in
-lint). The `# renovate:` depNames stay the Docker Hub names: Renovate gets release
+`scripts/docker-pull-retry.sh` (on `scripts/retry.sh`: 3 attempts, waits 10/30 s,
+300 s per attempt, `DOCKER_PULL_ATTEMPTS`/`DOCKER_PULL_WAITS`/
+`DOCKER_PULL_ATTEMPT_TIMEOUT`; an error containing `not found`, `manifest unknown`,
+`denied`, `unauthorized` or `toomanyrequests` is permanent: exit 3 at once (with
+`--retry-rate-limit`, used only by publish-image.sh's GHCR reuse pull,
+`toomanyrequests` is retried); no pull when present; fixtures `make
+docker-pull-retry-test`, in lint). The `# renovate:` depNames stay the Docker Hub names: Renovate gets release
 timestamps only from Docker Hub (measured), so a ghcr/mirror depName would leave every
 `minimumReleaseAge`-held update pending for ever. mirror.gcr.io serves only tags it
 has cached and answers an uncached one with 429. `make delete-*` / `make cleanup` remove images
@@ -443,7 +446,8 @@ arbitrary uid still runs the command.
   `UBUNTU_VERSION` (Makefile, passed `--build-arg`), `MISE_VERSION` (base Dockerfile
   `ARG`), the host-side lint images `HADOLINT_VERSION`/`ACTIONLINT_VERSION`/
   `RENOVATE_VERSION` (Makefile, tag@digest), the CI Trivy CLI `TRIVY_CLI_VERSION`
-  (`main.yml` `env:`, handed to `build-images.yml` as an input) and the CI SBOM
+  (`main.yml` `env:`, handed to `build-images.yml` as an input), the CI cosign CLI
+  `COSIGN_VERSION` (`build-images.yml` job `env:`) and the CI SBOM
   generator `SBOM_GENERATOR` (`build-images.yml` job `env:`, tag@digest). The lint tools are not in mise because the `.mise.toml` files are
   image manifests installed INTO the images. Java/Maven/Go/.NET and every other in-image tool
   version live in the `.mise.toml` files — do NOT add language version vars back to the
@@ -473,7 +477,7 @@ arbitrary uid still runs the command.
   2026-12-16, PR #367: 16 lookups gave 9 distinct first addresses on the host,
   91.189.91.83 first in 3; 9 distinct and 0 in a container), so a per-retry
   backend pin is not needed. Worst case 4 RUNs ×
-  210 s = 14 min of sleep; the build job's `timeout-minutes: 60` covers it (longest
+  210 s = 14 min of sleep; the build job's `timeout-minutes: 120` covers it (longest
   measured green job 21m48s). The get.docker.com download also has curl's own
   `--retry 3 --retry-all-errors` (a curl error has no mirror pattern, so the loop
   would not retry it). A retry re-runs the whole get.docker.com script; it warns
@@ -515,13 +519,13 @@ pushed. Jobs: `changes` (dorny/paths-filter: `images` =
 base/java/go/dotnet/scripts/Makefile/.env.example/.gitignore/.hadolint.yaml/.trivyignore*/trivy.y*ml/trivy-secret.y*ml/main.yml/build-images.yml and `*/.mise.toml`, `*/Dockerfile` (a new image dir),
 `dotnet` = dotnet/**, scripts/check-dotnet-support.sh, Makefile, main.yml, build-images.yml;
 `sbom` = build-images.yml (PR SBOM attestation, below);
-`config` = renovate.json/Makefile/workflows; `docs` = docs/** (README.md is not in it: no gate reads it; runs
+`config` = renovate.json/Makefile/workflows/.github/actions/check-net-retry scripts; `docs` = docs/** (README.md is not in it: no gate reads it; runs
 static-check only: check-env-test reads `OPTIN_SEE`'s file); changes outside these
 paths (LICENSE, …) skip every image/config gate; the secret scan always runs) →
 `static-check` (images or docs; ci-pass requires it to succeed then) (`make lint`, incl. the offline check-dotnet-support fixture tests; Trivy fs vuln scan, which therefore runs only when `images` is true), `secrets` (Trivy fs secret scan of the whole tree,
 all severities, NO path filter; `trivy.yaml` → `trivy-secret.yaml` disables Trivy's
 builtin `markdown` allow rule so *.md files are scanned too) and `config-check`
-(`make actionlint` + `make renovate-validate`; needs only `changes` and gates only
+(`make actionlint` + `make renovate-validate` + `make check-net-retry check-net-retry-test`; needs only `changes` and gates only
 `ci-pass`) → `build-pr` (pull_request; token `contents: read`) OR `build-publish`
 (push to main or a `v*` tag; `packages: write` + `id-token: write`). Both need
 `changes`, `static-check` AND `secrets` (owner decision: nothing builds or publishes
@@ -567,6 +571,162 @@ back by the signed digest (`docker buildx imagetools inspect <ref>@<digest> --fo
 as `null`) and requires > 100 packages. A PR run builds with the attestation but
 cannot read the SBOM back (no registry copy), so its content is checked only after
 the push.
+**Network retries (one loop, declared per step).** The retry loop is
+`scripts/retry.sh` (`RETRY_ATTEMPTS` 3, `RETRY_WAITS` "10 30", `RETRY_ATTEMPT_TIMEOUT`
+600 s, `RETRY_KILL_GRACE` 30 s: each attempt runs under `timeout
+--kill-after=<grace>`, in the background of a small wrapper that writes timeout's
+pid (its process group) to a pid file and, once timeout returns, KILLs whatever is
+left of that group: neither uutils coreutils' timeout (Ubuntu 26.04's default) nor
+GNU's (`gnutimeout`) does that when the direct child exits on the TERM (no KILL is
+sent then), so a TERM-ignoring grandchild kept tee's pipe open and hung the
+attempt under both (measured: `timeout -k 2 1 bash -c 'sh -c "trap \"\" TERM;
+sleep 15" & sleep 15' | cat` held the pipe 15 s under uutils 0.10.0 and GNU 9.7);
+retry-test (in `make lint`) runs that shape and its other real-timeout cases once
+per implementation found and prints each one's `timeout --version`. A 124/137 is
+reported as "attempt timed out" only when the attempt ran its full limit, and bash's
+"Killed" job notice is kept out of the reported last line. INT/TERM to retry.sh
+kills the attempt's whole process group (a signal before the pid file exists: it
+polls 1 s, then TERMs the wrapper, which forwards TERM to the group, also when the
+TERM came before it forked timeout) and exits 130/143; attempt 1 consumes
+stdin, so a retried command must make its own input (check-net-retry refuses a
+pipe into a helper); a DENYLIST: everything is retried
+except the caller's `--permanent` ERE, exit 3, and `--expect` (an answer such as
+"not found", exit 4); exhaustion exits 1, a usage or bad knob 2; worst case =
+attempts x (timeout + grace) + the waits; apt-retry.sh is an allowlist by design,
+see its header). Under GitHub Actions every retried attempt prints
+`::warning title=<--title, default retry>::` (`%`, CR, LF escaped) and success
+prints `attempts=N`; static-check's "Self-test retry annotations" step makes its
+first attempt fail with `--title retry-selftest` and FAILS unless that warning line
+is in the captured stderr. Wrappers: `docker-pull-retry.sh`, `docker-push-retry.sh`
+(300 s per attempt; its knobs `DOCKER_PUSH_*` are validated under their own names,
+exit 2; the digest is the push's own `<tag>: digest:` line, exactly one, and must be
+a local RepoDigest), `publish-image.sh` and `install-tool.sh` (below).
+**What is and is not retried, per CI step** (the `# net:` marker of each step is the
+record): through the helpers: the Trivy and cosign installs, the Trivy DB prefetch,
+the base reuse, the GHCR login (a retry.sh `docker login --password-stdin`;
+docker/login-action has no retry), every publish, every cosign sign and every SBOM
+read-back. On the tool's own retry (`internal-retry`, evidence in the marker):
+actions/checkout (git fetch, 3 attempts), the GHCR write probe (curl `--retry 3
+--retry-all-errors --max-time 30`), `make lint`/`actionlint`/`renovate-validate`
+(their image pull goes through docker-pull-retry.sh), the .NET support-line check
+(curl `--retry`), and the image build steps (for their RUN downloads only).
+Duplicated step (contract (c)3, a `uses:` action cannot run under retry.sh):
+dorny/paths-filter: attempt 1 `continue-on-error: true`, then a step that waits
+15 s and prints `::warning title=retry::`, then attempt 2 only `if:
+steps.filter.outcome != 'success'` (same filters, by YAML anchor; each attempt
+`timeout-minutes: 2`, so a hung attempt 1 still leaves room for attempt 2 inside
+the job's 6 min); the `changes`
+outputs take `filter || filter2`, and a second failure fails `changes` and so
+ci-pass. Single-shot, accepted: cleanup-runs.yml's `gh run list/delete` (weekly
+housekeeping). NOT
+retried and not declared anywhere: BuildKit's own `FROM` and SBOM-generator pulls
+inside `docker build` (BACKLOG.md). `install-tool.sh [--verify-signature] <trivy|
+cosign> <vX.Y.Z>` replaces trivy-action's single-shot setup and cosign-installer (retried, no --max-time):
+every download through retry.sh (3 attempts, waits 5/15 s, a ::warning per retry,
+HTTP 404 permanent; per attempt one curl with its own retry off, `--max-time 90`,
+a stall guard, retry.sh's timeout = max-time + 15 s: 350 s per download; curl's
+`--retry-max-time 60` under `--max-time 120` meant a transfer that hit --max-time
+was never retried, measured), sha256 against the release's checksums file, the
+version asserted (`trivy --version` / `cosign version`), knobs `INSTALL_TOOL_*`. Trust: static-check and secrets install trivy with integrity only
+(the checksums file comes from the same release, as the action's own setup does);
+the build job installs cosign first (integrity only, a step down from
+cosign-installer's bootstrap verification: the header says why) and then trivy with
+`--verify-signature`, which checks the checksums file's Sigstore bundle with `cosign
+verify-blob` against Trivy's release workflow identity. `COSIGN_VERSION` (job env in
+build-images.yml) is Renovate-tracked, 7-day hold, no automerge.
+`publish-image.sh <repo> <version> sha-<7>` (then, after signing,
+`publish-image.sh --tags-only <repo> sha-<7> <floating...>`; a key other than
+`sha-<7 hex>` is refused, exit 2, in every mode): if `sha-<7>` is in GHCR
+the run pushes nothing and reuses that digest, but only when its
+`org.opencontainers.image.revision` label (set by every CI build to `GITHUB_SHA`)
+equals `PUBLISH_REVISION` (default `GITHUB_SHA`); else it uploads once as `sha-<7>`
+(the local image must carry that revision AND `org.opencontainers.image.title` =
+the repo's last path segment: every CI build passes its own `--label` flags, and a
+variant without them would inherit base's labels, whose revision is the same
+commit, so only the per-image title makes the check per image). `sha-<7>` is
+uploaded once per commit; a re-run never re-uploads it. The floating tags (`26.04`,
+`latest`) move only from `refs/heads/main` and only FORWARD: per tag, its current
+digest's revision label must be an ancestor of, or equal to, `PUBLISH_REVISION`
+(`gh api repos/<PUBLISH_REPO>/compare/<cur>...<this> --jq .status` under retry,
+`ahead`/`identical`; GH_TOKEN = the job token; not `git merge-base`, the checkout
+is depth 1); an absent tag or one without the label moves; `behind`, `diverged` or
+an unknown commit (HTTP 404/422) keeps it with `::warning title=publish::`, but a
+404/422 reads as "unknown" only after `gh api repos/<PUBLISH_REPO>/commits/<this>`
+returned this run's own commit (any failure there fails the run), and an image
+config with no config object fails instead of reading as "no label". Then it
+is pointed at the digest registry-side with `imagetools create` and read back
+(`REGISTRY_READBACK_ATTEMPTS` 3, `REGISTRY_READBACK_WAIT` 5 s). build-images.yml
+pushes `sha-<7>`, cosign-signs that digest, and only then runs `--tags-only`
+with the signed digest as `PUBLISH_EXPECT_DIGEST` (required there; it refuses an
+absent `sha-<7>`, and exits 1 before writing any tag when `sha-<7>` is at another
+digest), then checks it printed the signed digest, so in CI `26.04`/`latest` never
+name an unsigned digest. A local `make push-*` with `ALLOW_LOCAL_PUSH=1` writes an
+unsigned `26.04` directly. The push call refuses any tag after `sha-<7>` (exit 2),
+so floating tags move only through `--tags-only`, after signing. A failed base move
+skips every later step except the `if: always()` cleanups (Disk usage, Log out of
+GHCR): java's move, dotnet and go are skipped; a rerun completes them. The old rule ("only
+while this commit is the remote head of the ref") moved tags backwards for an older
+commit's re-run and left `latest` stale when a docs-only commit landed mid-publish. Only a registry answer ending in `: not found` or
+holding `manifest unknown` is "absent"; any other failure stops. Registry reads use
+`REGISTRY_READ_ATTEMPTS`/`_WAITS`/`_ATTEMPT_TIMEOUT`/`_KILL_GRACE` (validated, exit
+2). `--reuse-local` pulls a published base by digest and tags it as the variants'
+FROM before the build, so a re-run builds on the base users have. The arms that run
+only on a re-run or a race (reuse, label refusal, not-head) are proven by fixtures
+(`docker-push-retry-test`, with stub docker and gh) and one local registry:2 run
+(before the compare rule), not by CI. A published
+digest whose SBOM check fails is already pushed and signed; a re-run reuses it, so
+the fix needs a new commit. The publishing job (`build-publish`) is in the fixed
+concurrency group `publish-ghcr` (cancel-in-progress false; PR runs are not in it):
+GitHub keeps one pending job per group, so a third queued publish replaces the
+second, which ends `cancelled`. A final `if: always()` step runs `docker logout
+ghcr.io`. Every wrapped step's comment carries its budget arithmetic (< its
+`timeout-minutes`; job timeouts are the sum of their steps': static-check 52,
+secrets 30, config-check 30; build job 130, its arithmetic in build-images.yml).
+`scripts/check-net-retry.sh` (in lint AND in config-check, whose `config` filter
+holds the workflows, `.github/actions/**`, the Makefile and the gate's own scripts;
+fixtures `check-net-retry-test`) requires a `# net: none|retry-helper|internal-retry
+<evidence>|single-shot <reason>` marker as the FIRST line inside every workflow (and
+`.github/actions/**/action.yml`) step (every list item of a `steps:` list is a step;
+one with no unquoted block-style `run:`/`uses:` key, a quoted key or a flow mapping
+fails), a helper call at a command position of every `retry-helper` step's run:
+script (not in an assignment, not as an argument, not inside a quoted string
+unless in a `$(…)` within double quotes; the run: script read from a block, a
+plain scalar folded over its continuation lines, or `run :`; a multi-line quoted
+scalar, a one-line double-quoted one holding a backslash, and text after a closing
+quote other than ` # comment` are refused; a helper inside `$(…)`, backticks or
+`( )` covers only what is inside them; `$'…'` is modelled as quoting; a heredoc
+body ends at its terminator, so its quotes cannot desync the code after it (the
+delimiter's quotes and backslashes removed as bash does: `E"O"F` is EOF); a body
+fed to a shell word is scanned as code, any other line by line as data, which a
+helper inside cannot satisfy for retry-helper, the Trivy prefetch or the counts;
+only an unterminated body runs on to the end; `<<` inside `$(( ))` is a shift),
+no pipe into a helper, the Trivy install (`install-tool.sh … trivy`) before every
+trivy-action (a trivy-action with no `scanners:` counts as a vuln scan), and refuses
+a `steps` key it cannot parse (quoted, anchored, flow) or a `runs-on:` file with zero
+parsed steps. Its BACKSTOP (the marker is the control): over every `run:` script and
+Makefile recipe, a network command at a command position (after `FOO=1`, `sudo`,
+`if`/`then`, `!`, `timeout N`, `command`/`exec`/`env`/`xargs`, an absolute path, or
+as `$(DOCKER)`/`${DOCKER}`/`$DOCKER`) fails unless a helper runs it earlier in the
+same command: in workflows `docker [image] push|pull|login`, `docker buildx
+imagetools`, `cosign sign*|verify*`, crane, oras, skopeo, `helm push|pull`, wget and
+curl without `--retry N` (N >= 1); an echo/printf holding `$(` or a backtick is
+scanned; in the Makefile `docker push|pull` (the `define run-image` pull of an
+absent image is exempt by name: interactive, local-only); in every `scripts/*.sh`
+except `retry.sh`, `docker-push-retry.sh`, `docker-pull-retry.sh` (they run the
+tool themselves) and the `*-test.sh` harnesses, the same list at a strict command
+position (also a case arm's `) `, `nohup`/`stdbuf`, `"docker"`, `'docker'`, `\docker`; never inside a
+quoted string) (it prints scripts scanned N of M and their non-comment lines, and
+fails closed on 0 lines). Relative `--workflows`/`--makefile`/
+`--scripts` are the caller's paths. Its header lists what it cannot see (whether a
+declaration is true, a tool not on the list, `run: make X` beyond the Makefile
+scan, a tool inside a quoted `bash -c` in a script, the test harnesses).
+In the images: the mise.run and get.docker.com curls retry with `--max-time` into
+a FILE, then run it (a curl retry into `| sh` splices the failed attempt's partial
+body in front of the full one: measured, curl 8.18.0), the github.com `ssh-keyscan` retries 3x
+before its fingerprint check, and go's `mise install` retries up to 3 times on a
+network form in its output (`Get "<url>": EOF`, connection reset, i/o or TLS
+timeout, DNS failure, 502/503/504) or a bounded-out attempt (`timeout 900`, rc
+124/137): go does not retry a GOPROXY fetch (measured, go 1.27.5).
 At trivy 0.77.0 `--scanners secret` reports image-config secrets with or without
 `TRIVY_IMAGE_CONFIG_SCANNERS: secret` (measured); the env var stays on every image
 secret step as a belt, and the canary does not test it. `ci-pass` (the single
@@ -590,7 +750,8 @@ ship stale packages behind a green scan. Push happens on every `push` event (mai
 tags; PRs build+scan but don't push/sign). `cleanup-runs.yml` prunes old runs via `gh`. `ubuntu-latest` is Ubuntu 26.04 (run 49894251570, 2026-12-16). Renovate
 (`renovate.json`) updates the Ubuntu tag (+ its pinned digest), Action SHAs, the mise
 ARG, every mise-pinned tool, the Makefile lint images (tag + digest), the CI Trivy
-CLI (`TRIVY_CLI_VERSION`) and the CI SBOM generator (`SBOM_GENERATOR`, tag + digest).
+CLI (`TRIVY_CLI_VERSION`), the CI cosign CLI (`COSIGN_VERSION`) and the CI SBOM generator
+(`SBOM_GENERATOR`, tag + digest).
 java has its own Renovate group (`java temurin`), separate
 from the `mise tools` group; the .NET SDK lines have theirs (`dotnet sdk`, 3-day hold,
 majors disabled, tracked by the per-line `# renovate:` regex manager because the mise

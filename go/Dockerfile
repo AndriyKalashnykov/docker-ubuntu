@@ -60,7 +60,30 @@ COPY --chown=$DEV_UID:$DEV_GID .mise.toml /home/$DEV_USER/.config/mise/conf.d/go
 # image never needs (measured: module cache 1.1 GB, build cache 730 MB) and mise's
 # download archives (see base/Dockerfile), then re-creates the empty, user-owned
 # ~/go/pkg/mod (a volume mount point, see README).
-RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/go.toml" && mise install --yes && mise reshim \
+# `mise install` is retried (3 attempts, 20 then 40 s apart) only on a network error
+# in its output: the `go:` tools are `go install`ed, and go fetches modules from
+# GOPROXY single-shot (measured, go 1.27.5: one connection reset -> `Get "<url>":
+# EOF`, exit 1, no second request), while mise's own downloads already retry
+# (http_retries=3). The patterns are network forms only: an EOF only as the answer
+# to a `Get "<url>"` (a parse error's "unexpected EOF" is not one), `connection
+# reset`, `i/o timeout`, `TLS handshake timeout`, a failed DNS lookup, or a 502/503/
+# 504 status word; a compile error or a bad pin has none and fails at once. Each
+# attempt is bounded (timeout 900 s, then KILL 30 s later: a hung module fetch would
+# otherwise hold the build until the job timeout), and a bounded-out attempt (rc 124
+# or 137) is retried too. Constants for the image build, not tunables (as
+# apt-retry's): worst case 3 x 930 + 20 + 40 = 2850 s.
+RUN mise trust "/home/$DEV_USER/.config/mise/conf.d/go.toml" \
+    && for i in 1 2 3; do \
+         rc=0; timeout --kill-after=30 900 mise install --yes > /tmp/mise-install.log 2>&1 || rc=$?; \
+         cat /tmp/mise-install.log; \
+         if [ "$rc" -eq 0 ]; then break; fi; \
+         if [ "$i" -eq 3 ] || { [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ] \
+              && ! grep -qE 'Get "[^"]*": (unexpected )?EOF|connection reset by peer|i/o timeout|TLS handshake timeout|no such host|[Tt]emporary failure in name resolution|(^|[^0-9])50[234] (Bad Gateway|Service Unavailable|Gateway Time-?out)' /tmp/mise-install.log; }; then \
+           echo "mise install failed (attempt $i/3, exit $rc), not retrying" >&2; rm -f /tmp/mise-install.log; exit 1; \
+         fi; \
+         echo "mise install: network error or timeout (exit $rc) on attempt $i/3; retrying in $((i * 20))s" >&2; sleep $((i * 20)); \
+       done \
+    && rm -f /tmp/mise-install.log && mise reshim \
     && mise exec go -- go clean -cache -modcache \
     && rm -rf "/home/$DEV_USER/.cache/mise/downloads-cas" \
     && mkdir -p "/home/$DEV_USER/go/bin" "/home/$DEV_USER/go/pkg/mod"

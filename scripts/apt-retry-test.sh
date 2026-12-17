@@ -77,9 +77,8 @@ fi
 echo "ok    from_image (mirror.gcr.io/library/ubuntu:…, plain ubuntu:…, unresolved digest refused)"
 IMG="$(from_image base/Dockerfile)" || exit 2
 echo "image: $IMG"
-if ! docker image inspect -- "$IMG" >/dev/null 2>&1; then
-  docker pull -- "$IMG" >&2
-fi
+# Retried, and no pull when present (scripts/docker-pull-retry.sh checks presence).
+"$ROOT/scripts/docker-pull-retry.sh" "$IMG" || exit 2
 
 TMP="$(mktemp -d)"
 LABEL="apt-retry-test=$$"

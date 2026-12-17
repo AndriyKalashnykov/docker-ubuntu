@@ -6,7 +6,7 @@
 # job's token, and a called job that asks for more than its caller grants is a
 # startup failure. So a PR run builds, smokes and scans with a token that cannot
 # push or sign (the GHCR probe step below checks that against GHCR itself).
-# Every publish step (login, push, cosign, SBOM check) gates on `inputs.publish`, never
+# Every publish step (login, push, cosign, SBOM check, floating-tag move) gates on `inputs.publish`, never
 # on the event name, so the caller's permission split and the publish gate are one
 # decision.
 #
@@ -51,8 +51,20 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    # 60 = longest measured green job 21m48s (2026-12-16) + 4 apt-retry RUNs x 210 s sleep (30+60+120) = 14 min, + their re-attempts
-    timeout-minutes: 60
+    # Budgets: every wrapped step's worst case (every attempt timing out, kill
+    # grace and waits included) is in its comment and is below its own
+    # timeout-minutes. The job:
+    #      22 min  longest measured green job (21m48s, 2026-12-16)
+    #    + 14 min  4 apt-retry RUNs x 210 s of sleep (30 + 60 + 120)
+    #    + 48 min  ONE wrapped step at its full budget: the largest is go's
+    #              `mise install` loop (go/Dockerfile: 3 x 930 + 60 = 2850 s); the
+    #              largest publish step (a floating-tag move) is 1730 s (below)
+    #    + 31 min  the Trivy install step at its full budget (1825 s, below)
+    #    + 11 min  the waits of the other wrapped steps (login, sign, SBOM reads,
+    #              cosign install), which take seconds when green
+    #    = 126 -> 130 min. Several steps all exhausting at once is an outage,
+    #    which this job timeout then ends.
+    timeout-minutes: 130
     env:
       REGISTRY: ghcr.io
       TRIVY_CLI_VERSION: ${{ inputs.trivy-version }}
@@ -74,17 +86,35 @@ jobs:
       # Many Requests" (measured), so on a bump PR a 429 means "not mirrored yet".
       # renovate: datasource=docker depName=docker/buildkit-syft-scanner
       SBOM_GENERATOR: 1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+      # cosign CLI for keyless signing and for verifying the Trivy release's
+      # signature, installed by scripts/install-tool.sh (retried, --max-time
+      # bounded, sha256-checked) instead of sigstore/cosign-installer, whose
+      # downloads have no --max-time. The version cosign-installer v4.1.4 pinned
+      # (its `cosign-release` default). Held 7 days by renovate.json.
+      # renovate: datasource=github-releases depName=sigstore/cosign
+      COSIGN_VERSION: v3.1.5
+      # Registry reads in scripts/publish-image.sh (manifest/config reads, tag
+      # copies, and the GitHub reads of a floating-tag move: this run's commit, the
+      # compare of the tag's commit): a read takes ~1-2 s. One read, every attempt timing
+      # out: 3 x (20 + 5 kill grace) + 5 + 15 = 95 s.
+      REGISTRY_READ_ATTEMPT_TIMEOUT: '20'
+      REGISTRY_READ_KILL_GRACE: '5'
+      REGISTRY_READ_WAITS: '5 15'
+
       # 'true' on every publish run (whatever inputs.sbom says), so the published
       # indexes always carry the SBOM the post-push checks read back; on a PR only
       # when inputs.sbom (this file changed: a generator bump or --attest edit).
       ATTEST_SBOM: ${{ (inputs.publish || inputs.sbom) && 'true' || 'false' }}
     steps:
       - name: Checkout
+        # net: internal-retry actions/checkout src/git-command-manager.ts runs git fetch through retry-helper.ts (3 attempts, 10-20 s apart)
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Compute owner and version
+        # net: none
         run: |
           echo "OWNER_LC=${OWNER,,}" >> "$GITHUB_ENV"
           echo "UBUNTU_VERSION=$(awk -F':= ' '/^UBUNTU_VERSION/{print $2}' Makefile)" >> "$GITHUB_ENV"
@@ -102,9 +132,16 @@ jobs:
       # runs before the login, so no docker credential is on disk yet. Tokens reach
       # curl only through 0600 `-K` files in a private RUNNER_TEMP dir, after a
       # shape check: never argv, never echoed.
+      # Each curl retries a transport failure or a 408/429/5xx (--retry 3
+      # --retry-all-errors, capped by --retry-max-time 60, and --max-time 30 bounds
+      # each transfer) but never a 401/403: without -f an HTTP answer is not a curl
+      # error, so DENIED/ALLOWED are never retried.
+      # Budget: 3 calls (token, POST, DELETE) x (60 s retry window + 30 s --max-time)
+      # = 270 s < 5 min.
       - name: Probe GHCR write access of the job token
+        # net: internal-retry curl --retry 3 --retry-all-errors --retry-max-time 60 --max-time 30 (transport errors and 408/429/5xx only; a 401/403 is the verdict, never retried)
         if: ${{ !inputs.publish || github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        timeout-minutes: 2
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECT: ${{ inputs.publish && 'ALLOWED' || 'DENIED' }}
@@ -126,7 +163,7 @@ jobs:
           printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GH_TOKEN" > "$work/basic"
           repo="${OWNER_LC}/docker-ubuntu-base"
           verdict=UNKNOWN; detail=""
-          code="$(curl -sS -o "$work/token.json" -w '%{http_code}' --max-time 30 -K "$work/basic" \
+          code="$(curl -sS -o "$work/token.json" -w '%{http_code}' --max-time 30 --retry 3 --retry-all-errors --retry-max-time 60 -K "$work/basic" \
             "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull,push" || true)"
           case "$code" in
             401|403) verdict=DENIED; detail="token endpoint HTTP $code" ;;
@@ -135,7 +172,7 @@ jobs:
               rm -f "$work/token.json"
               if k_safe "$reg"; then
                 printf 'header = "Authorization: Bearer %s"\n' "$reg" > "$work/bearer"
-                code="$(curl -sS -o /dev/null -D "$work/hdr" -w '%{http_code}' --max-time 30 -K "$work/bearer" \
+                code="$(curl -sS -o /dev/null -D "$work/hdr" -w '%{http_code}' --max-time 30 --retry 3 --retry-all-errors --retry-max-time 60 -K "$work/bearer" \
                   -X POST "https://ghcr.io/v2/${repo}/blobs/uploads/" || true)"
                 case "$code" in
                   202)
@@ -143,8 +180,8 @@ jobs:
                     # Close the upload session we just opened (nothing is written).
                     loc="$(tr -d '\r' < "$work/hdr" | sed -n 's/^[Ll]ocation: *//p' | head -1 || true)"
                     case "$loc" in
-                      /*) curl -sS -o /dev/null --max-time 30 -K "$work/bearer" -X DELETE "https://ghcr.io${loc}" || true ;;
-                      https://ghcr.io/*) curl -sS -o /dev/null --max-time 30 -K "$work/bearer" -X DELETE "$loc" || true ;;
+                      /*) curl -sS -o /dev/null --max-time 30 --retry 3 --retry-all-errors --retry-max-time 60 -K "$work/bearer" -X DELETE "https://ghcr.io${loc}" || true ;;
+                      https://ghcr.io/*) curl -sS -o /dev/null --max-time 30 --retry 3 --retry-all-errors --retry-max-time 60 -K "$work/bearer" -X DELETE "$loc" || true ;;
                       *) echo "::warning::no Location header to close the upload session" ;;
                     esac ;;
                   401|403) verdict=DENIED; detail="blob upload POST HTTP $code" ;;
@@ -173,6 +210,7 @@ jobs:
       # report live under RUNNER_TEMP, outside the workspace, so no filesystem scan
       # ever reads them. The image is local only (never tagged for a registry).
       - name: Build the secret-scan canary image
+        # net: none (FROM scratch, built from a local context)
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -195,14 +233,41 @@ jobs:
           docker build -q -t local/secret-canary "$dir/ctx" > /dev/null
           rm -f "$dir/ctx/token" "$dir/ctx/Dockerfile"
 
+      # cosign first, on every run (a PR too): the Trivy install below verifies the
+      # signature of the Trivy release's checksums file with it, and the publish
+      # steps sign with it. Integrity only for cosign itself (sha256 against its
+      # release's checksums file; scripts/install-tool.sh header says why).
+      # Budget: 2 downloads x 350 s (scripts/install-tool.sh header) = 700 s < 13 min.
+      - name: Install cosign (retried)
+        # net: retry-helper
+        timeout-minutes: 13
+        run: scripts/install-tool.sh cosign "$COSIGN_VERSION"
+
+      # The pinned Trivy CLI for every trivy-action step of this job (retried,
+      # sha256-checked, and the checksums file's Sigstore bundle verified with
+      # cosign against Trivy's release workflow identity: trivy-action's own setup
+      # downloads it single-shot) and the vulnerability DB (retried; the vuln steps
+      # run with TRIVY_SKIP_DB_UPDATE, so the action downloads nothing).
+      # Budget: trivy with --verify-signature 1335 s (scripts/install-tool.sh header)
+      # + DB 3 x (120 + 30 kill grace) + 10 + 30 = 490 s -> 1825 s < 32 min.
+      - name: Install Trivy CLI + DB (retried, signature-verified)
+        # net: retry-helper
+        timeout-minutes: 32
+        run: |
+          scripts/install-tool.sh --verify-signature trivy "$TRIVY_CLI_VERSION"
+          RETRY_ATTEMPT_TIMEOUT=120 scripts/retry.sh --name "trivy DB download" -- \
+            "${RUNNER_TEMP}/trivy-bin/trivy" image --download-db-only --no-progress --cache-dir "${GITHUB_WORKSPACE}/.cache/trivy"
+
+      # Same inputs as the image secret steps below, plus a JSON report. exit-code
+      # 0: findings are expected here; the next step asserts them.
       - name: Trivy secret scan (canary)
+        # net: none (local image; CLI from the install step; a secret scan needs no DB)
         timeout-minutes: 5
-        # Same inputs as the image secret steps below, plus a JSON report. exit-code
-        # 0: findings are expected here; the next step asserts them.
         env:
           TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -213,6 +278,7 @@ jobs:
           exit-code: '0'
 
       - name: Assert the canary secrets were found
+        # net: none
         timeout-minutes: 2
         run: |
           set -euo pipefail
@@ -236,6 +302,7 @@ jobs:
           fi
 
       - name: Remove the secret-scan canary
+        # net: none
         if: always()
         run: |
           docker rmi -f local/secret-canary > /dev/null 2>&1 || true
@@ -252,7 +319,29 @@ jobs:
       # content is checked only after the push (a PR has no registry copy to read it
       # from). The attestation does not change the image manifest, only the index
       # that lists it.
+      # A re-run of a commit whose base is already published (sha-<7> in GHCR) does
+      # not rebuild base: the build is not reproducible, and java/dotnet/go must be
+      # built FROM the base users get. scripts/publish-image.sh --reuse-local pulls
+      # that digest (scripts/docker-pull-retry.sh) and tags it as the exact ref the
+      # variants' FROM uses; it prints nothing when sha-<7> is absent (a first run),
+      # and fails on any other answer (denied, retries exhausted, a timeout), never
+      # reading that as "absent"; and it refuses a published base whose
+      # org.opencontainers.image.revision label is not this commit (GITHUB_SHA).
+      # Anonymous: the package is public, and no credential is on disk before the
+      # scans. Budget: key read 95 s + label read 95 s + pull 3 x (600 + 30 kill
+      # grace) + 10 + 30 = 1930 s -> 2120 s < 37 min.
+      - name: Reuse the base an earlier attempt of this commit published
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 37
+        run: |
+          set -euo pipefail
+          d="$(DOCKER_PULL_ATTEMPT_TIMEOUT=600 scripts/publish-image.sh --reuse-local \
+            "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}")"
+          echo "BASE_REUSED=${d}" >> "$GITHUB_ENV"
+
       - name: Build base + java images
+        # net: internal-retry the RUN downloads retry themselves (apt and get.docker.com in the base/build/apt-retry.sh loop, curl --retry --retry-all-errors --max-time, mise http_retries=3, the go/ mise install loop); BuildKit's own FROM and SBOM-generator pulls: retry not measured (BACKLOG.md)
         run: |
           BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
           JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
@@ -262,13 +351,21 @@ jobs:
             false) echo "SBOM attestation skipped (PR without a build-images.yml change)" ;;
             *) echo "::error::ATTEST_SBOM is '${ATTEST_SBOM}', not true/false"; exit 1 ;;
           esac
-          DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
-            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            "${ATTEST[@]}" \
-            -t "${BASE}:${UBUNTU_VERSION}" ./base
+          if [ -n "${BASE_REUSED:-}" ]; then
+            echo "base: reusing the published ${BASE}@${BASE_REUSED} (tagged ${BASE}:${UBUNTU_VERSION}); not rebuilding it"
+          else
+            DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --label "org.opencontainers.image.title=docker-ubuntu-base" \
+              "${ATTEST[@]}" \
+              -t "${BASE}:${UBUNTU_VERSION}" ./base
+          fi
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${BASE}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.title=docker-ubuntu-java" \
             "${ATTEST[@]}" \
             -t "${JAVA}:${UBUNTU_VERSION}" ./java
 
@@ -278,6 +375,7 @@ jobs:
       # apt-get install, upgrade or purge in java/Dockerfile changes the file and
       # turns this red (measured locally: installing `sl` on top of java changed it).
       - name: java adds no OS packages (else restore its vuln scan)
+        # net: none (--pull never --network none)
         run: |
           dpkg_sum() {
             docker run --rm --pull never --network none --entrypoint sh "$1" -c 'sha256sum /var/lib/dpkg/status' | cut -d' ' -f1
@@ -299,6 +397,7 @@ jobs:
       # inside each image (offline, no auto-install) and check it reports its pinned
       # version. Fails on a missing, wrong-version or unmapped tool.
       - name: Smoke-test tools in base + java
+        # net: none (scripts/smoke-image.sh runs every container --network none, never pulls)
         run: |
           make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml"
           make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml java/.mise.toml"
@@ -308,8 +407,12 @@ jobs:
       # Go-dep CVEs that aren't fixable at build time, so it is scoped to `os`.
       # Secrets are the separate step after it, with no severity filter.
       - name: Trivy image scan (base)
+        # net: none (local image; CLI and DB from the install step)
+        env:
+          TRIVY_SKIP_DB_UPDATE: 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -329,10 +432,12 @@ jobs:
       # trivy-secret.yaml. The canary above proves these inputs find a MEDIUM
       # secret in a layer file and in the image config.
       - name: Trivy image secret scan (base)
+        # net: none (local image; CLI from the install step; a secret scan needs no DB)
         env:
           TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -346,10 +451,12 @@ jobs:
       # "java adds no OS packages" (after the build) enforces that: it fails when
       # java's dpkg status differs from base's, and then this scan must come back.
       - name: Trivy image secret scan (java)
+        # net: none (local image; CLI from the install step; a secret scan needs no DB)
         env:
           TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -362,41 +469,91 @@ jobs:
       # login, with the docker config credential on disk; and on a publish run the
       # job token (packages: write, id-token: write) is in-process for the whole job.
       # PR runs never log in and hold a contents: read token (build-pr in main.yml).
+      # docker login under scripts/retry.sh (docker/login-action has no retry). The
+      # token reaches docker on stdin from the step env, never argv. Budget:
+      # 3 x (30 + 30 kill grace) + 10 + 30 = 220 s < 5 min.
       - name: Log in to GHCR
+        # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push images (tag + latest + sha)
-        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 5
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          BASE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base"
-          JAVA="${REGISTRY}/${OWNER_LC}/docker-ubuntu-java"
-          SHA="sha-${GITHUB_SHA::7}"
-          for img in "$BASE" "$JAVA"; do
-            docker tag "${img}:${UBUNTU_VERSION}" "${img}:latest"
-            docker tag "${img}:${UBUNTU_VERSION}" "${img}:${SHA}"
-            docker push "${img}:${UBUNTU_VERSION}"
-            docker push "${img}:latest"
-            docker push "${img}:${SHA}"
-          done
-          {
-            echo "BASE_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${BASE}:${UBUNTU_VERSION}" | cut -d@ -f2)"
-            echo "JAVA_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${JAVA}:${UBUNTU_VERSION}" | cut -d@ -f2)"
-          } >> "$GITHUB_ENV"
+          # shellcheck disable=SC2016 # the child bash expands the token from its env, never argv
+          RETRY_ATTEMPT_TIMEOUT=30 scripts/retry.sh --name "docker login ghcr.io" \
+            --permanent 'unauthorized|denied|incorrect username or password' \
+            -- bash -c 'printf "%s" "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin'
 
-      - name: Install cosign
+      # scripts/publish-image.sh, per image, in two calls with the signature
+      # between them, so IN CI a floating tag never names an unsigned digest (a
+      # local `make push-base|java|dotnet` with ALLOW_LOCAL_PUSH=1 pushes an
+      # unsigned 26.04 directly, outside this workflow):
+      # 1. Publish (this step): if sha-<7> (this commit's tag, uploaded once per
+      #    commit) is already in GHCR, this is a re-run: nothing is pushed, and that
+      #    published digest is reused, but only if its
+      #    org.opencontainers.image.revision label is this GITHUB_SHA (a
+      #    7-character collision is refused); else the local image is pushed once as
+      #    sha-<7> through scripts/docker-push-retry.sh (retried; the digest is the
+      #    registry's own answer, never a local inspect; the local image must carry
+      #    its OWN revision and title labels). *_DIGEST is what the registry holds.
+      # 2. Sign that digest (cosign, below), and check its SBOM.
+      # 3. Move the floating tags (`--tags-only`, after the SBOM check): only on
+      #    refs/heads/main, 26.04 and latest are pointed at the sha-<7> digest
+      #    registry-side (no upload) and read back, but only FORWARD: when the
+      #    commit each one points at now (its revision label) is an ancestor of, or
+      #    equal to, GITHUB_SHA (GitHub's compare API through gh, the job token in
+      #    GH_TOKEN, asked only after GitHub has confirmed this run's own commit). A
+      #    re-run of an older commit, a diverged history or an unknown commit keeps
+      #    them and warns; a commit that a docs-only push overtook still moves
+      #    them. The step hands the signed *_DIGEST to publish-image.sh as
+      #    PUBLISH_EXPECT_DIGEST, which exits 1 before writing any tag when sha-<7>
+      #    is at another digest, and points the tags at <repo>@*_DIGEST; the step
+      #    still checks the printed digest. A failed sign, SBOM check or move stops
+      #    the job before (or while) the floating tags move: they stay on the
+      #    previous signed digest. A failed base move skips every later step
+      #    except the `if: always()` cleanups (Disk usage, Log out of GHCR): java's
+      #    move, dotnet and go are skipped, and a rerun completes them. The step-1
+      #    call takes nothing after sha-<7> (publish-image.sh exits 2): floating
+      #    tags move only through --tags-only, after signing.
+      #    Why a separate call and not cosign inside publish-image.sh: signing stays
+      #    one retried step of its own, and step order alone guarantees the order.
+      # Budget of this step (read R = 95 s with the job env above; push P = 3 x
+      # (300 + 30) + 40 = 1030 s): R (key) + P = 1125 s < 20 min.
+      - name: Publish base (sha-<7>)
+        # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}")"
+          echo "BASE_DIGEST=${d}" >> "$GITHUB_ENV"
 
+      - name: Publish java (sha-<7>)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}")"
+          echo "JAVA_DIGEST=${d}" >> "$GITHUB_ENV"
+
+      # Signs the published digest on every run, the re-run of an already published
+      # commit included: a digest a failed run pushed but never signed gets signed, and
+      # an already signed one gets a second signature (a retry after cosign wrote to
+      # Rekor can add one too); `cosign verify` accepts any valid signature.
+      # Permanent: unauthorized|denied|id-token|permission. Budget: 2 x (3 x (60 + 30
+      # kill grace) + 10 + 30) = 620 s < 12 min (a green sign takes ~5 s).
       - name: Sign base + java by digest (keyless)
+        # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 12
         run: |
-          cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base@${BASE_DIGEST}"
-          cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java@${JAVA_DIGEST}"
+          set -euo pipefail
+          for ref in "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base@${BASE_DIGEST}" "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java@${JAVA_DIGEST}"; do
+            RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign sign ${ref}" \
+              --permanent 'unauthorized|denied|id-token|permission' -- cosign sign --yes "$ref"
+          done
 
       # Read each SBOM back from GHCR by the index digest that was just signed, so the
       # check covers what a user gets from `cosign verify` + that digest. A missing
@@ -405,8 +562,16 @@ jobs:
       # generator: 3965 for base). The SBOM's own `name` is BuildKit's scan source
       # ("sbom"), not the image, so it is not checked. Written to a file, never
       # piped into an early-exit reader: it is tens of MB.
+      # A digest that fails this check is ALREADY published as sha-<7> (pushed and
+      # signed above), but 26.04/latest have not moved to it (that step comes
+      # after this one). A re-run cannot fix it: the re-run reuses that same
+      # sha-<7> digest (scripts/publish-image.sh). It needs a new commit (a new
+      # sha-<7>). Budget: 2 x (3 x (60 + 30 kill grace) + 10 + 30) = 620 s < 12 min
+      # (a green read takes ~3 s).
       - name: Check SBOMs in the published indexes (base, java)
+        # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           for img in base java; do
@@ -414,7 +579,9 @@ jobs:
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for ${img} (got '${digest}')"; exit 1; }
             ref="${REGISTRY}/${OWNER_LC}/docker-ubuntu-${img}@${digest}"
             f="${RUNNER_TEMP:?}/sbom-${img}.spdx.json"
-            docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}' > "$f"
+            RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "SBOM read-back ${ref}" --stdout "$f" \
+              --permanent ': not found$|manifest unknown|unauthorized|denied' \
+              -- docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}'
             n="$(jq -r 'if type == "object" and (.packages | type) == "array" then (.packages | length) else "none" end' "$f")"
             case "$n" in
               ''|*[!0-9]*) echo "::error::no SPDX SBOM in the index of ${ref} (${n})"; exit 1 ;;
@@ -423,6 +590,33 @@ jobs:
             echo "SBOM ${img}: ${ref}, ${n} packages"
             rm -f "$f"
           done
+
+      # Step 3 above: the floating tags, only after the digest is signed and its
+      # SBOM checked. Budget per image (R = 95 s; per floating tag T = R (current)
+      # + R (label) + R (this commit known) + R (compare) + R (create) + 3 R
+      # (read-back) + 2 x 5 = 8 R + 10 = 770 s): R (key) + R (label) + 2 T =
+      # 1730 s < 30 min.
+      - name: Move base 26.04 + latest to the signed digest (forward only)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(PUBLISH_EXPECT_DIGEST="${BASE_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          [ "$d" = "${BASE_DIGEST:?}" ] || { echo "::error::base floating tags went to '${d}', not the signed ${BASE_DIGEST}"; exit 1; }
+
+      - name: Move java 26.04 + latest to the signed digest (forward only)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(PUBLISH_EXPECT_DIGEST="${JAVA_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-java" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          [ "$d" = "${JAVA_DIGEST:?}" ] || { echo "::error::java floating tags went to '${d}', not the signed ${JAVA_DIGEST}"; exit 1; }
 
       # dotnet: built, smoke-tested, scanned, pushed, signed and SBOM'd exactly like
       # java, but only after the base/java publish, so a dotnet-only failure turns
@@ -436,11 +630,16 @@ jobs:
       # it). Here, AFTER the base/java publish and before the dotnet build, so an
       # outage of the index (or an EOL line) stops only the dotnet/go steps — the
       # same blast radius as a dotnet build failure — never the base/java publish.
+      # Budget: curl --retry 3 --max-time 30 = 4 x 30 s + 1 + 2 + 4 s backoff
+      # = 127 s < 5 min.
       - name: Check .NET SDK support lines
+        # net: internal-retry scripts/check-dotnet-support.sh fetches releases-index.json with curl --retry --retry-connrefused --retry-all-errors --max-time
         if: ${{ inputs.check-dotnet }}
+        timeout-minutes: 5
         run: make check-dotnet-support MODE=--pr
 
       - name: Build dotnet image
+        # net: internal-retry the RUN downloads retry themselves (apt and get.docker.com in the base/build/apt-retry.sh loop, curl --retry --retry-all-errors --max-time, mise http_retries=3, the go/ mise install loop); BuildKit's own FROM and SBOM-generator pulls: retry not measured (BACKLOG.md)
         run: |
           ATTEST=()
           case "${ATTEST_SBOM}" in
@@ -451,15 +650,22 @@ jobs:
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.title=docker-ubuntu-dotnet" \
             "${ATTEST[@]}" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" ./dotnet
 
       - name: Smoke-test tools in dotnet
+        # net: none (scripts/smoke-image.sh runs every container --network none, never pulls)
         run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml dotnet/.mise.toml"
 
       - name: Trivy image scan (dotnet)
+        # net: none (local image; CLI and DB from the install step)
+        env:
+          TRIVY_SKIP_DB_UPDATE: 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -471,10 +677,12 @@ jobs:
           exit-code: '1'
 
       - name: Trivy image secret scan (dotnet)
+        # net: none (local image; CLI from the install step; a secret scan needs no DB)
         env:
           TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -482,34 +690,44 @@ jobs:
           scanners: secret
           exit-code: '1'
 
-      # Same tag set and gate as base/java. GHCR login and cosign are already set up
-      # by the base/java steps.
-      - name: Push dotnet image (tag + latest + sha)
+      # Same publish -> sign -> SBOM -> floating tags as base/java (budgets as
+      # there: publish 1125 s < 20 min; sign 3 x (60 + 30) + 10 + 30 = 310 s
+      # < 6 min; floating tags 1730 s < 30 min). GHCR login and cosign are already
+      # set up by the earlier steps.
+      - name: Publish dotnet (sha-<7>)
+        # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 20
         run: |
-          DOTNET="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet"
-          SHA="sha-${GITHUB_SHA::7}"
-          docker tag "${DOTNET}:${UBUNTU_VERSION}" "${DOTNET}:latest"
-          docker tag "${DOTNET}:${UBUNTU_VERSION}" "${DOTNET}:${SHA}"
-          docker push "${DOTNET}:${UBUNTU_VERSION}"
-          docker push "${DOTNET}:latest"
-          docker push "${DOTNET}:${SHA}"
-          echo "DOTNET_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${DOTNET}:${UBUNTU_VERSION}" | cut -d@ -f2)" >> "$GITHUB_ENV"
+          set -euo pipefail
+          d="$(scripts/publish-image.sh "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "${UBUNTU_VERSION}" "sha-${GITHUB_SHA::7}")"
+          echo "DOTNET_DIGEST=${d}" >> "$GITHUB_ENV"
 
       - name: Sign dotnet by digest (keyless)
+        # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
-        run: cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${DOTNET_DIGEST}"
+        timeout-minutes: 6
+        run: |
+          RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "cosign sign dotnet" \
+            --permanent 'unauthorized|denied|id-token|permission' \
+            -- cosign sign --yes "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${DOTNET_DIGEST}"
 
-      # Same check as base/java: the SBOM in the signed dotnet index, read by digest.
+      # Same check as base/java: the SBOM in the signed dotnet index, read by digest
+      # (a failure there needs a new commit, as for base/java).
+      # Budget: 3 x (60 + 30) + 10 + 30 = 310 s < 6 min.
       - name: Check SBOM in the published index (dotnet)
+        # net: retry-helper
         if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 6
         run: |
           set -euo pipefail
           digest="${DOTNET_DIGEST:-}"
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no index digest for dotnet (got '${digest}')"; exit 1; }
           ref="${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet@${digest}"
           f="${RUNNER_TEMP:?}/sbom-dotnet.spdx.json"
-          docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}' > "$f"
+          RETRY_ATTEMPT_TIMEOUT=60 scripts/retry.sh --name "SBOM read-back ${ref}" --stdout "$f" \
+            --permanent ': not found$|manifest unknown|unauthorized|denied' \
+            -- docker buildx imagetools inspect "$ref" --format '{{ json .SBOM.SPDX }}'
           n="$(jq -r 'if type == "object" and (.packages | type) == "array" then (.packages | length) else "none" end' "$f")"
           case "$n" in
             ''|*[!0-9]*) echo "::error::no SPDX SBOM in the index of ${ref} (${n})"; exit 1 ;;
@@ -518,10 +736,22 @@ jobs:
           echo "SBOM dotnet: ${ref}, ${n} packages"
           rm -f "$f"
 
+      - name: Move dotnet 26.04 + latest to the signed digest (forward only)
+        # net: retry-helper
+        if: ${{ inputs.publish && github.repository == 'AndriyKalashnykov/docker-ubuntu' }}
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(PUBLISH_EXPECT_DIGEST="${DOTNET_DIGEST:?}" scripts/publish-image.sh --tags-only "${REGISTRY}/${OWNER_LC}/docker-ubuntu-dotnet" "sha-${GITHUB_SHA::7}" "${UBUNTU_VERSION}" latest)"
+          [ "$d" = "${DOTNET_DIGEST:?}" ] || { echo "::error::dotnet floating tags went to '${d}', not the signed ${DOTNET_DIGEST}"; exit 1; }
+
       # Trivy's go image scan saves the whole go image (~8 GB) to a tar on disk; java
       # (~5.8 GB) and dotnet (~6.1 GB) are done by now. Removes every java and dotnet
       # tag (version, latest, sha-*); the base tag stays: go/Dockerfile builds FROM it.
       - name: Free disk before go build
+        # net: none
         run: |
           echo "before:"; df -h /
           for img in docker-ubuntu-java docker-ubuntu-dotnet; do
@@ -535,20 +765,27 @@ jobs:
       # failure still turns the run red without blocking that publish. No `--attest`:
       # the SBOM would live only in this runner's image store, where nobody reads it.
       - name: Build go image
+        # net: internal-retry the RUN downloads retry themselves (apt and get.docker.com in the base/build/apt-retry.sh loop, curl --retry --retry-all-errors --max-time, mise http_retries=3, the go/ mise install loop); BuildKit's own FROM and SBOM-generator pulls: retry not measured (BACKLOG.md)
         run: |
           DOCKER_BUILDKIT=1 docker build --build-arg UBUNTU_VERSION="${UBUNTU_VERSION}" \
             --build-arg BASE_IMAGE="${REGISTRY}/${OWNER_LC}/docker-ubuntu-base" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.title=docker-ubuntu-go" \
             -t "${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" ./go
 
       - name: Smoke-test tools in go
+        # net: none (scripts/smoke-image.sh runs every container --network none, never pulls)
         run: make smoke-image IMG="${REGISTRY}/${OWNER_LC}/docker-ubuntu-go:${UBUNTU_VERSION}" MANIFESTS="base/.mise.toml go/.mise.toml"
 
+      # Same secret gate as base/java/dotnet (all severities, layers + config).
       - name: Trivy image scan (go, secrets)
-        # Same secret gate as base/java/dotnet (all severities, layers + config).
+        # net: none (local image; CLI from the install step; a secret scan needs no DB)
         env:
           TRIVY_IMAGE_CONFIG_SCANNERS: secret
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          skip-setup-trivy: true
           version: ${{ env.TRIVY_CLI_VERSION }}
           cache: 'false'
           trivy-config: trivy.yaml
@@ -557,7 +794,16 @@ jobs:
           exit-code: '1'
 
       - name: Disk usage
+        # net: none
         if: always()
         run: |
           df -h /
           docker system df
+
+      # The registry credential "Log in to GHCR" wrote to the runner's docker
+      # config is removed whatever happened above.
+      - name: Log out of GHCR
+        # net: none (docker logout deletes the local credential; no registry call)
+        if: always()
+        timeout-minutes: 1
+        run: docker logout ghcr.io

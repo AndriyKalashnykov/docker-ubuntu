@@ -105,6 +105,12 @@
       "minimumReleaseAge": "7 days"
     },
     {
+      "description": "Supply-chain buffer for the cosign CLI (COSIGN_VERSION in build-images.yml, via customManagers:githubActionsVersions; installed by scripts/install-tool.sh). It verifies the Trivy release's signature on every run and signs every published image, so a bad release would sign the images. Same 7-day hold as the Trivy CLI. No automerge: a PR run proves only that it installs and verifies a blob; keyless signing runs only on the main publish, so merge by hand and watch the first main run's sign steps.",
+      "matchDepNames": ["sigstore/cosign"],
+      "minimumReleaseAge": "7 days",
+      "automerge": false
+    },
+    {
       "description": "Supply-chain buffer for the BuildKit SBOM generator (SBOM_GENERATOR in build-images.yml): its output is the SBOM inside every published image index, covered by the cosign signature, so a bad release would ship signed. Same 7-day hold as the Trivy CLI. No automerge: a PR run proves only that the generator runs; the SBOM's content is checked only after the push on main, so merge by hand and watch the first main publish run's SBOM checks.",
       "matchDepNames": ["docker/buildkit-syft-scanner"],
       "minimumReleaseAge": "7 days",

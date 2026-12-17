@@ -1049,7 +1049,8 @@ fi
 # dorny/paths-filter's picomatch, NOT as bash `case` (whose `*` crosses `/`): only
 # an exact path, or PREFIX/** with the path under PREFIX/, is evaluated; any other
 # glob shape fails closed. The block is the `docs:` key at the indentation the
-# `filters:` block uses, up to the first non-blank, non-comment line indented no
+# `filters:` block uses (`filters: |`, or `filters: &anchor |` as main.yml's
+# attempt-1 paths-filter step defines it for attempt 2), up to the first non-blank, non-comment line indented no
 # deeper than that key. Entries may be '..', ".." or bare, with a trailing comment.
 see_filter_verdict() {  # $1 = workflow file, $2 = repo path; prints "" if matched, else the reason
     local see_in_filter=0 see_msg='' see_nlist=0 see_nparsed=0 see_key_ind see_block l r g
@@ -1057,7 +1058,7 @@ see_filter_verdict() {  # $1 = workflow file, $2 = repo path; prints "" if match
         printf '%s\n' "cannot evaluate: predicate-quantifier is set (only the default 'some' is modelled)"
         return 0
     fi
-    see_key_ind="$(awk '/^[[:space:]]*filters:[[:space:]]*\|/{f=1;next} f&&/^[[:space:]]*[A-Za-z_-]+:[[:space:]]*(#.*)?$/{match($0,/^ */);print RLENGTH;exit}' "$1" 2>/dev/null || true)"
+    see_key_ind="$(awk '/^[[:space:]]*filters:[[:space:]]*(&[A-Za-z0-9_-]+[[:space:]]+)?\|/{f=1;next} f&&/^[[:space:]]*[A-Za-z_-]+:[[:space:]]*(#.*)?$/{match($0,/^ */);print RLENGTH;exit}' "$1" 2>/dev/null || true)"
     see_block="$(awk -v k="${see_key_ind:-0}" '
         function ind(s) { match(s, /^ */); return RLENGTH }
         f { if ($0 ~ /^[[:space:]]*(#.*)?$/) next; if (ind($0) <= k) f = 0; else { print; next } }

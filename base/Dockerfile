@@ -27,7 +27,7 @@ ENV DEV_USER=$USER_NAME DEV_UID=$USER_UID DEV_GID=$USER_GID
 # mise (https://mise.jdx.dev) — the single tool-version manager for the whole
 # image hierarchy. Pinned; Renovate tracks the GitHub release.
 # renovate: datasource=github-releases depName=jdx/mise
-ARG MISE_VERSION="v2026.12.10"
+ARG MISE_VERSION="v2026.12.11"
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV TERM=xterm

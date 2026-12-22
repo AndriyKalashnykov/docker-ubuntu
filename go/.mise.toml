@@ -25,5 +25,5 @@ kubebuilder = "4.16.0"
 # Dropped from the old toolchain script as obsolete/removed-from-upstream:
 #   benchcmp, cover, eg, gotype, gorename, gomvpkg (x/tools removals), duffle (archived),
 #   godoc (deprecated upstream — superseded by `go doc` / pkgsite).
-"go:github.com/go-delve/delve/cmd/dlv"               = "1.27.2"
+"go:github.com/go-delve/delve/cmd/dlv"               = "1.28.0"
 "go:golang.org/x/tools/cmd/goimports"                = "0.54.0"

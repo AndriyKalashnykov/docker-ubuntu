@@ -111,7 +111,7 @@ jobs:
       # downloads have no --max-time. The version cosign-installer v4.1.4 pinned
       # (its `cosign-release` default). Held 7 days by renovate.json.
       # renovate: datasource=github-releases depName=sigstore/cosign
-      COSIGN_VERSION: v3.1.6
+      COSIGN_VERSION: v3.1.7
       # The certificate identity every "Verify the <img> signature, move ..." step
       # requires (`cosign verify --certificate-identity-regexp`) before it moves a
       # floating tag: this file, at a ref main.yml publishes from (`on: push`,

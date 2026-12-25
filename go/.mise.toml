@@ -15,7 +15,7 @@ kubebuilder = "4.16.0"
 # registry renamed its entry on 2026-09-24 and keeps mgechev/revive only as an
 # alias), so it is pinned by the new id. Same versions as the earlier `go:` pins.
 "aqua:goreleaser/goreleaser" = "2.20.6"
-"aqua:revive-lint/revive"    = "1.17.1"
+"aqua:revive-lint/revive"    = "1.18.0"
 "aqua:swaggo/swag"           = "1.16.6"
 "aqua:pressly/goose"         = "3.30.2"
 

@@ -67,7 +67,7 @@ UBUNTU_VERSION := 26.04
 # tags on 2026-12-16) and answers an uncached tag with "429 Too Many Requests", not
 # 404: on an actionlint bump PR a 429 means "not mirrored yet", not a rate limit.
 # renovate: datasource=docker depName=hadolint/hadolint
-HADOLINT_VERSION := v2.17.0@sha256:fcfb13bca1f605f3eb57d6afe57feb3451d1d4cbdfee1d3bdeeb3e7275b0f569
+HADOLINT_VERSION := v2.18.0@sha256:e4093683fae651e75680fc691340cc9c1b800f207c9f7a87e60d25658bd8ae57
 HADOLINT_IMAGE := ghcr.io/hadolint/hadolint:$(HADOLINT_VERSION)
 # renovate: datasource=docker depName=rhysd/actionlint
 ACTIONLINT_VERSION := 1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
